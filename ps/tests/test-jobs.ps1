@@ -166,25 +166,47 @@ Check 'a short bound stays quiet (no note)' ($r2.code -eq 0 -and $r2.out -notmat
 # wokeAfterMs is the latency from the job's own end - the number sat-report aggregates.
 $abCwd = Join-Path $tmp 'abwork'; New-Item -ItemType Directory -Force $abCwd | Out-Null
 $abOther = Join-Path $tmp 'otherwork'; New-Item -ItemType Directory -Force $abOther | Out-Null
-$j1 = (& pwsh -NoProfile -File $start -Label 'ab slow' -Command '"ab"; Start-Sleep 25' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
-$j2 = (& pwsh -NoProfile -File $start -Label 'ab quick' -Command '"ab"; Start-Sleep 2; "done"' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
-# A decoy in ANOTHER cwd: the bind must never take it, whichever of j1/j2 is still running
-# (under load the 2 s job can be over before the wait's first scan; the cwd rule is what is pinned).
-$jDecoy = (& pwsh -NoProfile -File $start -Label 'ab decoy' -Command '"ab"; Start-Sleep 25' -Cwd $abOther -ExpectedMin 1 -Json) | ConvertFrom-Json
-Start-Sleep -Milliseconds 700
-Push-Location $abCwd
-try { $r = Run-Wait @('-EveryS', '0.3', '-MaxSec', '30') } finally { Pop-Location }
-$bound = if ($r.out -match '\[auto\] bound to job (\S+)') { $Matches[1] } else { '' }
-Check 'auto-bind: no -JobId binds a job of THIS cwd, never the decoy in another' ($r.code -eq 0 -and $bound -in @($j1.id, $j2.id) -and $bound -ne $jDecoy.id) "bound='$bound' code=$($r.code) $($r.out)"
-# fan-out: two fresh jobs, one quick and one slow - the wait must come back with the quick one
-$j3 = (& pwsh -NoProfile -File $start -Label 'fan quick' -Command '"f"; Start-Sleep 2; "done"' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
-$j4 = (& pwsh -NoProfile -File $start -Label 'fan slow' -Command '"f"; Start-Sleep 30' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
-$t0 = [Diagnostics.Stopwatch]::StartNew()
-$r = Run-Wait @('-JobIds', ("$($j3.id),$($j4.id)"), '-EveryS', '0.3', '-MaxSec', '40')
-$fanSec = [math]::Round($t0.Elapsed.TotalSeconds, 1)
-# The semantic proof is load-independent: the verdict lists the SLOW sibling as still running, so the
-# wait came back at the FIRST one (a wall-clock threshold would measure pwsh startup under load).
-Check 'fan-out: -JobIds returns when the FIRST finishes (slow sibling still running)' ($r.code -eq 0 -and $r.out -match 'running \(fan slow\)' -and $fanSec -lt 45) "code=$($r.code) ${fanSec}s $($r.out)"
+# The bind is read CAUSALLY (2026-12-26): every fixture HOLDS until the suite releases it, so at the wait's first scan
+# all three run and the newest job of THIS cwd (j2) is the one correct bind; the DONE that follows comes when the suite
+# releases j2 after it has SEEN the bind. The old fixture ran a 2 s job against a 30 s bound: at 99% CPU that
+# BelowNormal job printed its first line 32 s after its start and a correct bind failed on TIMEOUT (frozen run, 18:51Z).
+$abGo = Join-Path $tmp 'ab-go.release'; $abNever = Join-Path $tmp 'ab-never.release'
+function Get-HoldCmd([string]$file) { '$t = [Diagnostics.Stopwatch]::StartNew(); while (-not (Test-Path -LiteralPath ''' + ($file -replace "'", "''") + ''') -and $t.Elapsed.TotalSeconds -lt 180) { Start-Sleep -Milliseconds 100 }' }
+$j1 = (& pwsh -NoProfile -File $start -Label 'ab older' -Command ('"ab"; ' + (Get-HoldCmd $abNever)) -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+$j2 = (& pwsh -NoProfile -File $start -Label 'ab newest' -Command ('"ab"; ' + (Get-HoldCmd $abGo) + '; "done"') -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+# A decoy in ANOTHER cwd, newer than both: a bind that ignored the cwd would take it.
+$jDecoy = (& pwsh -NoProfile -File $start -Label 'ab decoy' -Command ('"ab"; ' + (Get-HoldCmd $abNever)) -Cwd $abOther -ExpectedMin 1 -Json) | ConvertFrom-Json
+$abOut = Join-Path $tmp 'ab-wait.out'
+# -MaxSec 120 is a hang guard, not a timing claim (as for fan-out -All below): nothing ends before the suite releases it.
+$abP = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', "`"$wait`"", '-EveryS', '0.3', '-MaxSec', '120') -WorkingDirectory $abCwd -RedirectStandardOutput $abOut -RedirectStandardError "$abOut.err" -WindowStyle Hidden -PassThru
+$null = $abP.Handle
+$abSw = [Diagnostics.Stopwatch]::StartNew(); $bound = ''
+while (-not $bound -and -not $abP.HasExited -and $abSw.Elapsed.TotalSeconds -lt 120) {
+  Start-Sleep -Milliseconds 200
+  if ("$(Get-Content -LiteralPath $abOut -Raw -ErrorAction SilentlyContinue)" -match '\[auto\] bound to job (\S+)') { $bound = $Matches[1] }
+}
+Set-Content -LiteralPath $abGo -Value 'go'
+$abDone = $abP.WaitForExit(150000)
+if (-not $abDone) { Stop-Process -Id $abP.Id -Force -ErrorAction SilentlyContinue }
+$abText = (@(Get-Content -LiteralPath $abOut -ErrorAction SilentlyContinue) + @(Get-Content -LiteralPath "$abOut.err" -ErrorAction SilentlyContinue)) -join "`n"
+Check 'auto-bind: no -JobId binds the newest running job of THIS cwd, never the newer decoy in another, and waits it to DONE' ($abDone -and $abP.ExitCode -eq 0 -and $bound -eq $j2.id -and $bound -ne $jDecoy.id) "bound='$bound' j1=$($j1.id) j2=$($j2.id) decoy=$($jDecoy.id) done=$abDone code=$(if ($abDone) { $abP.ExitCode }) :: $abText"
+# fan-out: two fresh jobs that HOLD - the suite releases the quick one once the wait is running, and the slow one never
+# ends on its own, so a wait that returned DONE came back at the FIRST finisher (a wait for ALL could only time out).
+# The bound is a hang guard: at 99% CPU (2026-12-26) the old 2 s fixture missed the old 40 s bound.
+$fanGo = Join-Path $tmp 'fan-go.release'
+$j3 = (& pwsh -NoProfile -File $start -Label 'fan quick' -Command ('"f"; ' + (Get-HoldCmd $fanGo) + '; "done"') -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+$j4 = (& pwsh -NoProfile -File $start -Label 'fan slow' -Command ('"f"; ' + (Get-HoldCmd $abNever)) -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+$fanOut = Join-Path $tmp 'fan-wait.out'
+$fanP = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', "`"$wait`"", '-JobIds', "$($j3.id),$($j4.id)", '-EveryS', '0.3', '-MaxSec', '120') -RedirectStandardOutput $fanOut -RedirectStandardError "$fanOut.err" -WindowStyle Hidden -PassThru
+$null = $fanP.Handle
+$fanSw = [Diagnostics.Stopwatch]::StartNew()
+while (-not $fanP.HasExited -and $fanSw.Elapsed.TotalSeconds -lt 120 -and "$(Get-Content -LiteralPath $fanOut -Raw -ErrorAction SilentlyContinue)" -notmatch 'waiting on 2 jobs') { Start-Sleep -Milliseconds 200 }
+Set-Content -LiteralPath $fanGo -Value 'go'
+$fanDone = $fanP.WaitForExit(150000)
+if (-not $fanDone) { Stop-Process -Id $fanP.Id -Force -ErrorAction SilentlyContinue }
+$fanText = (@(Get-Content -LiteralPath $fanOut -ErrorAction SilentlyContinue) + @(Get-Content -LiteralPath "$fanOut.err" -ErrorAction SilentlyContinue)) -join "`n"
+$r = @{ code = $(if ($fanDone) { $fanP.ExitCode } else { $null }); out = $fanText }
+Check 'fan-out: -JobIds returns when the FIRST finishes (slow sibling still running)' ($fanDone -and $r.code -eq 0 -and $r.out -match 'running \(fan slow\)') "done=$fanDone code=$($r.code) $($r.out)"
 Check 'fan-out: lists every member state' ($r.out -match [regex]::Escape($j3.id) -and $r.out -match [regex]::Escape($j4.id)) $r.out
 $j5 = (& pwsh -NoProfile -File $start -Label 'fan all a' -Command '"f"; Start-Sleep 2; "done"' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
 $j6 = (& pwsh -NoProfile -File $start -Label 'fan all b' -Command '"f"; Start-Sleep 6; "done"' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
@@ -530,19 +552,24 @@ $hs = (& pwsh -NoProfile -File $start -Label 'dc host capture' -Command '"x"' -C
 Remove-Item Env:AGENTQ_JOB_HOST_NAMES
 $hr = Get-Content (Join-Path $env:AGENTQ_HOME "jobs\$($hs.id).json") -Raw | ConvertFrom-Json
 Check 'ADR 0026: job-start records hostPid (the nearest host ancestor, not itself), hostStart, jobScope, bootAt' ($hr.hostPid -eq $PID -and $hr.hostStart -and $hr.hostName -eq 'pwsh' -and $hr.jobScope -in 'kill-on-close', 'job', 'none', 'unknown' -and $hr.bootAt) ($hr | Select-Object hostPid, hostStart, hostName, jobScope, bootAt | ConvertTo-Json -Compress)
-# (f2) the job-object probe compiles no C#: Add-Type -TypeDefinition loaded the C# compiler into EVERY job-start
-# (+0.4 s idle, +1.3-2.4 s under load). The emitted P/Invoke must still answer exactly like a compiled one, in a probe
-# process (counted BEFORE the reference compiles) and in job-start's own record, which runs under StrictMode 3: a cache
-# variable read before it is set throws there, and the probe's catch would turn every jobScope into a silent 'unknown'.
+# (f2) the job-object probe runs NO Add-Type: Add-Type -TypeDefinition compiled C# in EVERY job-start (+0.4 s idle,
+# +1.3-2.4 s under load). The probe process shadows Add-Type with a counting function (a function wins the command
+# lookup), so a call from the library is counted. The loaded-compiler count is no evidence: pwsh's multicore-JIT
+# startup profile preloads Microsoft.CodeAnalysis into processes that never compile (measured 2026-12-26: 0, 2, 2 on
+# three runs of the same probe). The emitted P/Invoke must still answer exactly like a compiled one, in the probe and
+# in job-start's own record, which runs under StrictMode 3: a cache variable read before it is set throws there, and
+# the library's catch would turn every jobScope into a silent 'unknown'.
 $probe = Join-Path $tmp 'scope-probe.ps1'
 Set-Content -LiteralPath $probe -Value @'
 param([string]$Lib)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
+$script:addTypeCalls = 0
+function Add-Type { $script:addTypeCalls++; Microsoft.PowerShell.Utility\Add-Type @args }
 . $Lib
 $scope = (Get-JobHostInfo $PID).jobScope
-$compiler = @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -like 'Microsoft.CodeAnalysis*' }).Count
-Add-Type -TypeDefinition @"
+$calls = $script:addTypeCalls
+Microsoft.PowerShell.Utility\Add-Type -TypeDefinition @"
 using System; using System.Runtime.InteropServices;
 public static class AqJobScopeReference {
   [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
@@ -561,10 +588,10 @@ public static class AqJobScopeReference {
   }
 }
 "@
-"$scope|$compiler|$([AqJobScopeReference]::Scope())"
+"$scope|$calls|$([AqJobScopeReference]::Scope())"
 '@
 $pr = @("$(& pwsh -NoProfile -File $probe -Lib (Join-Path $Bin 'agentq-jobs-lib.ps1'))".Trim() -split '\|')
-Check 'ADR 0026: the job-object probe loads no C# compiler (job-start latency) and answers like a compiled reference, in job-start''s record too' ($pr.Count -eq 3 -and $pr[1] -eq '0' -and $pr[2] -ne 'unknown' -and $pr[0] -eq $pr[2] -and $hr.jobScope -eq $pr[2]) "probe=$($pr[0]) compiler-assemblies=$($pr[1]) reference=$(if ($pr.Count -ge 3) { $pr[2] }) job-start-recorded=$($hr.jobScope)"
+Check 'ADR 0026: the job-object probe runs no Add-Type (no C# compile in job-start) and answers like a compiled reference, in job-start''s record too' ($pr.Count -eq 3 -and $pr[1] -eq '0' -and $pr[2] -ne 'unknown' -and $pr[0] -eq $pr[2] -and $hr.jobScope -eq $pr[2]) "probe=$($pr[0]) add-type-calls=$($pr[1]) reference=$(if ($pr.Count -ge 3) { $pr[2] }) job-start-recorded=$($hr.jobScope)"
 # (g) one host-name list in two files: the jobs library's default is agentq.ps1's AgentHostNames
 $aqNames = [regex]::Match((Get-Content -LiteralPath $aq -Raw), '(?m)^\$script:AgentHostNames = (@\(.*\))').Groups[1].Value
 $jlNames = [regex]::Match((Get-Content -LiteralPath (Join-Path $Bin 'agentq-jobs-lib.ps1') -Raw), '(?m)^\$script:JobHostNamesDefault = (@\(.*\))').Groups[1].Value
