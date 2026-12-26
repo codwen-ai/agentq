@@ -6,6 +6,16 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A docs-only land no longer fails while the land slot's deps are stale (2026-12-26, coordinator 56d6cfca, ADR
+  0030).**
+  - Symptom: after a lockfile change on main, every land-slot install in an app-hosted process hit os error 448 and
+    left the deps stale (F3). Every pure docs/plan/root-*.md land then exited 10 ("NOT pushed") after its queue wait:
+    KI36J's c0d26a4e3d after 103 min.
+  - Cause: codai's gate credits such a land on the verdict a cloud run recorded for the land's OWN tree and runs
+    nothing, so no cloud run attests the exact tree, which is what F3 asks for under stale deps.
+  - Fix: F3 counts that reuse when the gate ran nothing, the repo declares `landExactTree` and the land stays inside
+    it, and agentq's own green ledger shows that the reused own-tree verdict was recorded by a cloud run
+    (`cloud-land-gate` or `attest`). The land is journalled as `land-deps-stale-reuse`. Anything else still exits 10.
 - **`agentq status` no longer dies when a verify queue holds only its cloud-live cache: a queue file is a ticket by
   its NAME (2026-12-26, reported by COST 7e819f2d).**
   - Symptom: `status` exited 1 with `The property 'resource' cannot be found on this object` whenever verify:codai had

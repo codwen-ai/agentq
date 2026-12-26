@@ -47,9 +47,11 @@ git -C $repo remote add origin $bare; git -C $repo push -q -u origin dev 2>$null
 $repoName = Split-Path -Leaf $repo
 $cfg = Join-Path $tmp 'cfg.json'
 # -Declared: config landInstallInGate.<repo> = true (F3: the repo's gate installs the exact lockfile itself)
-function Set-Cfg([switch]$Declared) {
+# -ExactTree: config landExactTree.<repo> = codai's list (docs/**, plan/**, root *.md may be credited on an own-tree verdict)
+function Set-Cfg([switch]$Declared, [switch]$ExactTree) {
   $extra = if ($Declared) { ",`"landInstallInGate`":{`"$repoName`":true}" } else { '' }
-  "{`"taskSlotsPerRepo`":12,`"taskSlotsMachine`":14,`"minFreeCommitGB`":0,`"landGate`":{`"$repoName`":`"pnpm land:gate`"}$extra}" | Set-Content $cfg
+  if ($ExactTree) { $extra += ",`"landExactTree`":{`"$repoName`":[`"docs/**`",`"plan/**`",`"*.md`"]}" }
+  "{`"taskSlotsPerRepo`":20,`"taskSlotsMachine`":22,`"minFreeCommitGB`":0,`"landGate`":{`"$repoName`":`"pnpm land:gate`"}$extra}" | Set-Content $cfg
 }
 Set-Cfg
 $env:AGENTQ_CONFIG = $cfg
@@ -64,6 +66,17 @@ function Stamp {
 }
 function StampBlob { $s = Stamp; if ($s -and $s['lockfiles']) { "$($s['lockfiles']['pnpm-lock.yaml'])" } else { '' } }
 function MainBlob { git -C $repo fetch -q origin 2>$null; "$(git -C $repo rev-parse 'origin/dev:pnpm-lock.yaml' 2>$null)".Trim() }
+# The green ledger agentq and codai's scripts/ci/green-ledger.mjs share: <AGENTQ_HOME>/green/<repo>.json, keyed by
+# "<tree>|<first 12 hex of sha1(gate command)>" (Get-GateKey). `where` says who recorded the verdict.
+function Set-Green([string]$tree, [string]$where, [string]$gate = 'pnpm land:gate') {
+  $f = Join-Path $env:AGENTQ_HOME "green\$repoName.json"
+  $j = if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f -Raw | ConvertFrom-Json -AsHashtable } else { @{} }
+  $h = [BitConverter]::ToString([Security.Cryptography.SHA1]::HashData([Text.Encoding]::UTF8.GetBytes($gate))).Replace('-', '').Substring(0, 12).ToLowerInvariant()
+  $j["$tree|$h"] = [ordered]@{ at = [DateTime]::UtcNow.ToString('o'); sec = 200; where = $where; by = 'test'; gate = $gate }
+  New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null
+  [IO.File]::WriteAllText($f, ($j | ConvertTo-Json -Depth 5))
+}
+function TreeOf($l) { "$(git -C $l.path rev-parse 'HEAD^{tree}')".Trim() }
 
 function Slot([string]$branch) {
   Push-Location $repo
@@ -180,12 +193,63 @@ try {
   Check '10 non-448 failure + declared -> exit 10' ($code -eq 10) "$code :: $o"
   Check '10 nothing pushed' ((Tip) -eq $before10)
   Remove-Item Env:FAKE_PNPM_FAIL, Env:FAKE_GATE_ATTEST -ErrorAction SilentlyContinue
+
+  # 11-15 (coordinator 56d6cfca option (b), 2026-12-26). With the land slot's deps stale (448), codai's gate credits a
+  #    docs/plan/root-*.md land on the verdict a cloud run recorded for the land's OWN tree and runs nothing; F3 then
+  #    refused it (exit 10) for want of an exact-tree attest, so every docs land failed while the stamp was stale.
+  #    It counts now when BOTH hold: the repo declares landExactTree and the land touches nothing outside it, and the
+  #    reused verdict was recorded by a cloud run (cloud-land-gate writes it only after its evidence-judged PASS).
+  # 11. docs-only + a reused CLOUD own-tree verdict: lands
+  Set-Cfg -Declared -ExactTree
+  $env:FAKE_PNPM_448 = '1'
+  $l11 = Slot 'i11'; Commit $l11 @{ 'n11.md' = 'n11' } 'i11'
+  $own11 = TreeOf $l11; Set-Green $own11 'cloud-land-gate'; $env:FAKE_GATE_REUSE = $own11
+  $stale11 = @(Ev 'land-deps-stale-local-gate').Count; $envb11 = @(Ev 'land-install-envblocked').Count
+  $o = LandFrom $l11.path @('-Branch', 'i11', '-Purpose', 'land i11 docs reuse')
+  Check '11 the deps were stale (448) for this land' (@(Ev 'land-install-envblocked').Count -eq $envb11 + 1) "envblocked $(@(Ev 'land-install-envblocked').Count) vs $envb11"
+  Check '11 448 + docs-only + a reused CLOUD own-tree verdict -> lands' ($code -eq 0 -and (Remote 'n11.md') -eq 'n11') "$code :: $o"
+  Check '11 journal land-deps-stale-reuse names the own tree and its cloud verdict' (@(Ev 'land-deps-stale-reuse' | Where-Object { "$($_.ownTree)" -eq $own11 -and "$($_.where)" -eq 'cloud-land-gate' }).Count -eq 1 -and @(Ev 'land-deps-stale-local-gate').Count -eq $stale11) "reuse=$(@(Ev 'land-deps-stale-reuse').Count) stale-local=$(@(Ev 'land-deps-stale-local-gate').Count)/$stale11"
+  Check '11 the stamp is still NOT advanced (nothing installed)' ((StampBlob) -ne (MainBlob)) "stamp=$(StampBlob) main=$(MainBlob)"
+
+  # 12. docs-only, but the reused own-tree verdict was recorded LOCALLY (a push-time run, maybe on stale deps): exit 10
+  $l12 = Slot 'i12'; Commit $l12 @{ 'n12.md' = 'n12' } 'i12'
+  $own12 = TreeOf $l12; Set-Green $own12 'push'; $env:FAKE_GATE_REUSE = $own12
+  $before12 = Tip; $stale12 = @(Ev 'land-deps-stale-local-gate').Count
+  $o = LandFrom $l12.path @('-Branch', 'i12', '-Purpose', 'land i12 docs local verdict')
+  Check '12 448 + docs-only + a reused LOCAL verdict -> exit 10, nothing pushed' ($code -eq 10 -and (Tip) -eq $before12) "$code :: $o"
+  Check '12 journal land-deps-stale-local-gate' (@(Ev 'land-deps-stale-local-gate').Count -eq $stale12 + 1) "stale-local=$(@(Ev 'land-deps-stale-local-gate').Count)/$stale12"
+
+  # 13. docs-only, the gate claims a reuse but the ledger holds no verdict for that own tree: exit 10
+  $l13 = Slot 'i13'; Commit $l13 @{ 'n13.md' = 'n13' } 'i13'
+  $env:FAKE_GATE_REUSE = TreeOf $l13
+  $before13 = Tip
+  $o = LandFrom $l13.path @('-Branch', 'i13', '-Purpose', 'land i13 docs no verdict')
+  Check '13 448 + docs-only + no recorded own-tree verdict -> exit 10, nothing pushed' ($code -eq 10 -and (Tip) -eq $before13) "$code :: $o"
+
+  # 14. a CODE land in a repo that declares no landExactTree, with a reused cloud own-tree verdict: exit 10 (nothing is
+  #     creditable on an own-tree verdict without the declaration)
+  Set-Cfg -Declared
+  $l14 = Slot 'i14'; Commit $l14 @{ 'i14.txt' = 'i14' } 'i14'
+  $own14 = TreeOf $l14; Set-Green $own14 'cloud-land-gate'; $env:FAKE_GATE_REUSE = $own14
+  $before14 = Tip
+  $o = LandFrom $l14.path @('-Branch', 'i14', '-Purpose', 'land i14 code undeclared')
+  Check '14 448 + a code land + no landExactTree -> exit 10, nothing pushed' ($code -eq 10 -and (Tip) -eq $before14) "$code :: $o"
+
+  # 15. a CODE land in a repo that declares landExactTree, with a reused cloud own-tree verdict and no exact-tree attest:
+  #     not pushed (its paths need an exact-tree verdict: land-gate-untrusted)
+  Set-Cfg -Declared -ExactTree
+  $l15 = Slot 'i15'; Commit $l15 @{ 'i15.txt' = 'i15' } 'i15'
+  $own15 = TreeOf $l15; Set-Green $own15 'cloud-land-gate'; $env:FAKE_GATE_REUSE = $own15
+  $before15 = Tip
+  $o = LandFrom $l15.path @('-Branch', 'i15', '-Purpose', 'land i15 code declared')
+  Check '15 448 + a code land + no exact-tree attest -> not pushed' ($code -ne 0 -and (Tip) -eq $before15 -and (Remote 'i15.txt') -ne 'i15') "$code :: $o"
+  Remove-Item Env:FAKE_PNPM_448, Env:FAKE_GATE_REUSE -ErrorAction SilentlyContinue
   Set-Cfg
 
   if ($fail) { Write-Host "FAIL land install suite ($fail)" -ForegroundColor Red; exit 1 }
   Write-Host "PASS land install suite"
   exit 0
 } finally {
-  Remove-Item Env:FAKE_PNPM_FAIL, Env:FAKE_PNPM_448, Env:FAKE_GATE_ATTEST, Env:AGENTQ_NO_LAND_INSTALL -ErrorAction SilentlyContinue
+  Remove-Item Env:FAKE_PNPM_FAIL, Env:FAKE_PNPM_448, Env:FAKE_GATE_ATTEST, Env:FAKE_GATE_REUSE, Env:AGENTQ_NO_LAND_INSTALL -ErrorAction SilentlyContinue
   if (-not $env:AGENTQ_KEEP_TMP) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
