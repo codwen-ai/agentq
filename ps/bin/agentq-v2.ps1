@@ -29,6 +29,7 @@ $script:GateExit = $null
 $script:GateFailedMembers = @()
 $script:GateLog = $null
 $script:GateAttest = @()
+$script:GateReuse = ''
 $script:PregateResult = $null
 # B4 (2026-12-24, ADR 0017): the land ticket this process holds (Invoke-GateRun links its gate's own tickets
 # to it, so the stall reaper can see a holder whose gate is queued or running), the New-Lease abort hook (a
@@ -4596,6 +4597,18 @@ function Get-GateAttest([string[]]$Lines) {
   }
   $jobs.ToArray()
 }
+# ADR 0030 (2026-12-26): a gate that skipped its cloud run because the land's OWN tree already had a fresh verdict says
+# so in its log (codai scripts/ops/cloud-land-gate.ps1 L367-431). Returns that own tree, or '' unless BOTH lines are
+# there - the reuse claim and the PASS resting on it (a claim the gate then DECLINED runs the cloud gate instead).
+function Get-GateReuse([string[]]$Lines) {
+  $own = ''; $pass = $false
+  foreach ($raw in @($Lines)) {
+    $ln = "$raw".TrimEnd()
+    if (-not $own -and $ln -match "^=== gate-verdict reuse: the land's own tree ([0-9a-f]{40,64}) already has a fresh verdict") { $own = $Matches[1]; continue }
+    if ($ln -match '^CLOUD-LAND-GATE: PASS \(reused a green verdict') { $pass = $true }
+  }
+  if ($own -and $pass) { $own } else { '' }
+}
 function Get-SlotHeadMark([string]$path) {
   $gd = "$(& git -C $path rev-parse --absolute-git-dir 2>$null)".Trim()
   $rl = if ($gd) { Join-Path $gd 'logs\HEAD' } else { '' }
@@ -4643,6 +4656,29 @@ function Get-LandExactPaths([string]$repoName, [string]$dir, [string]$from, [str
   $paths = @(& git -C $dir diff --name-only --no-renames $from $to 2>$null | Where-Object { $_ })
   if ($LASTEXITCODE) { return @("(the diff $(Short $from 12)..$(Short $to 12) could not be listed)") }
   @($paths | Where-Object { $p = "$_"; -not @($rxs | Where-Object { $p -match $_ }).Count })
+}
+# ADR 0030 (coordinator 56d6cfca, 2026-12-26): F3's one exception. With the land slot's deps stale, a gate PASS with no
+# exact-tree attest still counts when the gate ran NOTHING - it reused the verdict a cloud run recorded for the land's OWN
+# tree - and both hold: the land touches only paths the repo declares creditable on such a verdict (landExactTree; no
+# declaration fails closed), and agentq's own green ledger shows the verdict came from a cloud run (recorded by
+# cloud-land-gate, which writes it only after its evidence-judged cloud PASS, or verified 'attest').
+# Nothing ran on the stale deps, so F3's reason does not apply. Returns @{ ok; why; own; at; where }.
+function Test-LandDepsStaleReuse([string]$repoName, [string]$wt, [string]$onto, [string]$gate, [int]$gateExit, [string]$own, [object[]]$jobs) {
+  $r = @{ ok = $false; why = ''; own = $own; at = ''; where = '' }
+  if ($gateExit -ne 0) { $r.why = "the gate exited $gateExit"; return $r }
+  if (-not $own) { $r.why = 'the gate did not reuse an own-tree verdict'; return $r }
+  if (@($jobs | Where-Object { $_ }).Count) { $r.why = 'the gate ran a cloud job without attesting the tree it lands'; return $r }
+  $c = Get-Config
+  $m = if ($c -and $c.ContainsKey('landExactTree')) { $c['landExactTree'] } else { $null }
+  if (-not ($m -is [Collections.IDictionary]) -or -not $m.Contains($repoName) -or -not @(@($m[$repoName]) | Where-Object { "$_".Trim() }).Count) { $r.why = "landExactTree.$repoName declares no paths creditable on an own-tree verdict"; return $r }
+  $exact = @(Get-LandExactPaths $repoName $wt "origin/$onto" 'HEAD')
+  if ($exact.Count) { $r.why = "the land touches $($exact[0])$(if ($exact.Count -gt 1) { " and $($exact.Count - 1) more path(s)" }) outside landExactTree.$repoName"; return $r }
+  $e = Test-GreenTree $repoName $own $gate
+  if (-not $e) { $r.why = "the green ledger holds no fresh verdict for own tree $(Short $own 12)"; return $r }
+  $r.at = "$($e['at'])"; $r.where = "$($e['where'])"
+  if ($r.where -ne 'cloud-land-gate' -and "$($e['verified'])" -ne 'attest') { $r.why = "the own-tree verdict was recorded by '$($r.where)', not by a cloud run"; return $r }
+  $r.ok = $true
+  $r
 }
 # Runs the land gate through run-build in $dir. Sets $script:GateExit / $script:GateSec; output flows on.
 # P1 (2026-12-25, ADR 0023): -ExpectTree is the tree agentq means this gate to judge. It is handed to the gate command
@@ -4736,6 +4772,7 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName, [stri
   $script:GateSec = [int][math]::Round($sw.Elapsed.TotalSeconds)
   # The cloud evidence of THIS run (P1): the log(s) run-build wrote for this gate command since it started.
   $script:GateAttest = @()
+  $script:GateReuse = ''
   try {
     $ld = Join-Path $dir '.copilot-tmp\build-logs'
     $mine = @(Get-ChildItem -LiteralPath $ld -Filter '*.log' -File -ErrorAction SilentlyContinue | Where-Object { $_.CreationTimeUtc -ge $gateStartUtc.AddSeconds(-2) } | Sort-Object CreationTimeUtc)
@@ -4743,6 +4780,7 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName, [stri
       $lines = @([IO.File]::ReadAllLines($lf.FullName))
       if (-not $lines.Count -or "$($lines[0])".TrimEnd() -ne "=== $Gate") { continue }
       $script:GateAttest += @(@(Get-GateAttest $lines) | ForEach-Object { $_ | Add-Member -NotePropertyName log -NotePropertyValue $lf.FullName -Force -PassThru })
+      if (-not $script:GateReuse) { $script:GateReuse = Get-GateReuse $lines }
     }
   } catch {}
   # WHICH member failed (2026-11-26). The verdict used to be only the exit code, and the journal line
@@ -5788,10 +5826,17 @@ function Invoke-LandSet([object[]]$set) {
         }
         # F3 (ADR 0024 section 2): a gate that ran in THIS process judged the land slot's stale deps - its verdict, pass
         # or fail, proves nothing about the tree. Fail closed before the red/infra read, so nothing is quarantined.
+        # ADR 0030: unless the gate ran nothing and reused a CLOUD verdict for a docs-class land's own tree.
         if ($script:LandDepsStale -and "$($inEv.how)" -ne 'attest') {
-          Write-Journal @{ event = 'land-deps-stale-local-gate'; resource = $res; branch = $names; tree = $gateTree; exit = $gx; how = "$($inEv.how)"; paths = @($picked | ForEach-Object { $_.branch }); reason = "the land slot's deps are stale ($($script:LandDepsStale.why); the install could not run here: os error 448) and the gate ran without a cloud run attesting tree $(Short $gateTree 12)"; repo = $repo.Name }
-          [Console]::Error.WriteLine("land: NOT pushed - the land slot's deps are stale (the install could not run in this process: os error 448), and the gate ran here instead of in a cloud run that attested tree $(Short $gateTree 12). A gate on stale deps proves nothing either way, so nothing is quarantined: land again once the gate can run in the cloud, or from an unrestricted process.")
-          $o.failExit = 10; return
+          $reuse = Test-LandDepsStaleReuse $repo.Name $wt $Onto $Gate $gx $script:GateReuse $script:GateAttest
+          if ($reuse.ok) {
+            Write-Journal @{ event = 'land-deps-stale-reuse'; resource = $res; branch = $names; tree = $gateTree; ownTree = $reuse.own; at = $reuse.at; where = $reuse.where; paths = @($picked | ForEach-Object { $_.branch }); reason = "the land slot's deps are stale ($($script:LandDepsStale.why)), but the gate ran nothing: it reused the verdict a cloud run recorded for the land's own tree $(Short $reuse.own 12) ($($reuse.where), $($reuse.at)), and the land touches only landExactTree paths"; repo = $repo.Name }
+            Write-Output "land: the land slot's deps are stale, but the gate ran nothing - it reused the cloud verdict for the land's own tree $(Short $reuse.own 12) ($($reuse.at)) and the land touches only landExactTree paths: credited (ADR 0030)"
+          } else {
+            Write-Journal @{ event = 'land-deps-stale-local-gate'; resource = $res; branch = $names; tree = $gateTree; exit = $gx; how = "$($inEv.how)"; reuse = "$($reuse.why)"; paths = @($picked | ForEach-Object { $_.branch }); reason = "the land slot's deps are stale ($($script:LandDepsStale.why); the install could not run here: os error 448) and the gate ran without a cloud run attesting tree $(Short $gateTree 12)"; repo = $repo.Name }
+            [Console]::Error.WriteLine("land: NOT pushed - the land slot's deps are stale (the install could not run in this process: os error 448), and the gate ran here instead of in a cloud run that attested tree $(Short $gateTree 12) ($($reuse.why)). A gate on stale deps proves nothing either way, so nothing is quarantined: land again once the gate can run in the cloud, or from an unrestricted process.")
+            $o.failExit = 10; return
+          }
         }
         if ($gx) {
           # Classify the in-queue failure exactly as the pre-gate does (Get-GateFailureKind): this is the

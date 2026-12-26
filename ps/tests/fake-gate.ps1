@@ -45,6 +45,21 @@ if ($env:FAKE_GATE_ATTEST -eq '1') {
   )
   [IO.File]::WriteAllLines((Join-Path $ld "$jid-fake-gate.log"), [string[]]$body)
 }
+# An own-tree REUSE (codai scripts/ops/cloud-land-gate.ps1 L367-431): FAKE_GATE_REUSE=<tree> writes the log that gate leaves
+# when it skipped its cloud run because <tree>, the land's OWN tree, already had a fresh verdict - no cloud job, no attest.
+if ($env:FAKE_GATE_REUSE) {
+  $ld = Join-Path $Root '.copilot-tmp\build-logs'
+  New-Item -ItemType Directory -Force -Path $ld | Out-Null
+  $rid = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+  $gt = "$(git -C $Root rev-parse 'HEAD^{tree}' 2>$null)".Trim()
+  $body = @(
+    "=== $Command", "=== cwd $Root", "=== session $env:AGENTQ_SESSION  started $(Get-Date -Format o)", '',
+    "=== land-gate trees: land's OWN tree = $env:FAKE_GATE_REUSE ; rebased gate tree (HEAD^{tree}) = $gt",
+    "=== gate-verdict reuse: the land's own tree $env:FAKE_GATE_REUSE already has a fresh verdict ('$Command' passed 2026-12-26T16:00:00.000Z, cloud-land-gate, 1.2 h ago) - the rebased tree moved with main ($gt), the land's own content did not; skipping the ~212 s cloud run",
+    "CLOUD-LAND-GATE: PASS (reused a green verdict for the land's own tree - no cloud run)"
+  )
+  [IO.File]::WriteAllLines((Join-Path $ld "$rid-fake-gate.log"), [string[]]$body)
+}
 if ($bad) { exit 1 }
 # A PASSING gate records its verdict for the exact tree it judged, as codai's cloud gate wrapper does since 67b9d97d
 # (scripts/ci/cloud-gate-verdict.mjs): an empty file named after HEAD^{tree} in $env:FAKE_GATE_VERDICT_DIR (B5' tests,
