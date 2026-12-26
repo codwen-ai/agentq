@@ -76,9 +76,11 @@ Only the first two say nothing about the work. Measured on 2026-12-26:
   instead of re-diagnosing a bare `dead`.
 - job-start pays for the job-object probe with one emitted P/Invoke type per process, not a C# compile. The first cut ran
   Add-Type, which loaded the compiler into every job-start (+0.4 s idle, +1.3-2.4 s under load) and failed the jobs
-  suite's launch check in the batch-4+5 frozen run. A failure reads `unknown`, never an error. test-jobs pins that no
-  compiler loads and that job-start's recorded scope equals a compiled reference: job-start runs under StrictMode 3,
-  where an unset cache variable would make every scope a silent `unknown`.
+  suite's launch check in the batch-4+5 frozen run. A failure reads `unknown`, never an error. test-jobs pins that the
+  probe runs no Add-Type (a counting shadow function) and that job-start's recorded scope equals a compiled reference:
+  job-start runs under StrictMode 3, where an unset cache variable would make every scope a silent `unknown`. Counting
+  the loaded Microsoft.CodeAnalysis assemblies is no evidence: pwsh's multicore-JIT startup profile preloads them into
+  processes that never compile.
 - An older registry row has no host fields. Its cause is inferred only when every live agent host is newer than its last
   output; otherwise it is `unknown`. Inferred causes are never presented as certain.
 - Tests: test-jobs.ps1 (16 new checks, red on the batch-3 tools) and test-jobs-since.ps1 (2 new checks, red on the
