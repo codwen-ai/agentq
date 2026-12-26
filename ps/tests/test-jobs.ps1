@@ -280,16 +280,24 @@ Check 'wait-job -Pid with an unreadable exit code is DONE, not FAILED (documente
 
 # --- job-start -> registry -> jobs list -> done ------------------------------------------------------
 $cwd = Join-Path $tmp 'work'; New-Item -ItemType Directory -Force $cwd | Out-Null
+# The job HOLDS until this suite releases it (bounded at 120 s), so "returns at once" is read causally: job-start must
+# return while its job is still running. A runner that inherited our captured stdout makes job-start return only when
+# the job ENDS (measured once: 10 s job -> 10 s job-start). The bound this replaced (< 7 s against an 8 s job) measured
+# job-start's own startup instead: 7.5 s in the 2026-12-26 frozen run with 20+ peer agents, no handle involved.
+$release = Join-Path $tmp 'unit-ok.release'
+$hold = '$t = [Diagnostics.Stopwatch]::StartNew(); while (-not (Test-Path -LiteralPath ''' + ($release -replace "'", "''") + ''') -and $t.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }'
 $sw0 = [Diagnostics.Stopwatch]::StartNew()
-$o = (& pwsh -NoProfile -File $start -Label 'unit ok' -Command '"hello from job"; $in = [Console]::In.ReadLine(); "stdin-null=$($null -eq $in)"; Start-Sleep 8; Write-Error "to stderr" -ErrorAction Continue; exit 0' -Cwd $cwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+$o = (& pwsh -NoProfile -File $start -Label 'unit ok' -Command ('"hello from job"; $in = [Console]::In.ReadLine(); "stdin-null=$($null -eq $in)"; ' + $hold + '; Write-Error "to stderr" -ErrorAction Continue; exit 0') -Cwd $cwd -ExpectedMin 1 -Json) | ConvertFrom-Json
 $launchSec = $sw0.Elapsed.TotalSeconds
-Check 'job-start returns at once even when its output is captured (no inherited handles)' ($launchSec -lt 7) "$([math]::Round($launchSec,1))s"
 $jf = Join-Path $env:AGENTQ_HOME "jobs\$($o.id).json"
 Check 'job-start writes the registry json' (Test-Path $jf)
 $reg = Get-Content $jf -Raw | ConvertFrom-Json
+$logAtReturn = "$(Get-Content -LiteralPath $reg.log -Raw -ErrorAction SilentlyContinue)"
+Check 'job-start returns at once even when its output is captured (no inherited handles): its job is still running when it returns' ($reg.state -eq 'running' -and $logAtReturn -notmatch '(?m)^(EXIT=|DONE)') "returned after $([math]::Round($launchSec,1))s; state=$($reg.state); EXIT/DONE in the log=$($logAtReturn -match '(?m)^(EXIT=|DONE)')"
 Check 'registry has pid, pidStart, log, host, ownerPid, state running' ($reg.pid -gt 0 -and $reg.pidStart -and $reg.log.StartsWith("$cwd\.copilot-tmp\jobs\", [StringComparison]::OrdinalIgnoreCase) -and $reg.host -and $reg.ownerPid -gt 0 -and $reg.state -eq 'running') (($reg | ConvertTo-Json -Compress) + " cwd=$cwd")
 $lst = (& pwsh -NoProfile -File $jobs list -Json) | ConvertFrom-Json
 Check 'jobs list shows the running job' (@($lst | Where-Object { $_.id -eq $o.id -and $_.state -in 'running', 'starting' }).Count -eq 1) (($lst | ConvertTo-Json -Compress))
+Set-Content -LiteralPath $release -Value 'go'
 $r = Run-Wait @('-JobId', $o.id, '-EveryS', '0.3', '-MaxSec', '60')
 Check 'wait-job -JobId DONE' ($r.code -eq 0) "code=$($r.code) $($r.out)"
 Start-Sleep -Milliseconds 800
@@ -522,6 +530,41 @@ $hs = (& pwsh -NoProfile -File $start -Label 'dc host capture' -Command '"x"' -C
 Remove-Item Env:AGENTQ_JOB_HOST_NAMES
 $hr = Get-Content (Join-Path $env:AGENTQ_HOME "jobs\$($hs.id).json") -Raw | ConvertFrom-Json
 Check 'ADR 0026: job-start records hostPid (the nearest host ancestor, not itself), hostStart, jobScope, bootAt' ($hr.hostPid -eq $PID -and $hr.hostStart -and $hr.hostName -eq 'pwsh' -and $hr.jobScope -in 'kill-on-close', 'job', 'none', 'unknown' -and $hr.bootAt) ($hr | Select-Object hostPid, hostStart, hostName, jobScope, bootAt | ConvertTo-Json -Compress)
+# (f2) the job-object probe compiles no C#: Add-Type -TypeDefinition loaded the C# compiler into EVERY job-start
+# (+0.4 s idle, +1.3-2.4 s under load). The emitted P/Invoke must still answer exactly like a compiled one, in a probe
+# process (counted BEFORE the reference compiles) and in job-start's own record, which runs under StrictMode 3: a cache
+# variable read before it is set throws there, and the probe's catch would turn every jobScope into a silent 'unknown'.
+$probe = Join-Path $tmp 'scope-probe.ps1'
+Set-Content -LiteralPath $probe -Value @'
+param([string]$Lib)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 3
+. $Lib
+$scope = (Get-JobHostInfo $PID).jobScope
+$compiler = @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -like 'Microsoft.CodeAnalysis*' }).Count
+Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices;
+public static class AqJobScopeReference {
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  [DllImport("kernel32.dll")] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
+  [DllImport("kernel32.dll")] static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returnLength);
+  public static string Scope() {
+    bool inJob;
+    if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inJob)) return "unknown";
+    if (!inJob) return "none";
+    int size = IntPtr.Size == 8 ? 144 : 112;
+    IntPtr buf = Marshal.AllocHGlobal(size);
+    try {
+      if (!QueryInformationJobObject(IntPtr.Zero, 9, buf, size, IntPtr.Zero)) return "job";
+      return (((uint)Marshal.ReadInt32(buf, 16)) & 0x2000) != 0 ? "kill-on-close" : "job";
+    } finally { Marshal.FreeHGlobal(buf); }
+  }
+}
+"@
+"$scope|$compiler|$([AqJobScopeReference]::Scope())"
+'@
+$pr = @("$(& pwsh -NoProfile -File $probe -Lib (Join-Path $Bin 'agentq-jobs-lib.ps1'))".Trim() -split '\|')
+Check 'ADR 0026: the job-object probe loads no C# compiler (job-start latency) and answers like a compiled reference, in job-start''s record too' ($pr.Count -eq 3 -and $pr[1] -eq '0' -and $pr[2] -ne 'unknown' -and $pr[0] -eq $pr[2] -and $hr.jobScope -eq $pr[2]) "probe=$($pr[0]) compiler-assemblies=$($pr[1]) reference=$(if ($pr.Count -ge 3) { $pr[2] }) job-start-recorded=$($hr.jobScope)"
 # (g) one host-name list in two files: the jobs library's default is agentq.ps1's AgentHostNames
 $aqNames = [regex]::Match((Get-Content -LiteralPath $aq -Raw), '(?m)^\$script:AgentHostNames = (@\(.*\))').Groups[1].Value
 $jlNames = [regex]::Match((Get-Content -LiteralPath (Join-Path $Bin 'agentq-jobs-lib.ps1') -Raw), '(?m)^\$script:JobHostNamesDefault = (@\(.*\))').Groups[1].Value
