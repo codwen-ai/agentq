@@ -211,15 +211,23 @@ Check 'propose-applied journaled' (@(Journal | Where-Object event -eq 'propose-a
 # 11. idle-yield watchdog: a holder sleeping (no CPU) for > idleYieldMin flips yielded=true, and a
 #     gate waiter then runs beside it. (~70 s: the watchdog samples every 60 s.)
 @{ machineCap = 1; quickBurst = 0; agingMin = 0; idleYieldMin = 1; idleCpuSec = 10; overridesPerHour = 3; minFreeCommitGB = 0 } | ConvertTo-Json | Set-Content $cfgFile
-$h = Start-Run $repo2 'sleepy' 'gate' 'Start-Sleep -Seconds 100'
+# Sentinel, like cases 3 and 4 (2026-12-26, batch 4+5 frozen run #6: waitSec=1 holderAlive=False). A 100 s `Start-Sleep`
+# holder expired before the beside run finished: the watchdog samples every 60 s and a pwsh start took 10-40 s on a box
+# at 100 % CPU, so `holderAlive` hung on wall clock. The holder now idles until this case releases it - a 250 ms
+# Test-Path poll burns no CPU to speak of, so the watchdog still reads it idle - which makes `holderAlive` true by
+# construction, and the check judges what it is about: the gate run was admitted BESIDE the yielded holder.
+$release11 = Join-Path $tmp 'release11'
+$h = Start-Run $repo2 'sleepy' 'gate' "while (-not (Test-Path '$release11')) { Start-Sleep -Milliseconds 250 }"
 $yielded = Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'sleepy' -and $_.PSObject.Properties['yielded'] -and $_.yielded }).Count -ge 1 } 95
 Check 'idle watchdog marks sleeping holder yielded' ([bool]$yielded) ''
 & pwsh -NoProfile -File $aq run -Resource build -Purpose 'beside-idle' -Lane gate -MinFreeGB 0 -TimeoutMin 1 -Repo $repo -- pwsh -NoProfile -Command 'exit 0' 2>$null
-# waitSec, not wall clock (see test 3): the holder sleeps ~100 s, so a run that had to wait for it
-# shows waitSec far above 10.
+# waitSec, not wall clock (see test 3): the holder idles until it is released, so a run that had to wait for it
+# could not start at all (it would time out after -TimeoutMin 1).
 $rc = $LASTEXITCODE; $ws = WaitSecOf 'beside-idle'; $holderAlive = -not $h.HasExited
 Check 'gate runs beside an idle-yielded holder' ($rc -eq 0 -and $ws -ge 0 -and $ws -lt 10 -and $holderAlive) "exit $rc waitSec=$ws holderAlive=$holderAlive"
 Check 'idle-yield journaled' (@(Journal | Where-Object event -eq 'idle-yield').Count -ge 1)
+New-Item -ItemType File -Path $release11 -Force | Out-Null
+$h.WaitForExit(20000) | Out-Null
 Stop-Process -Id $h.Id -Force -ErrorAction SilentlyContinue
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
