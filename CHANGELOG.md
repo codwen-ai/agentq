@@ -20,6 +20,9 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - `status` also skips a sampled JSON with no `resource` and names it under `== QUEUE CHURN`, like an unreadable
     one; a queue whose only file is a burst record is no longer reported as churn.
   - `prune`: an idle queue folder whose only JSON is `cloud-live.json` holds no ticket and goes like any other.
+  - `bump` died the same way (reported by WS4 e95a2bc9): its ticket lookup read ONE sample per queue folder,
+    unguarded. It now takes the folder's resource from its first READABLE ticket, so a ticket released or caught
+    mid-write between the listing and the read no longer fails the verb for every queue.
 - **A land hold can be bounded: past `landHoldTimeoutMin` the holder gives the lock up and its re-run re-queues at the
   HEAD - default OFF (2026-12-26, coordinator 56d6cfca, throughput 3, ADR 0029).** A holder whose gate never comes
   back held land:<repo> with no bound: no reaper touches a live holder with a gate in flight.
