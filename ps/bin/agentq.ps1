@@ -890,10 +890,18 @@ function Test-Alive($t) {
   $true
 }
 
+# THE definition of "this file in a queue folder is a ticket", by NAME: exactly what New-Ticket publishes,
+# '{0:D8}-{1}.json' -f $seq, $id. Everything else there is not a ticket and is never read as one -
+# adaptive.json, burst.json, cloud-live.json (ADR 0021), capacity, seq, the .hb/.wedged/.tmp sidecars.
+# (2026-12-26: cloud-live.json, the only *.json of an idle verify:codai queue, was sampled as a ticket and
+# `status` died on its missing `resource`.) \d{8,}: a seq past 99999999 is still a ticket (fail closed).
+# agentq-sync.ps1 runs in its own process and repeats this regex text; keep the two identical.
+function Test-TicketFileName([string]$name) { $name -match '^\d{8,}-[^.\\/]+\.json$' }
+
 function Read-Tickets([string]$res) {
   $dir = QPath $res
   if (-not (Test-Path $dir)) { return @() }
-  @(Get-ChildItem $dir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object Name -ne 'adaptive.json' | Sort-Object Name | ForEach-Object {
+  @(Get-ChildItem $dir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { Test-TicketFileName $_.Name } | Sort-Object Name | ForEach-Object {
       try {
         $raw = $null
         for ($r = 0; $r -lt 5; $r++) {
@@ -2098,9 +2106,10 @@ function Assert-OverrideBudget([string]$verb) {
 function Find-MyTickets {
   $out = @()
   foreach ($d in @(Get-ChildItem $QDir -Directory -ErrorAction SilentlyContinue)) {
-    $sample = Get-ChildItem $d.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object Name -ne 'adaptive.json' | Select-Object -First 1
+    $sample = Get-ChildItem $d.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { Test-TicketFileName $_.Name } | Select-Object -First 1
     if (-not $sample) { continue }
-    $res = (Get-Content $sample.FullName -Raw | ConvertFrom-Json -DateKind String).resource
+    $res = "$(P (Get-Content $sample.FullName -Raw | ConvertFrom-Json -DateKind String) 'resource' '')"
+    if (-not $res) { continue }
     # Selector, in order of preference (2026-11-23): -Id names ONE ticket; -Session names a session;
     # bare matches the CALLER's own session. Before this there was no -Session, and the bare form
     # silently matched whichever session the env resolved to - so a waiter could bump a SIBLING's ticket.
@@ -2119,12 +2128,14 @@ function Find-MyTickets {
 # PERF (2026-11-26). `status` enumerates the ~120 resource directories TWICE (the queue table and the
 # `== MINE` line) and every per-directory Get-ChildItem costs 2-5 ms even when the directory is empty,
 # which almost all of them are (measured: 120 dirs, 4 with a JSON file). ONE recursive walk of the whole
-# queue tree costs 53 ms. The map is directory -> its JSON files, so a directory with no file is absent -
-# exactly the set the old loops skipped after a wasted enumeration.
+# queue tree costs 53 ms. The map is directory -> its TICKET files (Test-TicketFileName) plus its burst
+# record, which `status` reads from the same walk; a directory with neither is absent - exactly the set the
+# old loops skipped after a wasted enumeration. Nothing else there (adaptive.json, cloud-live.json, a .tmp)
+# can make a directory look like a queue with work in it.
 function Get-QueueIndex {
   $map = @{}
   foreach ($f in @(Get-ChildItem $QDir -Recurse -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
-    if ($f.Name -eq 'adaptive.json') { continue }
+    if ($f.Name -ne 'burst.json' -and -not (Test-TicketFileName $f.Name)) { continue }
     $k = $f.DirectoryName
     if (-not $map.ContainsKey($k)) { $map[$k] = [System.Collections.ArrayList]::new() }
     [void]$map[$k].Add($f)
@@ -2132,9 +2143,9 @@ function Get-QueueIndex {
   $map
 }
 function Get-QueueSample($files) {
-  # burst.json is a BURST record, not a ticket: `status` (and the burst read below) keeps it in the same
-  # directory, so a resource whose only *.json is a burst record must not be represented by one.
-  foreach ($f in $files) { if ($f.Name -notin 'adaptive.json', 'burst.json') { return $f } }
+  # Only a ticket represents its resource: the burst record next to the tickets never does, so a directory
+  # whose only indexed file is burst.json has no sample.
+  foreach ($f in $files) { if (Test-TicketFileName $f.Name) { return $f } }
   $null
 }
 function Get-SessionTickets([string]$sess, [bool]$OnlyWaiting, $qidx = $null) {
@@ -2152,7 +2163,8 @@ function Get-SessionTickets([string]$sess, [bool]$OnlyWaiting, $qidx = $null) {
       try { if ([IO.File]::ReadAllText($f.FullName).Contains("`"$sess`"")) { $maybe = $true; break } } catch { }
     }
     if (-not $maybe) { continue }
-    $res = ([IO.File]::ReadAllText($sample.FullName) | ConvertFrom-Json -DateKind String).resource
+    $res = try { "$(P ([IO.File]::ReadAllText($sample.FullName) | ConvertFrom-Json -DateKind String) 'resource' '')" } catch { '' }
+    if (-not $res) { continue }
     $live = @(Get-Live $res); $cap = Get-Capacity $res
     foreach ($t in $live) {
       if ("$($t.session)" -ne "$sess") { continue }
@@ -3184,8 +3196,13 @@ function Show-Status {
       $raw = Read-JsonFile $sample.FullName
       if ($raw -is [string]) { $raw = $null }
     }
+    # no ticket in this directory (its only indexed file is a burst record): nothing to show, not churn
+    if (-not $sample) { continue }
     if (-not $raw) { if ("$k") { $churn += "$k" }; continue }
-    $res = $raw.resource
+    # 2026-12-26: a sampled JSON with no `resource` is skipped and COUNTED like the unreadable case above -
+    # under StrictMode a bare `.resource` threw and took the whole verb down (reported by COST 7e819f2d).
+    $res = "$(P $raw 'resource' '')"
+    if (-not $res) { if ("$k") { $churn += "$k" }; continue }
     if (-not $All -and $repo -and $res -notmatch "(^|:)$([regex]::Escape($repo.Name))(:|$)" -and $res -notin 'build:machine', 'gate:machine') { continue }
     # B) the negative ledger for this land queue (branch -> {at,tree,reason}), read once per resource.
     $qmap = if ($res -like 'land:*') { Get-LandQuarantine (Get-ResourceRepo $res) } else { $null }

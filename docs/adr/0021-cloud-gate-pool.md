@@ -37,7 +37,9 @@ local gate waiters, is parked.
    Ranking (priority, in-lock gate first, fair share) is unchanged inside a pool.
 3. **One definition of "live".** The count is the wrapper's own `-ListLive -Json`, run from the repo's shared clone
    (main).
-   - It is cached in `<queue>\cloud-live.json` for `cacheSec`.
+   - It is cached in `<queue>\cloud-live.json` for `cacheSec`. That file lives in the queue folder but is not a ticket:
+     a ticket is known by its NAME (`<seq>-<id>.json`, `Test-TicketFileName` in agentq.ps1), so no queue listing
+     reads the cache as one (2026-12-26: `status` died on it while verify:codai held no ticket).
    - A cloud gate waiter refreshes it BEFORE the scheduler mutex, one refresher at a time.
    - Each change of the count, and each failure, is journaled (`cloud-live`).
 4. **Fail closed.** A count older than `maxAgeMin`, a failed run, a timeout or output without `liveCount` gives the

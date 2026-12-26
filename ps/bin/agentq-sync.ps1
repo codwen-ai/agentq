@@ -230,7 +230,9 @@ function Get-Tickets {
     # burst, beside-batch, burst overrides). The hub derives roles by position ("first capacity
     # live tickets hold"), so publish holders first (seq) and waiters after (seq + 1e9), and a
     # capacity of max(cap, holders). Full lane/prio columns in the hub: devcloud DC-060.
-    $files = @(Get-ChildItem $d.FullName -Filter '*.json' -File)
+    # Tickets only, by NAME - the same regex as Test-TicketFileName in agentq.ps1 (THE definition; this script
+    # runs in its own process and cannot call it). burst.json carries a `resource` but no seq/pid/created.
+    $files = @(Get-ChildItem $d.FullName -Filter '*.json' -File | Where-Object { $_.Name -match '^\d{8,}-[^.\\/]+\.json$' })
     $heldCount = @($files | Where-Object { try { $x = Get-Content $_.FullName -Raw | ConvertFrom-Json; $x.PSObject.Properties['v'] -and $x.PSObject.Properties['held'] -and $x.held } catch { $false } }).Count
     foreach ($f in $files) {
       try { $t = Get-Content $f.FullName -Raw | ConvertFrom-Json -DateKind String } catch { continue }

@@ -383,7 +383,7 @@ try {
   1..301 | ForEach-Object { Put (Join-Path $coord "notices\n-$_.txt") '' }
   1..101 | ForEach-Object { [IO.Directory]::CreateDirectory((Join-Path $coord "queues\build_r$_")) | Out-Null }
   Put (Join-Path $coord 'queues\build_r1\adaptive.json') '{}'           # not a ticket: the folder still counts as empty
-  Put (Join-Path $coord 'queues\build_busy\0001.json') '{"id":"t"}'     # a ticket: not empty
+  Put (Join-Path $coord 'queues\build_busy\00000001-busy0001.json') '{"id":"busy0001"}'   # a ticket (New-Ticket's <seq>-<id>.json name): not empty
   [IO.File]::WriteAllText($cfg, '{"taskSlotsPerRepo":3,"taskSlotsMachine":5,"minFreeCommitGB":0,"journalRotateMB":0.001}')
   Put (Join-Path $coord 'journal.jsonl') ('x' * 4096)
   $r = DJ -All
@@ -392,6 +392,16 @@ try {
   Check '11 queue folders without a ticket > 100 -> warn' (@($rows | Where-Object { $_.subject -eq 'queues' -and $_.detail -match '^101 of 102' }).Count -eq 1) $raw
   Check '11 journal over 1.5x journalRotateMB -> warn' (@($rows | Where-Object { $_.subject -eq 'journal' }).Count -eq 1) $raw
   Check '11 warnings only: exit 0' ($code -eq 0 -and $r.problems -eq 0 -and $r.warnings -eq 3) $raw
+
+  # ---- 11b cloud-live.json is not a ticket (2026-12-26) ---------------------------------------------
+  # ADR 0021 caches the cloud pool's live count in <queue>\cloud-live.json; a ticket is known by its NAME
+  # (Test-TicketFileName), so a folder holding only that cache is counted as holding no ticket.
+  Reset-State
+  Put (Join-Path $coord 'queues\verify_repo\cloud-live.json') '{"repo":"repo","at":"2026-12-26T00:00:00.0000000Z","ok":true,"liveCount":2,"members":["ws-a"],"ms":90,"error":""}'
+  Put (Join-Path $coord 'queues\build_busy\00000001-busy0001.json') '{"id":"busy0001"}'
+  $r = DJ -All
+  $sum = @($r.rows | Where-Object { $_.check -eq 'state-size' -and $_.kind -eq 'summary' }) | Select-Object -First 1
+  Check '11b a folder whose only JSON is cloud-live.json counts as holding no ticket' ($code -eq 0 -and $sum -and "$($sum.detail)" -match 'queue folders 2 \(1 without a ticket\)') "code=$code :: $(if ($sum) { $sum.detail } else { $raw })"
 
   # ---- 12 a check that throws does not stop the others ---------------------------------------------
   Reset-State

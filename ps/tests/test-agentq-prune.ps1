@@ -281,6 +281,20 @@ try {
   }
   Check '10 ticket created during the mutex wait survives' (-not $lost -and (Has $raceTicket) -and (Has 'queues\race_one\seq')) $rep
   Check '10 the re-check under the mutex ran (not a timeout skip)' ($exercised) "tries=$tries"
+
+  # ---- 11 cloud-live.json is not a ticket (2026-12-26) ---------------------------------------------
+  # ADR 0021 caches the cloud pool's live count in <queue>\cloud-live.json. A ticket is known by its NAME
+  # (Test-TicketFileName), so an idle folder whose only JSON is that cache is ticket-less like any other,
+  # and a real ticket next to it still keeps its folder whole.
+  $clJson = @{ repo = 'r'; at = (Iso $NowU.AddHours(-72)); ok = $true; liveCount = 2; members = @('ws-a'); ms = 90; error = '' }
+  $null = Put 'queues\verify_idle\capacity' '1' 72; $null = Put 'queues\verify_idle\seq' '4' 72
+  $null = Put 'queues\verify_idle\cloud-live.json' $clJson 72; AgeDir 'queues\verify_idle' 72
+  $null = Put 'queues\verify_busy\capacity' '1' 72; $null = Put 'queues\verify_busy\seq' '4' 72
+  $null = Put 'queues\verify_busy\cloud-live.json' $clJson 72
+  $null = Put 'queues\verify_busy\00000004-0a0b0c0d.json' $ticketJson 72; AgeDir 'queues\verify_busy' 72
+  $o = AQ prune
+  Check '11 an idle folder whose only JSON is cloud-live.json holds no ticket: removed' ($code -eq 0 -and -not (Has 'queues\verify_idle')) $o
+  Check '11 cloud-live.json beside a real ticket: the folder is kept whole' ((Has 'queues\verify_busy\00000004-0a0b0c0d.json') -and (Has 'queues\verify_busy\cloud-live.json') -and (Has 'queues\verify_busy\seq')) $o
 } finally {
   Stop-Process -Id $sleeper.Id -Force -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
