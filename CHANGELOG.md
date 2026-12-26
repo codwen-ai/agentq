@@ -6,6 +6,20 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`agentq status` no longer dies when a verify queue holds only its cloud-live cache: a queue file is a ticket by
+  its NAME (2026-12-26, reported by COST 7e819f2d).**
+  - Symptom: `status` exited 1 with `The property 'resource' cannot be found on this object` whenever verify:codai had
+    no ticket, and worked again as soon as a real ticket sorted before the cache.
+  - Cause: ADR 0021 caches the cloud pool's live count in the queue folder as `cloud-live.json` (no `resource`), and
+    every queue listing took any `*.json` other than `adaptive.json`/`burst.json` for a ticket. `status` sampled the
+    cache and read `.resource` under StrictMode.
+  - Fix: ONE predicate, `Test-TicketFileName` in agentq.ps1 - a ticket is `<seq>-<id>.json`, the name New-Ticket
+    writes. Every queue listing that reads tickets uses it: Read-Tickets, the `status` index and sample, `bump`,
+    sweep's two reap loops, lease activity, the holder-gate check, `prune` and the doctor's state-size count
+    (`agentq-sync.ps1` runs in its own process and repeats the regex).
+  - `status` also skips a sampled JSON with no `resource` and names it under `== QUEUE CHURN`, like an unreadable
+    one; a queue whose only file is a burst record is no longer reported as churn.
+  - `prune`: an idle queue folder whose only JSON is `cloud-live.json` holds no ticket and goes like any other.
 - **A land hold can be bounded: past `landHoldTimeoutMin` the holder gives the lock up and its re-run re-queues at the
   HEAD - default OFF (2026-12-26, coordinator 56d6cfca, throughput 3, ADR 0029).** A holder whose gate never comes
   back held land:<repo> with no bound: no reaper touches a live holder with a gate in flight.

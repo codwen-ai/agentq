@@ -628,8 +628,7 @@ function Test-DoctorStateSize {
       $queues++
       $has = $false
       foreach ($tf in [IO.Directory]::EnumerateFiles($qd, '*.json')) {
-        $tn = [IO.Path]::GetFileName($tf)
-        if ($tn -ne 'adaptive.json' -and $tn -ne 'burst.json') { $has = $true; break }
+        if (Test-TicketFileName ([IO.Path]::GetFileName($tf))) { $has = $true; break }
       }
       if (-not $has) { $emptyQ++ }
     }

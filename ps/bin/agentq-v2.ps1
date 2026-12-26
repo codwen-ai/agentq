@@ -374,7 +374,7 @@ function Get-ExtraLeaseActivity {
   $acts = @()
   try {
     foreach ($d in @(Get-ChildItem $QDir -Directory -ErrorAction SilentlyContinue)) {
-      foreach ($f in @(Get-ChildItem -LiteralPath $d.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+      foreach ($f in @(Get-ChildItem -LiteralPath $d.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { Test-TicketFileName $_.Name })) {
         try {
           $t = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json -DateKind String
           if (-not $t.repo -or -not (Test-Alive $t)) { continue }
@@ -3208,7 +3208,7 @@ function Invoke-Sweep {
   # OQ-007: `status` no longer reaps; dead tickets of resources nobody queues on are reaped here.
   $reaped = 0
   foreach ($qd in @(Get-ChildItem $QDir -Directory -ErrorAction SilentlyContinue)) {
-    foreach ($tf in @(Get-ChildItem -LiteralPath $qd.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'adaptive.json', 'burst.json' })) {
+    foreach ($tf in @(Get-ChildItem -LiteralPath $qd.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { Test-TicketFileName $_.Name })) {
       try {
         $t = Get-Content -LiteralPath $tf.FullName -Raw | ConvertFrom-Json -DateKind String
         if (-not (P $t 'resource' '') -or (Test-Alive $t)) { continue }
@@ -3227,7 +3227,7 @@ function Invoke-Sweep {
     $stallMin = Get-LandStallMin
     $seenRes = @{}
     foreach ($qd in @(Get-ChildItem $QDir -Directory -ErrorAction SilentlyContinue)) {
-      foreach ($tf in @(Get-ChildItem -LiteralPath $qd.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'adaptive.json', 'burst.json' })) {
+      foreach ($tf in @(Get-ChildItem -LiteralPath $qd.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { Test-TicketFileName $_.Name })) {
         try {
           $t = Get-Content -LiteralPath $tf.FullName -Raw | ConvertFrom-Json -DateKind String
           $tRes = "$(P $t 'resource' '')"
@@ -4335,7 +4335,7 @@ function Test-HolderGateTicketLive([object]$h) {
   if (-not $hid) { return $false }
   try {
     foreach ($d in @(Get-ChildItem -LiteralPath $QDir -Directory -ErrorAction SilentlyContinue)) {
-      foreach ($f in @(Get-ChildItem -LiteralPath $d.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+      foreach ($f in @(Get-ChildItem -LiteralPath $d.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { Test-TicketFileName $_.Name })) {
         $raw = $null
         try { $raw = [IO.File]::ReadAllText($f.FullName) } catch { continue }
         if (-not $raw -or -not $raw.Contains($hid)) { continue }
