@@ -1,7 +1,7 @@
 # agentq prune (ADR 0009 stage 0, OQ-006): delete state nobody needs any more, and nothing else.
 # Dot-sourced by agentq.ps1 INSIDE its script scope (verb `prune`, and `sweep` calls Invoke-Prune -Quiet):
 # it reads the parsed arguments $WhatIf, $Days, $Json and the layout $Root, $QDir, $RDir, and uses the
-# helpers Get-Config, Write-Journal, Now, Iso, ParseUtc, Safe, P, Get-WtRoot, Get-ProcStart.
+# helpers Get-Config, Write-Journal, Now, Iso, ParseUtc, Safe, P, Get-WtRoot, Get-ProcStart, Test-TicketFileName.
 #
 # Baseline that motivated it (2026-11-11): 3,893 agent files, 3,234 job files, 608 notices, 91 release
 # records and 227 ticket-less queue folders in one user store; every `status`/sync call walked them.
@@ -15,10 +15,12 @@
 #   notices   <Root>/notices/*.jsonl    older than noticesDays (7).
 #   releases  <RDir>/*.json             process not alive AND phaseAt (else file time) older than
 #                                       releasesDays (7). A live pid is never removed.
-#   queueFolders <QDir>/<name>/         no ticket (a ticket = *.json other than adaptive.json/burst.json),
-#                                       name != build_machine, every file AND the folder itself idle for
-#                                       queueIdleHours (24), and no sticky capacity other than 1 (a
-#                                       `-Capacity n` given once lives only in that folder). Checked +
+#   queueFolders <QDir>/<name>/         no ticket (a ticket is known by its NAME, Test-TicketFileName in
+#                                       agentq.ps1: <seq>-<id>.json; adaptive.json, burst.json and
+#                                       cloud-live.json are not tickets), name != build_machine, every file
+#                                       AND the folder itself idle for queueIdleHours (24), and no sticky
+#                                       capacity other than 1 (a `-Capacity n` given once lives only in
+#                                       that folder). Checked +
 #                                       deleted under the same named mutex New-Ticket takes
 #                                       (Global\agentq-<name>), 2 s timeout -> skipped; see the note
 #                                       at the delete for what that mutex does not cover. Never in a
@@ -190,7 +192,7 @@ function Invoke-Prune {
     foreach ($d in @([IO.Directory]::EnumerateDirectories($QDir))) {
       $name = Split-Path $d -Leaf
       $files = @([IO.Directory]::EnumerateFiles($d))
-      $tickets = @($files | Where-Object { $_.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase) -and (Split-Path $_ -Leaf) -notin 'adaptive.json', 'burst.json' })
+      $tickets = @($files | Where-Object { Test-TicketFileName (Split-Path $_ -Leaf) })
       $hasSub = @([IO.Directory]::EnumerateDirectories($d)).Count -gt 0
       # idle = every file and the folder itself older than the cut, and no sticky capacity to lose
       $allIdle = {
@@ -215,7 +217,7 @@ function Invoke-Prune {
           # those two lines, on a resource idle for queueIdleHours. Closing it needs New-Ticket to
           # (re)create the folder after it takes the mutex.
           $files2 = @([IO.Directory]::EnumerateFiles($d))
-          $tickets2 = @($files2 | Where-Object { $_.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase) -and (Split-Path $_ -Leaf) -notin 'adaptive.json', 'burst.json' })
+          $tickets2 = @($files2 | Where-Object { Test-TicketFileName (Split-Path $_ -Leaf) })
           if ($tickets2.Count -eq 0 -and (& $allIdle $files2)) { Remove-PruneItem $st 'queueFolders' $d $true; continue }
           Add-PruneKept $st 'queueFolders'
         } finally { if ($got) { try { $m.ReleaseMutex() } catch {} }; $m.Dispose() }

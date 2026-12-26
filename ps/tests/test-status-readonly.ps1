@@ -194,6 +194,40 @@ try {
     }
   } finally { Stop-Job $job -ErrorAction SilentlyContinue; $churnCycles = (Receive-Job $job | Select-Object -Last 1); Remove-Job $job -Force -ErrorAction SilentlyContinue }
   Check '4b status survives a queue file deleted mid-read (12 runs against a live churn hammer)' ($bad.Count -eq 0) (($bad -join ', ') + " cycles=$churnCycles churnLines=$churnSaw")
+
+  # --- 5. a queue folder whose only JSON is NOT a ticket (2026-12-26, reported by COST 7e819f2d) -------
+  # Live: `agentq status` exited 1 with "The property 'resource' cannot be found on this object" whenever
+  # verify:codai held no ticket. ADR 0021 caches the cloud pool's live count IN that queue folder as
+  # cloud-live.json (repo/at/ok/liveCount/members/ms/error - no `resource`), and the queue listings took any
+  # *.json other than adaptive.json/burst.json for a ticket, so the cache was sampled as one. A ticket is
+  # known by its NAME now (Test-TicketFileName). A fresh state folder keeps this case on its own.
+  $env:AGENTQ_HOME = Join-Path $tmp 'coord5'
+  $vq = Join-Path $env:AGENTQ_HOME 'queues\verify_repo'; New-Item -ItemType Directory -Force $vq | Out-Null
+  [IO.File]::WriteAllText((Join-Path $vq 'capacity'), '1'); [IO.File]::WriteAllText((Join-Path $vq 'seq'), '1')
+  $cl = [ordered]@{ repo = 'repo'; at = [DateTime]::UtcNow.ToString('o'); ok = $true; liveCount = 2; members = @('ws-a', 'ws-b'); ms = 120; error = '' }
+  [IO.File]::WriteAllText((Join-Path $vq 'cloud-live.json'), ($cl | ConvertTo-Json -Compress), $utf8)
+  function ErrLines([string]$out) { (($out -split "`n") | Where-Object { $_ -match 'Exception|cannot be found|InvalidJson' }) -join ' | ' }
+  # (a) the cache is the folder's only JSON: no crash, no ticket row, and no churn report either
+  $o = AQ status; $c = $code; $e = ErrLines $o
+  Check '5a only cloud-live.json in a queue folder: status exits 0' ($c -eq 0 -and $e -eq '') "code=$c :: $e"
+  Check '5a only cloud-live.json in a queue folder: not reported as queue churn' ($c -eq 0 -and $o -notmatch 'QUEUE CHURN') "code=$c :: $((($o -split "`n") | Where-Object { $_ -match 'CHURN' }) -join ' | ')"
+  $o = AQ status -Json; $c = $code
+  $j5 = try { $o | ConvertFrom-Json } catch { $null }
+  Check '5a only cloud-live.json in a queue folder: status -Json exits 0, parses, no ticket row' ($c -eq 0 -and $null -ne $j5 -and @($j5.tickets).Count -eq 0) "code=$c :: $(ErrLines $o)"
+  # (b) the same folder plus one real ticket (a live holder: this process) - the ticket is still a row
+  $meStart = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
+  $vt = [ordered]@{ id = 'vgate5b1'; seq = 1; resource = 'verify:repo'; pid = $PID; procStart = $meStart; session = 'holder5'; purpose = 'verify probe'; cmd = 'x'; repo = $repo; created = [DateTime]::UtcNow.ToString('o'); v = 3; lane = 'gate'; prio = 0; bump = 0; held = $true; ready = $true }
+  [IO.File]::WriteAllText((Join-Path $vq '00000001-vgate5b1.json'), ($vt | ConvertTo-Json), $utf8)
+  [IO.File]::WriteAllText((Join-Path $vq '00000001-vgate5b1.json.hb'), '', $utf8)
+  $o = AQ status -Json; $c = $code
+  $j5 = try { $o | ConvertFrom-Json } catch { $null }
+  $vrow = @(if ($j5) { @($j5.tickets) | Where-Object { "$($_.id)" -eq 'vgate5b1' } })
+  Check '5b cloud-live.json beside a real ticket: the ticket is still listed by status -Json' ($c -eq 0 -and $vrow.Count -eq 1 -and "$($vrow[0].resource)" -eq 'verify:repo') "code=$c rows=$($vrow.Count) :: $(ErrLines $o)"
+  # (c) a ticket-NAMED file without a `resource` is skipped and NAMED like an unreadable sample - never a throw
+  $nq = Join-Path $env:AGENTQ_HOME 'queues\build_nores'; New-Item -ItemType Directory -Force $nq | Out-Null
+  [IO.File]::WriteAllText((Join-Path $nq '00000001-nores001.json'), (@{ id = 'nores001'; seq = 1 } | ConvertTo-Json -Compress), $utf8)
+  $o = AQ status; $c = $code; $e = ErrLines $o
+  Check '5c a ticket-named file with no resource: status exits 0 and reports the skipped queue' ($c -eq 0 -and $e -eq '' -and $o -match 'QUEUE CHURN' -and $o -match 'build_nores') "code=$c :: $e :: $((($o -split "`n") | Where-Object { $_ -match 'CHURN' }) -join ' | ')"
 } finally {
   Pop-Location
   foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_NO_SIGNAL', 'AGENTQ_NO_ENV_COPY', 'AGENTQ_NO_PREP', 'AGENTQ_NO_PRUNE') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
