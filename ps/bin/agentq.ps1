@@ -2106,9 +2106,16 @@ function Assert-OverrideBudget([string]$verb) {
 function Find-MyTickets {
   $out = @()
   foreach ($d in @(Get-ChildItem $QDir -Directory -ErrorAction SilentlyContinue)) {
-    $sample = Get-ChildItem $d.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { Test-TicketFileName $_.Name } | Select-Object -First 1
-    if (-not $sample) { continue }
-    $res = "$(P (Get-Content $sample.FullName -Raw | ConvertFrom-Json -DateKind String) 'resource' '')"
+    # The folder's resource comes from its first READABLE ticket. A ticket released, or caught mid-write, between
+    # this listing and the read is ordinary churn: one such file must never fail the verb for every queue
+    # (2026-12-26, WS4 e95a2bc9: `bump` died on its sample). Read-JsonFile returns $null (gone) or 'UNREADABLE'
+    # instead of throwing; Get-Live reads the folder's tickets again, with its own fail-closed placeholder.
+    $res = ''
+    foreach ($f in @(Get-ChildItem $d.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { Test-TicketFileName $_.Name } | Sort-Object Name)) {
+      $j = Read-JsonFile $f.FullName
+      if ($j -and $j -isnot [string]) { $res = "$(P $j 'resource' '')" }
+      if ($res) { break }
+    }
     if (-not $res) { continue }
     # Selector, in order of preference (2026-11-23): -Id names ONE ticket; -Session names a session;
     # bare matches the CALLER's own session. Before this there was no -Session, and the bare form
