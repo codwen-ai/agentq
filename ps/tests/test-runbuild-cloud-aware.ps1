@@ -75,6 +75,17 @@ Write-Output 'resumed2'
 for ($i = 0; $i -lt 10; $i++) { Write-Output ('tick ' + $i); Start-Sleep -Milliseconds 500 }
 '@)
 
+# The h2 burner and the h3 child below raise THEMSELVES to AboveNormal for their own short run (~30 s / ~16 s) - the
+# only priority change in this suite; run-build and its watch keep the product's. So that no AboveNormal fixture process
+# can outlive its window, any of them still alive after its attempt - and once more when the suite ends - is killed hard
+# (taskkill /T /F). Normally none is: run-build returns only after its child exits, and kills the tree on a verdict.
+function Stop-FixtureProcs([string[]]$scripts) {
+  foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe'" -ErrorAction SilentlyContinue)) {
+    $cl = "$($p.CommandLine)"
+    foreach ($s in $scripts) { if ($s -and $cl.IndexOf($s, [StringComparison]::OrdinalIgnoreCase) -ge 0) { & taskkill /PID $p.ProcessId /T /F 2>&1 | Out-Null; break } }
+  }
+}
+
 # A child that BURNS CPU while silent: a slow build, not a wedge. It must never be killed, and never be marked
 # WHILE it burns (h2). ~30 s, then exits 0 on its own. It records, beside itself, when the burn ran and the CPU it
 # took, so h2 judges the marker against the burn's own clock and can prove the fixture really burned.
@@ -84,11 +95,14 @@ $s = [DateTime]::UtcNow
 # FIRST statement: the burn has begun. A tree killed before this line existed was idle and silent (a process start on
 # this box takes 10-40 s at times), which run-build is right to kill; one killed after it was killed while BURNING.
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'burn-start.json'), (@{ start = $s.ToString('o') } | ConvertTo-Json -Compress))
-# The fixture must BURN to prove anything, so it takes Normal priority for ITSELF: run-build runs its child - and so
-# this process - BelowNormal, and on a box at 100 % CPU (release full run #7, serial; a WSL VM alone took ~6 cores)
-# the BelowNormal burner got 4.2 s CPU in a 30.5 s burn, which judges nothing. run-build and its watch keep the
-# priority the product gives them; only the fixture's own share of the box changes.
-try { [Diagnostics.Process]::GetCurrentProcess().PriorityClass = [Diagnostics.ProcessPriorityClass]::Normal } catch { }
+# The fixture must BURN to prove anything, so it raises its OWN priority: run-build runs its child - and so this
+# process - BelowNormal, and on a box at 100 % CPU (release full run #7, serial; a WSL VM alone took ~6 cores) the
+# BelowNormal burner got 4.2 s CPU in a 30.5 s burn, which judges nothing. Normal was not enough either: 2026-12-26
+# 21:52-21:54Z (batch 4+5 run #5, serial, ~190 Normal-priority pwsh + ~176 git of the fleet, processor queue 100+) the
+# Normal burner got 0.07-0.14 of a core in all 3 attempts, so h2's precondition never held. AboveNormal lets this one
+# thread outrank the fleet's Normal ones for its 30 s. run-build and its watch keep the priority the product gives
+# them; only the fixture's own share of the box changes, and no verdict or bound moves.
+try { [Diagnostics.Process]::GetCurrentProcess().PriorityClass = [Diagnostics.ProcessPriorityClass]::AboveNormal } catch { }
 $t = $s.AddSeconds(30)
 $x = 0.0
 # The burner's OWN CPU trace, every ~250 ms (its clock, its CPU): h2 asks it whether it really burned in the seconds
@@ -120,9 +134,10 @@ $resumeShort = Join-Path $tmp 'resumeshort.ps1'
 $tl = Join-Path $PSScriptRoot 'resume-times.txt'
 function Mark([string]$e) { [IO.File]::AppendAllText($tl, "$e $([DateTime]::UtcNow.ToString('o'))`n") }
 function Quiet([double]$sec) { $until = [DateTime]::UtcNow.AddSeconds($sec); while ([DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 500; Mark 'hb' } }
-# Normal priority for ITSELF, like the h2 burner: the child must keep its own schedule to be judged, and a BelowNormal
-# child (run-build's priority, inherited) overran its silences in all 3 attempts on a box at 100 % CPU (2026-12-25).
-try { [Diagnostics.Process]::GetCurrentProcess().PriorityClass = [Diagnostics.ProcessPriorityClass]::Normal } catch { }
+# AboveNormal for ITSELF, like the h2 burner: the child must keep its own schedule to be judged. A BelowNormal child
+# (run-build's priority, inherited) overran its silences in all 3 attempts on a box at 100 % CPU (2026-12-25), and a
+# Normal one competes with every Normal process of the fleet (2026-12-26: the h2 burner at Normal got 0.07 of a core).
+try { [Diagnostics.Process]::GetCurrentProcess().PriorityClass = [Diagnostics.ProcessPriorityClass]::AboveNormal } catch { }
 Mark 'start'
 Write-Output 'started'
 Quiet 8
@@ -472,6 +487,7 @@ try {
   for ($h2Try = 1; $h2Try -le 3; $h2Try++) {
     Remove-Item -LiteralPath (Join-Path $tmp 'burn-times.json'), (Join-Path $tmp 'burn-start.json'), (Join-Path $tmp 'burn-trace.txt') -Force -ErrorAction SilentlyContinue
     $r = Test-Wedge 'h2' ("pwsh -NoProfile -File $burn") $hardH2
+    Stop-FixtureProcs @($burn)
     $h2Started = Test-Path -LiteralPath (Join-Path $tmp 'burn-start.json')
     $bt = $null
     try { $bt = Get-Content -LiteralPath (Join-Path $tmp 'burn-times.json') -Raw -ErrorAction Stop | ConvertFrom-Json -DateKind String } catch { $bt = $null }
@@ -504,6 +520,7 @@ try {
   for ($h3Try = 1; $h3Try -le 3; $h3Try++) {
     Remove-Item -LiteralPath (Join-Path $tmp 'resume-times.txt') -Force -ErrorAction SilentlyContinue
     $r = Test-Wedge 'h3' ("pwsh -NoProfile -File $resumeShort") $hard
+    Stop-FixtureProcs @($resumeShort)
     $h3v = Get-ResumeVerdict $r (Join-Path $tmp 'resume-times.txt') $script:LastWedgeRaw
     if (-not $h3v['inconclusive']) { break }
     $h3Notes += "attempt $h3Try not judged: $($h3v.why)"
@@ -515,6 +532,7 @@ try {
   if ($h3Notes.Count) { Write-Host "   h3: $($h3v.why) (after $($h3Notes.Count) unjudged attempt(s))" }
   }   # end -Only h (section 4)
 } finally {
+  Stop-FixtureProcs @((Get-Variable -Name burn -ValueOnly -ErrorAction SilentlyContinue), (Get-Variable -Name resumeShort -ValueOnly -ErrorAction SilentlyContinue))
   $env:USERPROFILE = $oldUp
   [Environment]::SetEnvironmentVariable('AGENTQ_HELD', $oldHeld)
   [Environment]::SetEnvironmentVariable('RUN_BUILD_NO_AGENTQ', $oldNoAq)
