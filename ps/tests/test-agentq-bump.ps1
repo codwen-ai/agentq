@@ -6,7 +6,10 @@
 #   (b) the bare form REPORTS which ticket it bumped (id + session);
 #   (c) a session (or id) with no waiting ticket bumps nothing and exits 2;
 #   (d) -Id targets ONE ticket, and -Id with -Session is refused;
-#   (e) `status` prints the caller's own waiting ticket ids (the == MINE line).
+#   (e) `status` prints the caller's own waiting ticket ids (the == MINE line);
+#   (f) a queue folder whose only JSON is not a ticket (the ADR 0021 cloud-live cache) does not stop bump;
+#   (g) a ticket file that cannot be read (mid-write, or released after the listing) does not stop bump, and the
+#       folder's resource comes from its next readable ticket.
 # Isolated AGENTQ_HOME + AGENTQ_CONFIG. Tickets are crafted directly (pid = this process, so they look
 # alive) instead of spawning real `run`s, so the suite is fast and does not depend on machine load.
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'))
@@ -47,9 +50,9 @@ function RunAq([string[]]$a) {
 $qdir = Join-Path $env:AGENTQ_HOME (Join-Path 'queues' 'build_demo')
 New-Item -ItemType Directory -Force $qdir | Out-Null
 $meStart = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
-function New-TicketFile([string]$seq, [string]$id, [string]$sess, [string]$purpose) {
-  $f = Join-Path $qdir ("{0}-{1}.json" -f $seq, $id)
-  $obj = [ordered]@{ id = $id; seq = [long]$seq; resource = 'build:demo'; pid = $PID; procStart = $meStart; session = $sess; purpose = $purpose; cmd = ''; repo = 'repo'; host = 'h'; user = 'u'; created = [DateTime]::UtcNow.ToString('o'); v = 3; lane = 'gate'; prio = 0; bump = 0; held = $false; ready = $true }
+function New-TicketFile([string]$seq, [string]$id, [string]$sess, [string]$purpose, [string]$dir = $qdir, [string]$res = 'build:demo') {
+  $f = Join-Path $dir ("{0}-{1}.json" -f $seq, $id)
+  $obj = [ordered]@{ id = $id; seq = [long]$seq; resource = $res; pid = $PID; procStart = $meStart; session = $sess; purpose = $purpose; cmd = ''; repo = 'repo'; host = 'h'; user = 'u'; created = [DateTime]::UtcNow.ToString('o'); v = 3; lane = 'gate'; prio = 0; bump = 0; held = $false; ready = $true }
   [IO.File]::WriteAllText($f, ($obj | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
   [IO.File]::WriteAllText("$f.hb", '', [Text.UTF8Encoding]::new($false))
   $f
@@ -96,6 +99,29 @@ Check 'd3 -Id with -Session is refused (exit 2)' ($rc -eq 2) "exit $rc :: $lastO
 $null = RunAq @('status', '-All')
 $o = $lastOut
 Check 'e1 status prints == MINE with my ticket id' ($o -match '== MINE session sessA' -and $o -match [regex]::Escape($idA)) (($o -split "`n" | Where-Object { $_ -match 'MINE' }) -join ' | ')
+
+# 2026-12-26 (WS4 e95a2bc9, COST 7e819f2d): bump read ONE sample file per queue folder, unguarded, to learn the
+# folder's resource - so one file that is not a readable ticket killed the verb for every queue.
+# (f) the ADR 0021 cloud-live cache, the only JSON of an idle verify queue (no `resource`).
+$vq = Join-Path $env:AGENTQ_HOME (Join-Path 'queues' 'verify_demo'); New-Item -ItemType Directory -Force $vq | Out-Null
+[IO.File]::WriteAllText((Join-Path $vq 'cloud-live.json'), '{"repo":"demo","at":"2026-12-26T16:41:00.0000000Z","ok":true,"liveCount":2,"members":["ws-a"],"ms":90,"error":""}', [Text.UTF8Encoding]::new($false))
+$beforeA = BumpOf $fA
+$rc = RunAq @('bump', '-By', '1', '-Reason', 'test: a cloud-live cache is not a ticket')
+Check 'f1 bump exits 0 beside a queue folder whose only JSON is a cloud-live cache' ($rc -eq 0) "exit $rc :: $lastOut"
+Check 'f2 ... and bumped my ticket' ((BumpOf $fA) -eq $beforeA + 1) "A=$(BumpOf $fA) before=$beforeA"
+
+# (g) a ticket caught mid-write (a released one reads the same: gone between the listing and the read) is the
+# folder's FIRST ticket file; my waiting ticket is the next one in the same folder.
+$mq = Join-Path $env:AGENTQ_HOME (Join-Path 'queues' 'build_mixed'); New-Item -ItemType Directory -Force $mq | Out-Null
+[IO.File]::WriteAllText((Join-Path $mq '00000001-half0001.json'), '{"id":"half0001","seq":1,"reso', [Text.UTF8Encoding]::new($false))
+$idM = 'mmm33333'
+$fM = New-TicketFile '00000002' $idM 'sessA' 'wait-M' $mq 'build:mixed'
+$beforeA = BumpOf $fA; $beforeB = BumpOf $fB
+$rc = RunAq @('bump', '-By', '3', '-Reason', 'test: an unreadable ticket file does not stop bump')
+Check 'g1 bump exits 0 beside a queue folder whose first ticket file is unreadable' ($rc -eq 0) "exit $rc :: $lastOut"
+Check 'g2 ... bumped my ticket in the other queue' ((BumpOf $fA) -eq $beforeA + 3) "A=$(BumpOf $fA) before=$beforeA"
+Check 'g3 ... and my ticket behind the unreadable one (the resource comes from the next readable ticket)' ((BumpOf $fM) -eq 3) "M=$(BumpOf $fM)"
+Check 'g4 ... and left the other session alone' ((BumpOf $fB) -eq $beforeB) "B=$(BumpOf $fB) before=$beforeB"
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($fail) { "FAILED $fail"; exit 1 } else { 'ALL OK'; exit 0 }
