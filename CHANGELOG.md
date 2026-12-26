@@ -92,8 +92,11 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - test-jobs reads "job-start returns at once" CAUSALLY: the job holds until the suite releases it, and job-start must
     return while it still runs. A job-start whose runner inherits the caller's stdout fails it. The old `< 7 s` bound
     against an 8 s job measured job-start's own startup instead.
+  - test-jobs reads auto-bind CAUSALLY too: every fixture holds until released, the wait must bind the newest running
+    job of its cwd (never the newer decoy in another cwd), and that job ends only after the bind is seen. At 99% CPU the
+    old 2 s BelowNormal fixture printed its first line 32 s after its start and a correct bind failed its 30 s bound.
   - test-jobs +16 checks (red on the batch-3 tools: 9 fails, then the missing classifier; the probe check is red on a
-    compiled probe and on a cache read under StrictMode); test-jobs-since +2 (red: 2 fails).
+    probe that runs Add-Type and on a cache read under StrictMode); test-jobs-since +2 (red: 2 fails).
 
 - **An install never changes an existing live config key silently: it refuses unless the key is accepted (2026-12-25,
   coordinator ba444d3f, ADR 0025).** `ps/install.ps1` merges the checkout's `agentq-config.json` into the live one, and
