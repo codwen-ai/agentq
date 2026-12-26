@@ -126,32 +126,37 @@ function Get-JobBootUtc {
 }
 # This process's Windows job-object scope: 'kill-on-close' (whoever holds the job kills it on close), 'job' (in a
 # job without that limit), 'none', or 'unknown' when the query is unavailable. Read-only.
+# The P/Invoke type is EMITTED, not compiled: Add-Type -TypeDefinition loaded the C# compiler into every job-start
+# (+0.4 s idle, +1.3-2.4 s under load) and pushed job-start past the jobs suite's launch bound in a frozen run.
+# One type per process, kept in an AppDomain slot: job-start runs under StrictMode 3, where an unset cache variable
+# throws, and the catch below would turn that into a silent 'unknown'.
 function Get-JobObjectScope {
   try {
-    if (-not ('AqJobObjectQuery' -as [type])) {
-      Add-Type -ErrorAction Stop -TypeDefinition @'
-using System; using System.Runtime.InteropServices;
-public static class AqJobObjectQuery {
-  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
-  [DllImport("kernel32.dll", SetLastError = true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
-  [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returnLength);
-  public static string Scope() {
-    bool inJob;
-    if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inJob)) return "unknown";
-    if (!inJob) return "none";
-    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9): 144 bytes on x64, 112 on x86; LimitFlags is the DWORD at 16.
-    int size = IntPtr.Size == 8 ? 144 : 112;
-    IntPtr buf = Marshal.AllocHGlobal(size);
-    try {
-      if (!QueryInformationJobObject(IntPtr.Zero, 9, buf, size, IntPtr.Zero)) return "job";
-      uint flags = (uint)Marshal.ReadInt32(buf, 16);
-      return (flags & 0x2000) != 0 ? "kill-on-close" : "job";
-    } finally { Marshal.FreeHGlobal(buf); }
-  }
-}
-'@
+    $n = [AppDomain]::CurrentDomain.GetData('agentq.JobObjectNative')
+    if (-not $n) {
+      $ab = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]::new('AqJobObjectNative'), [Reflection.Emit.AssemblyBuilderAccess]::Run)
+      $tb = $ab.DefineDynamicModule('AqJobObjectNative').DefineType('AqJobObjectNative', [Reflection.TypeAttributes]'Public, Abstract, Sealed')
+      foreach ($d in @(
+          @('GetCurrentProcess', [IntPtr], [Type[]]@()),
+          @('IsProcessInJob', [bool], [Type[]]@([IntPtr], [IntPtr], [bool].MakeByRefType())),
+          @('QueryInformationJobObject', [bool], [Type[]]@([IntPtr], [int], [IntPtr], [int], [IntPtr])))) {
+        $m = $tb.DefinePInvokeMethod($d[0], 'kernel32.dll', [Reflection.MethodAttributes]'Public, Static, PinvokeImpl',
+          [Reflection.CallingConventions]::Standard, $d[1], $d[2], [Runtime.InteropServices.CallingConvention]::Winapi, [Runtime.InteropServices.CharSet]::Ansi)
+        $m.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)
+      }
+      $n = $tb.CreateType()
+      [AppDomain]::CurrentDomain.SetData('agentq.JobObjectNative', $n)
     }
-    [AqJobObjectQuery]::Scope()
+    $inJob = $false
+    if (-not $n::IsProcessInJob($n::GetCurrentProcess(), [IntPtr]::Zero, [ref]$inJob)) { return 'unknown' }
+    if (-not $inJob) { return 'none' }
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9): 144 bytes on x64, 112 on x86; LimitFlags is the DWORD at 16.
+    $size = if ([IntPtr]::Size -eq 8) { 144 } else { 112 }
+    $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal($size)
+    try {
+      if (-not $n::QueryInformationJobObject([IntPtr]::Zero, 9, $buf, $size, [IntPtr]::Zero)) { return 'job' }
+      if (([Runtime.InteropServices.Marshal]::ReadInt32($buf, 16) -band 0x2000) -ne 0) { 'kill-on-close' } else { 'job' }
+    } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($buf) }
   } catch { 'unknown' }
 }
 # What job-start records about the agent host: the nearest ANCESTOR (never the caller itself) whose image is an
