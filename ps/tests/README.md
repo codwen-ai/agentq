@@ -23,6 +23,8 @@ A full run takes a long time, hours on a busy machine. Use `-Only` while you wor
 | `-RepoSuites`          | Run the persisted gate list of this repo (`bin/agentq-config.json` → `gateSuites.<repo>`; `AGENTQ_CONFIG` overrides the file). With `-List` it prints the resolved names. A missing key, an unreadable config or a name that is not a suite here exits 2 — never a silent run-everything. |
 | `-LogDir <dir>`        | Write the full output of every suite to `<dir>\<name>.log`, pass or fail.                                                                                                                                                                                                                 |
 | `-TimeoutMin n`        | Stop a suite and everything it started after `n` minutes and count it as failed. 0 = never.                                                                                                                                                                                               |
+| `-Shard k/n`           | Run only shard `k` of `n`: every `n`-th suite of the selected table order, starting at the `k`-th. The `n` shards of one tree partition the same list, with no timing history. A sharded run is narrowed: it records neither the green record nor a gate verdict.                      |
+| `-EchoLogs`            | Print each suite's whole log the moment it finishes, every line prefixed `  \|log\| `, so a job that is cancelled keeps the output of every suite it finished.                                                                                                                            |
 | `AGENTQ_TEST_SKIP=a,b` | Same as `-Skip`. Lets a caller skip suites without changing its command line.                                                                                                                                                                                                             |
 
 Pass several names as one comma-separated value. A name that is not in `-List` is an error.
@@ -76,8 +78,11 @@ used when it is there: the editor starts the hooks with it.
 
 ## CI
 
-The `ps` job in `.github/workflows/ci.yml` runs every suite on a hosted Windows runner, with `-LogDir` and
-`-TimeoutMin 25`. The logs are uploaded as the `ps-logs` artifact and kept for 7 days, also when the job fails. The
+The `ps` job in `.github/workflows/ci.yml` runs every suite on hosted Windows runners, in three parallel shards
+(`-Shard 1/3`, `2/3`, `3/3`, jobs `PowerShell suites (k/3)`), each with `-LogDir`, `-TimeoutMin 25` and `-EchoLogs`.
+One serial job took 117 min on 2026-12-27 against the runner's 120-min cap and was cancelled before it could upload
+its logs; a shard takes about a third of that, and `-EchoLogs` keeps every finished suite's output in the job log
+itself. The logs are uploaded as the `ps-logs-<k>` artifacts and kept for 7 days, also when the job fails. The
 hosted image has no ripgrep, so the job installs a pinned release and checks its SHA-256 first.
 
 CI skips no suite today. The job has an `AGENTQ_TEST_SKIP` value for suites that cannot run on a hosted runner. Add a
