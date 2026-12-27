@@ -1458,6 +1458,10 @@ function Copy-SlotNodeModules([string]$main, [string]$path, [string]$repoName) {
 # Never fails the lease: problems are printed + journaled (slot-prep-failed) and the slot is marked
 # not ready in <coord>/prep/<repo>--<slot>.json, so the agent knows before its first commit. A pnpm slot that still has
 # no node_modules is never ready, whatever the prep script returned.
+# F2 (2026-12-28): a repo prep script that exits 3 declares an ENVIRONMENT block - its node steps could not run in this
+# process (os error 448: an agent's restricted token may not traverse pnpm's links), never a failure. The slot stays
+# ready with `envBlocked` in its record, and the journal says slot-prep-env-blocked. A repo answers 3 only when its
+# hooks defer what this process cannot run and its land gate runs elsewhere (codai: hooks defer, cloud land gate).
 function Prepare-Slot([string]$main, [string]$path, [string]$repoName) {
   if ($env:AGENTQ_NO_PREP -eq '1') { return }
   # State lives in the coord dir, not in the slot: an untracked file there made every clean slot look
@@ -1483,7 +1487,8 @@ function Prepare-Slot([string]$main, [string]$path, [string]$repoName) {
         $rc = $LASTEXITCODE
       } finally { if ($null -eq $prevWhere) { Remove-Item Env:AGENTQ_WHERE -ErrorAction SilentlyContinue } else { $env:AGENTQ_WHERE = $prevWhere } }
       $st.steps += "slot-prep.ps1 rc=$rc"
-      if ($rc) { $st.ready = $false; $out | Select-Object -Last 15 | ForEach-Object { [Console]::Error.WriteLine("  slot-prep: $_") } }
+      if ($rc -eq 3) { $st.envBlocked = $true; $out | Select-Object -Last 5 | ForEach-Object { [Console]::Error.WriteLine("  slot-prep: $_") } }
+      elseif ($rc) { $st.ready = $false; $out | Select-Object -Last 15 | ForEach-Object { [Console]::Error.WriteLine("  slot-prep: $_") } }
     } elseif ($isPnpm) {
       $lockHash = (Get-FileHash -LiteralPath $lockF -Algorithm SHA1).Hash
       $prev = $null; if (Test-Path -LiteralPath $stateF) { try { $prev = Get-Content -LiteralPath $stateF -Raw | ConvertFrom-Json } catch {} }
@@ -1509,6 +1514,9 @@ function Prepare-Slot([string]$main, [string]$path, [string]$repoName) {
   if (-not $st.ready) {
     Write-Journal @{ event = 'slot-prep-failed'; resource = "slot:${repoName}:$(Split-Path $path -Leaf)"; reason = ($st.steps -join '; '); repo = $repoName }
     [Console]::Error.WriteLine("agentq: WARNING slot $path is not ready: $($st.steps -join '; ')")
+  } elseif ($st['envBlocked']) {
+    Write-Journal @{ event = 'slot-prep-env-blocked'; resource = "slot:${repoName}:$(Split-Path $path -Leaf)"; reason = ($st.steps -join '; '); repo = $repoName }
+    [Console]::Error.WriteLine("agentq: slot $path is usable (env-blocked: its node steps cannot run in this process, os error 448 - the hooks defer them and the land gate runs them): $($st.steps -join '; ')")
   }
   $st
 }

@@ -80,3 +80,26 @@ On 2026-12-26, 12 of the 28 codai task/scratch slots had no `node_modules`, and 
 - codai's hook should also defer when prettier is `missing` AND pnpm itself is env-blocked, which covers a slot with no
   donor (routed; not agentq's).
 - Windows only. Elsewhere the clone reports itself unavailable and the truthful-readiness rule still applies.
+
+## Amendment 2026-12-28: an environment-blocked prep is usable (slot 448 fix, part F2)
+
+- A repo prep script that exits **3** declares an environment block: its node steps could not run in this process
+  (os error 448, an agent's restricted token). That is never a failure.
+- Until now every non-zero answer marked the slot not ready. On 12-27, 21:19-22:17Z, every fresh codai slot read
+  "not ready" (KI36TP and TRAIN task-9, EB3 task-10, MEMORY task-7, WS5 task-20), yet those slots could commit: the
+  hooks defer the blocked steps (codai, 12-25), and lands gate in the cloud.
+- Exit 3 keeps the slot ready:
+  - its record carries `envBlocked: true`;
+  - the lease prints "usable (env-blocked: ...)";
+  - the journal says `slot-prep-env-blocked`, not `slot-prep-failed`.
+- Rule 3 above still wins: a pnpm slot with no `node_modules` is never ready, whatever the prep answered. A hollow slot
+  cannot even run the hooks' own environment probe (WS7, 12-27: the prettier ratchet read `missing`, not
+  `env-blocked`, and the push was refused).
+- A repo answers 3 only when its hooks defer what this process cannot run and its land gate runs where it can (codai:
+  `pnpm-env-blocked.sh`, the cloud land gate). A land's rented pre-gate slot (`Test-SlotPrepReady`) then counts as
+  ready, which is right for a cloud land gate.
+- codai's half (F1) is its own change and GO: `scripts/slot-prep.ps1` detects the block with the hooks' own probe,
+  skips its pnpm steps and exits 3. Until it lands, codai's prep exits 1 and nothing changes.
+- Tests, in `agentq lease3`:
+  - 8b: exit 3 -> ready + `envBlocked`, "usable", `slot-prep-env-blocked`, no new `slot-prep-failed`;
+  - 11b: exit 3 in a hollow slot -> still not ready.
