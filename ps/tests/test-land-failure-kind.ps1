@@ -206,6 +206,47 @@ Check 'D: the quarantine branch is an ELSEIF of the infra guard (they are mutual
 Check 'D: nothing is pushed on an infra verdict either (the same failExit = 6 path)' (
   $dTxt -match "(?ms)kind -eq 'infra'\).*?failExit = 6; return")
 
+# ----------------------------- part E: ADR 0037 item 1 - a LOST cloud member never judged the tree (d) + (e)
+Write-Host ''
+Write-Host '=== E) ADR 0037 item 1: a lost cloud member is infra, the gate re-runs once, the topic keeps its place ==='
+# MEASURED 2026-12-27: GCE stopped ws-codai-b2 under land gate 20261227-143303-daa342; the client waited for the silence
+# abort, the land read its exit 3 as "the gate never got its turn (timed out in the queue)" for a job that HAD been
+# claimed, released land:codai and the topic re-queued at the TAIL (119 min of aging lost).
+# (e) the texts: 67 is its own infra code, and an exit 3 whose client says the job WAS claimed is not a queue timeout.
+$claimedLog = "gate-run: 41.2s gate:model-numbers pass`n[agentq-cloud] 20261227-103124-a76f8a no result: claimed=true host=ws-codai cause=stall quiet=2400s"
+$unclaimedLine = '[agentq-cloud] 20261227-000000-aaaaaa no result: claimed=false host=- cause=deadline quiet=0s'
+$r = K 67 140 @() '[agentq-cloud] 20261227-143303-daa342 no result: claimed=true host=ws-codai-b2 cause=member-lost quiet=50s'
+Check 'E: exit 67 (member lost) is infra' ($r.kind -eq 'infra') "got: $($r.kind) / $($r.why)"
+Check 'E: the 67 reason names the lost member, not the topic' ("$($r.why)" -match '(?i)member') "$($r.why)"
+$r = K 3 2500 @() $claimedLog
+Check 'E: a CLAIMED exit 3 is infra' ($r.kind -eq 'infra') "got: $($r.kind)"
+Check 'E: a claimed exit 3 says the gate STARTED on its member and went silent (not a queue timeout)' (
+  ("$($r.why)" -match 'started on ws-codai') -and ("$($r.why)" -match '40 min') -and ("$($r.why)" -notmatch 'never got its turn')) "$($r.why)"
+$r = K 3 2500 @() $unclaimedLine
+Check 'E: an UNCLAIMED exit 3 keeps "never got its turn"' ("$($r.why)" -match 'never got its turn') "$($r.why)"
+$r = K 3 2500 @() ''
+Check 'E: a bare exit 3 (no client line) keeps "never got its turn"' ("$($r.why)" -match 'never got its turn') "$($r.why)"
+# (d) the re-run decision, from the REAL text
+$fnE = Get-FnText $V2 'Test-GateMemberLost'
+Check 'E: Test-GateMemberLost is present in agentq-v2.ps1' ($null -ne $fnE)
+if ($fnE) {
+  Invoke-Expression $fnE
+  Check 'E: exit 67 -> member lost' ((Test-GateMemberLost 67 '') -eq $true)
+  Check 'E: a claimed exit 3 (silence) -> member lost' ((Test-GateMemberLost 3 $claimedLog) -eq $true)
+  Check 'E: an UNCLAIMED exit 3 -> NOT member lost (no member ran it)' ((Test-GateMemberLost 3 $unclaimedLine) -eq $false)
+  Check 'E: a bare exit 3 -> NOT member lost' ((Test-GateMemberLost 3 '') -eq $false)
+  Check 'E: exit 1 with a claimed line -> NOT member lost (a verdict came back)' ((Test-GateMemberLost 1 $claimedLog) -eq $false)
+  Check 'E: exit 0 -> NOT member lost' ((Test-GateMemberLost 0 $claimedLog) -eq $false)
+  Check 'E: the LAST client line wins (a lost member, then an unclaimed wait inside the same gate)' ((Test-GateMemberLost 3 ($claimedLog + "`n" + $unclaimedLine)) -eq $false)
+}
+# the wiring: the in-lock gate re-runs ONCE on a lost member, then hands the lock on with the ADR 0029 head marker
+$fnM = Get-FnText $V2 'Set-LandRequeueHeadMarker'
+Check 'E: Set-LandRequeueHeadMarker is present (the head marker for a lost member)' ($null -ne $fnM)
+Check 'E: the head marker carries the FIRST queue time (rankFrom before created)' ($fnM -and $fnM -match 'rankFrom' -and $fnM -match "'created'")
+Check 'E: the in-queue gate re-runs ONCE when its member was lost' ($dTxt -match '(?s)Test-GateMemberLost \$script:GateExit.*?land-gate-member-lost.*?memberRetried = \$true')
+Check 'E: a re-run that is infra again writes the head marker (single-topic pick)' ($dTxt -match "(?s)memberRetried -and \`$gkind\.kind -eq 'infra'.*?Set-LandRequeueHeadMarker")
+Check 'E: the head marker is consumed by Invoke-LandRequeueHead with its own reason' ($dTxt -match "(?s)function Invoke-LandRequeueHead.*?P \`$m 'reason'")
+
 Write-Host ''
 if ($fail) { Write-Host "TEARDOWN: $fail FAILED" -ForegroundColor Red; exit 1 }
 Write-Host 'OK: all land/cloud failure-kind assertions passed'

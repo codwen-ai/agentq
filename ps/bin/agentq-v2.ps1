@@ -4382,8 +4382,25 @@ function Invoke-LandRequeueHead($t, [string]$repoName, [string]$branch, [string]
   $t | Add-Member -NotePropertyName seq -NotePropertyValue ([long]0) -Force
   $t | Add-Member -NotePropertyName bump -NotePropertyValue $bump -Force
   $from = "$(P $m 'ticket' '')"
-  Write-Journal @{ event = 'land-requeue-head'; resource = $res; repo = $repoName; ticket = "$($t.id)"; from = $from; branch = $branch; onto = $onto; rankFrom = $rankFrom; bump = $bump; timedOutAt = "$(P $m 'at' '')"; reason = 'the re-run of a land that was timed out re-queues at the head' }
+  $mWhy = "$(P $m 'reason' '')"
+  Write-Journal @{ event = 'land-requeue-head'; resource = $res; repo = $repoName; ticket = "$($t.id)"; from = $from; branch = $branch; onto = $onto; rankFrom = $rankFrom; bump = $bump; timedOutAt = "$(P $m 'at' '')"; reason = $(if ($mWhy) { "the re-run of a land re-queues at the head: $mWhy" } else { 'the re-run of a land that was timed out re-queues at the head' }) }
+  if ($mWhy) { return "land: re-queued at the HEAD - this topic's land $from ended at $(P $m 'at' '') without a gate verdict ($mWhy); this ticket ranks from its first queue time ($rankFrom)" }
   "land: re-queued at the HEAD - this topic's land $from was timed out at $(P $m 'at' '') after $(P $m 'heldMin' '?') min of hold; this ticket ranks from its first queue time ($rankFrom)"
+}
+# ADR 0037 item 1 (d): a land whose in-lock gate lost its cloud member, and whose ONE re-run could not judge the tree either,
+# hands the lock on with the ADR 0029 head marker: the re-run of the same topic re-queues at the HEAD, ranked from its FIRST
+# queue time (this ticket's rankFrom when it already carried one, else its created). Consumed by Invoke-LandRequeueHead;
+# one marker per topic (the marker file is per branch). $false when there is nothing to mark - the caller says so.
+function Set-LandRequeueHeadMarker([string]$repoName, [string]$branch, [string]$onto, $ticket, [string]$why) {
+  if (-not $branch -or -not $ticket) { return $false }
+  $first = "$(P $ticket 'rankFrom' '')"
+  if (-not (ParseUtcOrNull $first)) { $first = "$(P $ticket 'created' '')" }
+  if (-not (ParseUtcOrNull $first)) { return $false }
+  $mk = Get-LandRequeueMarker $repoName $branch
+  $md = Split-Path -Parent $mk
+  if (-not (Test-Path -LiteralPath $md)) { New-Item -ItemType Directory -Force $md | Out-Null }
+  [IO.File]::WriteAllText($mk, (@{ at = (Iso (Now)); ticket = "$(P $ticket 'id' '')"; branch = $branch; onto = $onto; created = $first; bump = [int](P $ticket 'bump' 0); heldMin = 0; session = "$(P $ticket 'session' '')"; reason = $why } | ConvertTo-Json -Compress))
+  $true
 }
 # B4 (2026-12-24): the holder's OWN gate (or push) is alive - a live ticket anywhere whose `gateFor` names this
 # holder (Invoke-GateRun links the in-lock gate's tickets to the land ticket), queued or running. A holder whose
@@ -5006,12 +5023,27 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
   # the runner's own `[devcloud] exit` trailer (an unserialized final upload was overtaken: run 20261225-101415-437f97,
   # cut inside build-perf). Nothing proved a verdict, so it is the machinery: re-run, never quarantine.
   $infraCodes[66] = 'the cloud run''s evidence is incomplete (the runner''s final log upload did not land) - re-run'
+  # 67 (ADR 0037, 2026-12-27): the cloud MEMBER running the gate was lost under it (GCE stopped it for maxRunDuration, or
+  # its runner died) - read from jobs/<id>/alive by agentq-cloud. The gate never judged the tree: before this, a 67 would
+  # have fallen through to the content rules and quarantined a green topic.
+  $infraCodes[67] = 'the cloud member running the gate was lost (stopped by GCE or its runner died) - re-run on another member'
   $infraCodes[124] = 'the gate exceeded its deadline'
   $infraCodes[137] = 'the gate was killed'
   # `git diff --check` answers 2 FOR the whitespace errors it lists, so that list is a content verdict
   # (measured 2026-12-20, codai ws6-tracker-mm42: two `trailing whitespace` rows read as "could not start").
   if ($ExitCode -eq 2 -and $LogText -and $LogText -match '(?m)^\S[^\r\n:]*:\d+: (trailing whitespace|space before tab in indent|indent with spaces|new blank line at EOF|leftover conflict marker)\.?\s*$') {
     return @{ kind = 'red'; why = 'git diff --check listed whitespace errors (its exit 2 is a content verdict)' }
+  }
+  if ($infraCodes.ContainsKey($ExitCode) -and $ExitCode -eq 3 -and $LogText) {
+    # ADR 0037 item 1 (e): an exit 3 whose client says the job WAS claimed is not "timed out in the queue" - the gate started
+    # on a member and went silent (the member was stopped, or the command wedged). The client's LAST no-result line decides
+    # (agentq-cloud Get-CloudNoResultLine); MEASURED 2026-12-27, the claimed land gate daa342 was reported as a queue timeout.
+    $nr = @([regex]::Matches($LogText, '\[agentq-cloud\] \S+ no result: claimed=(true|false) host=(\S+) cause=([\w-]+)(?: quiet=(\d+)s)?'))
+    if ($nr.Count -and $nr[$nr.Count - 1].Groups[1].Value -eq 'true') {
+      $g = $nr[$nr.Count - 1].Groups
+      $silent = if ($g[4].Success -and [int]$g[4].Value -gt 0) { " for $([math]::Round([int]$g[4].Value / 60.0)) min" } else { '' }
+      return @{ kind = 'infra'; why = "exit 3 - the gate started on $($g[2].Value) and went silent$silent (cause $($g[3].Value): member stopped or command wedged)" }
+    }
   }
   if ($infraCodes.ContainsKey($ExitCode)) { return @{ kind = 'infra'; why = "exit $ExitCode - $($infraCodes[$ExitCode])" } }
   # MEASURED 2026-12-16: the platform gate RAN, executed its members and reported a real failure -
@@ -5073,6 +5105,17 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
   # log signatures above is what makes this change safe: it can never turn a content failure into an infra
   # one. `$DurSec` is kept in the signature so a caller can journal it, not to decide.
   return @{ kind = 'red'; why = "exit $ExitCode after ${DurSec}s with no member named; read the gate log" }
+}
+# ADR 0037 item 1 (d): was the gate's cloud MEMBER lost under it - exit 67, or an exit 3 whose client's LAST no-result line
+# says the job was claimed (a gate that started on a member and went silent)? Such a gate never judged the tree, so the
+# land re-runs it ONCE while it holds the lock. An unclaimed exit 3 is a queue timeout, and any other exit is a verdict.
+# Pure, so the suite drives the real text.
+function Test-GateMemberLost([int]$ExitCode, [string]$LogText) {
+  if ($ExitCode -eq 67) { return $true }
+  if ($ExitCode -ne 3 -or -not $LogText) { return $false }
+  $nr = @([regex]::Matches($LogText, '\[agentq-cloud\] \S+ no result: claimed=(true|false) host=\S+ cause=([\w-]+)'))
+  if (-not $nr.Count) { return $false }
+  $nr[$nr.Count - 1].Groups[1].Value -eq 'true'
 }
 # Placement for a GATE wrapper (2026-11-26). `auto` lets Resolve-Placement escalate to a cloud workspace
 # when `build:machine` is saturated - right for a command the pool can run, fatal for the gate wrappers
@@ -6150,8 +6193,24 @@ function Invoke-LandSet([object[]]$set) {
           }
         }
         Assert-LandTicketHeld $script:LandTicket 'the gate'
-        try { Invoke-GateRun $wt "land gate $names" $repo.Name $gateTree }
-        finally { if ($narrowed) { Remove-Item Env:\AGENTQ_GATE_BASE_TREE -ErrorAction SilentlyContinue } }
+        # ADR 0037 item 1 (d): a gate whose cloud MEMBER was lost under it (exit 67, or a claimed run that went silent) never
+        # judged the tree. It re-runs ONCE while the lock is held - the lost member is parked (cloud-down), so the gate
+        # picks another one - instead of releasing land:<repo> and sending the topic to the tail of the queue.
+        $memberRetried = $false
+        while ($true) {
+          if ($narrowed) { $env:AGENTQ_GATE_BASE_TREE = $narrowed }
+          try { Invoke-GateRun $wt "land gate $names" $repo.Name $gateTree }
+          finally { if ($narrowed) { Remove-Item Env:\AGENTQ_GATE_BASE_TREE -ErrorAction SilentlyContinue } }
+          if ($memberRetried -or -not $script:GateExit) { break }
+          $mlLog = $null
+          if ($script:GateLog) { try { $mlLog = Get-Content -LiteralPath $script:GateLog -Raw -ErrorAction SilentlyContinue } catch { $mlLog = $null } }
+          if (-not (Test-GateMemberLost $script:GateExit $mlLog)) { break }
+          Write-Journal @{ event = 'land-gate-member-lost'; resource = $res; exit = $script:GateExit; branch = $names; tree = $gateTree; log = $script:GateLog; paths = @($picked | ForEach-Object { $_.branch }); reason = 'the in-lock gate lost its cloud member (exit 67, or a claimed run that went silent): re-running it ONCE while the lock is held'; repo = $repo.Name }
+          Write-Output "land: the gate's cloud member was lost (exit $($script:GateExit)) - re-running the gate ONCE while land:$($repo.Name) is held (ADR 0037)"
+          if ($script:LandAcc) { $script:LandAcc.gateRuns = [int]$script:LandAcc.gateRuns + 1; $script:LandAcc.gateSec = [int]$script:LandAcc.gateSec + [int]$script:GateSec }
+          $memberRetried = $true
+          Assert-LandTicketHeld $script:LandTicket 'the gate re-run'
+        }
         $gx = $script:GateExit
         if ($script:LandAcc) { $script:LandAcc.gateRuns = [int]$script:LandAcc.gateRuns + 1; $script:LandAcc.gateSec = [int]$script:LandAcc.gateSec + [int]$script:GateSec }
         # P1 (ADR 0023): the land slot is agentq's own, so only the cloud evidence is checked here. A run that attested
@@ -6196,7 +6255,15 @@ function Invoke-LandSet([object[]]$set) {
             # An infra verdict: nothing pushed (we have no verdict on the tree, so pushing blind is not an
             # option), but the topic is NOT blamed - no quarantine, so a retry re-runs the same gate.
             Write-Journal @{ event = 'land-gate-infra'; resource = $res; exit = $gx; why = $gkind.why; paths = @($picked | ForEach-Object { $_.branch }); log = $script:GateLog; repo = $repo.Name }
-            [Console]::Error.WriteLine("land: the gate could not run ($($gkind.why)) - that is the runner, not the topic, so NOTHING is quarantined: fix the machinery and land again; the same gate will re-run.")
+            if ($memberRetried -and $gkind.kind -eq 'infra' -and @($picked).Count -eq 1) {
+              # ADR 0037 item 1 (d): the one re-run after a lost member could not judge the tree either. Hand the lock on and
+              # keep the topic's place: the re-run of this topic re-queues at the HEAD with its first queue time.
+              $mkOk = Set-LandRequeueHeadMarker $repo.Name $picked[0].branch $Onto $script:LandTicket "its in-lock gate lost the cloud member, and the one re-run could not judge the tree either ($($gkind.why))"
+              Write-Journal @{ event = 'land-gate-member-lost-requeue'; resource = $res; branch = $picked[0].branch; exit = $gx; marker = [bool]$mkOk; reason = "the re-run after a lost member was infra too ($($gkind.why)); the next land of this topic re-queues at the HEAD"; repo = $repo.Name }
+              [Console]::Error.WriteLine("land: the gate's cloud member was lost and the one re-run could not judge the tree either ($($gkind.why)) - NOTHING is quarantined. Land $($picked[0].branch) again: it re-queues at the HEAD with its first queue time$(if (-not $mkOk) { ' (the head marker could not be written - it re-queues at the tail)' }).")
+            } else {
+              [Console]::Error.WriteLine("land: the gate could not run ($($gkind.why)) - that is the runner, not the topic, so NOTHING is quarantined: fix the machinery and land again; the same gate will re-run.")
+            }
           } elseif (@($picked).Count -eq 1) {
             $qTree = "$(& git -C $wt rev-parse 'HEAD^{tree}' 2>$null)".Trim()
             $qWhy = "$Gate failed$(if (@($script:GateFailedMembers).Count) { " in $(@($script:GateFailedMembers) -join ', ')" }); the topic is quarantined so a batch will not absorb it"
