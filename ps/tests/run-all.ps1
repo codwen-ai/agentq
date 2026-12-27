@@ -12,6 +12,12 @@
 #                          guard cloud, deploy guard, agentq v3) still run alone: the pool drains first.
 #   env AGENTQ_TEST_SKIP    comma list, merged into -Skip
 #   -LastGreen              print the last green FULL run (hash + time + seconds) and exit 0/1
+#   -Shard k/n              run only shard k of n: every n-th suite of the (selected) table order, starting at the k-th, so
+#                           the n shards of one tree partition the same list with no timing history. A sharded run is a
+#                           narrowed run: it records neither the green record nor a gate verdict. CI runs n shards in a
+#                           matrix (2026-12-27: one serial job ran 117 min against the hosted runner's 120-min cap).
+#   -EchoLogs               print each suite's whole log right after it finishes (lines prefixed "  |log| "), so a job
+#                           that is cancelled still has every finished suite's output in its own log
 # A full green run records <root>\.copilot-tmp\last-green.json: the hash of every file under ps/ plus
 # the PowerShell build. install.ps1 uses it to skip a repeat of the same content (2026-11-20: a full
 # run was ~30 min, so an install that changes nothing must not pay it again). Anything under ps/ that
@@ -20,12 +26,18 @@
 # Exit: 0 all pass, 1 a suite failed or nothing ran, 2 bad arguments. More: README.md next to this file.
 [CmdletBinding(PositionalBinding = $false)]
 param([string[]]$Only, [string[]]$Skip, [switch]$List, [switch]$RepoSuites, [switch]$LastGreen, [string]$LogDir, [int]$TimeoutMin = 0, [int]$Parallel = 1,
+  [string]$Shard, [switch]$EchoLogs,
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest)
 $ErrorActionPreference = 'Continue'
 # Without this a second bare word would bind to the next parameter (-Only a b = "skip b").
 if ($Rest) { Write-Host "run-all: unexpected argument(s): $($Rest -join ' ') - pass several suite names as ONE comma-separated value, e.g. -Only 'args,slo'"; exit 2 }
 if ($TimeoutMin -lt 0) { Write-Host 'run-all: -TimeoutMin must be 0 (no limit) or more'; exit 2 }
 if ($Parallel -lt 1 -or $Parallel -gt 16) { Write-Host 'run-all: -Parallel must be 1..16'; exit 2 }
+$shardK = 0; $shardN = 0
+if ($Shard) {
+  if ($Shard -notmatch '^\s*(\d+)\s*/\s*(\d+)\s*$' -or [int]$Matches[2] -lt 1 -or [int]$Matches[1] -lt 1 -or [int]$Matches[1] -gt [int]$Matches[2]) { Write-Host "run-all: -Shard must be k/n with 1 <= k <= n (got '$Shard')"; exit 2 }
+  $shardK = [int]$Matches[1]; $shardN = [int]$Matches[2]
+}
 $root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'bin'; $hooks = Join-Path $root 'hooks'
 # test-agentq.ps1 resolves agentq.ps1 next to itself: run it from a temp copy beside bin/.
@@ -604,6 +616,11 @@ $skipWhy = @{}
 foreach ($n in @(Resolve-SuiteNames 'AGENTQ_TEST_SKIP' @($env:AGENTQ_TEST_SKIP))) { $skipWhy[$n] = 'AGENTQ_TEST_SKIP' }
 foreach ($n in @(Resolve-SuiteNames '-Skip' $Skip)) { $skipWhy[$n] = '-Skip' }
 $selected = if ($onlyNames.Count) { @($names | Where-Object { $onlyNames -contains $_ }) } else { $names }
+if ($shardN) {
+  $all = @($selected)
+  $selected = @(for ($i = 0; $i -lt $all.Count; $i++) { if (($i % $shardN) -eq ($shardK - 1)) { $all[$i] } })
+  Write-Host "run-all: shard $shardK/$shardN = $($selected.Count) of $($all.Count) suites"
+}
 
 # ---- -LogDir / -TimeoutMin: the suite runs under cmd.exe with stdout+stderr redirected to a FILE, and
 # only the process is waited for. Waiting on a pipe instead never returns when a suite leaves a
@@ -741,6 +758,13 @@ function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [st
   Write-Host ("{0,-15} exit={1} pass={2} fail={3} sec={4}{5}{6}" -f $Name, $Code, @($Lines | Where-Object { ("$_" -cmatch '^\s*PASS\b') -or ("$_" -match '^\s*ok\b') }).Count, $fails.Count, $Sec, $span, $costNote)
   $fails | ForEach-Object { Write-Host "   $_" }
   if ($TimedOut) { Write-Host "   TIMEOUT after $TimeoutMin min" }
+  # -EchoLogs: the whole log of this suite, now - a cancelled CI job keeps what it already printed, and loses its
+  # artifacts. The prefix keeps a nested run-all's own summary lines from reading as this run's.
+  if ($EchoLogs) {
+    Write-Host "::group::log of $Name"
+    @($Lines) | ForEach-Object { Write-Host "  |log| $_" }
+    Write-Host '::endgroup::'
+  }
   $failed = [bool]($Code -or $TimedOut)
   if ($failed -and -not $fails.Count -and $useProc) { @($Lines | Where-Object { "$_".Trim() }) | Select-Object -Last 15 | ForEach-Object { Write-Host "   | $_" } }
   if ($failed -and $useProc -and $LogDir -and $LogPath) { Write-Host "   log: $LogPath" }
@@ -786,10 +810,10 @@ $hashAtStart = Get-SourceHash
 # -Only, -Skip and AGENTQ_TEST_SKIP make a narrowed run, and a narrowed run never records. Fingerprinted
 # HERE, before any suite runs, and re-checked at the end exactly like the green record.
 $gateCache = $null
-$gcFullRun = (-not $onlyNames.Count) -and (-not $skipWhy.Count)
-$gcGateList = [bool]$RepoSuites -and (-not $skipWhy.Count)
+$gcFullRun = (-not $onlyNames.Count) -and (-not $skipWhy.Count) -and (-not $shardN)
+$gcGateList = [bool]$RepoSuites -and (-not $skipWhy.Count) -and (-not $shardN)
 if ($env:AGENTQ_GATE_NO_CACHE -eq '1') { }
-elseif (-not ($gcFullRun -or $gcGateList)) { Write-Host 'gate cache: this run records no gate verdict - narrowed (-Only, -Skip or AGENTQ_TEST_SKIP); only a full run or the full gate list records' }
+elseif (-not ($gcFullRun -or $gcGateList)) { Write-Host 'gate cache: this run records no gate verdict - narrowed (-Only, -Skip, -Shard or AGENTQ_TEST_SKIP); only a full run or the full gate list records' }
 else {
   $gcModule = Join-Path $bin 'agentq-gate-cache.ps1'
   if (Test-Path -LiteralPath $gcModule) {
@@ -1022,7 +1046,7 @@ if ($bad) { Write-Host "FAILED: $($bad -join ', ')"; exit 1 }
 if (-not $ran) { Write-Host 'NO SUITES RAN'; exit 1 }
 # A FULL green run (no -Only/-Skip, nothing skipped) is the record `install.ps1` trusts for an unchanged
 # tree, so a repeat install does not pay the whole suite again.
-if (-not $onlyNames.Count -and -not $skipWhy.Count -and -not $skipped) {
+if (-not $onlyNames.Count -and -not $skipWhy.Count -and -not $skipped -and -not $shardN) {
   try {
     New-Item -ItemType Directory -Force (Split-Path $greenFile) | Out-Null
     $hashNow = Get-SourceHash
