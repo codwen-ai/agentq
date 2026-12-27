@@ -8,7 +8,8 @@ if (-not $Bin) { $Bin = Join-Path (Split-Path $PSScriptRoot) 'bin' }
 if (-not $Hooks) { $Hooks = Join-Path (Split-Path $PSScriptRoot) 'hooks' }
 $wait = Join-Path $Bin 'wait-job.ps1'; $start = Join-Path $Bin 'job-start.ps1'; $jobs = Join-Path $Bin 'jobs.ps1'
 $aq = Join-Path $Bin 'agentq.ps1'; $sync = Join-Path $Bin 'agentq-sync.ps1'; $rb = Join-Path $Hooks 'run-build.ps1'
-$tmp = Join-Path ([IO.Path]::GetTempPath()) ('aq-jobs-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+$tmpLeaf = 'aq-jobs-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+$tmp = Join-Path ([IO.Path]::GetTempPath()) $tmpLeaf
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $env:AGENTQ_HOME = Join-Path $tmp 'coord'
 $env:AGENTQ_NO_SIGNAL = '1'
@@ -26,6 +27,23 @@ function Start-Writer([string]$log, [string]$body) {
   Set-Content -LiteralPath $f -Value ("`$log = '$log'`nfunction W([string]`$s) { [IO.File]::AppendAllText(`$log, `$s + `"``n`") }`n" + $body)
   Start-Process pwsh -ArgumentList @('-NoProfile', '-File', "`"$f`"") -WindowStyle Hidden -PassThru
 }
+# The CPU burner of the flat-log liveness check, as a -Command body. __OWNER_PID__ / __OWNER_TICKS__ name the process
+# that owns it (pid + start time), filled in by whoever starts it. No double quotes: Start-Process passes the body
+# unquoted.
+function Get-BurnerTemplate([string]$startedFile, [int]$maxSec) {
+  "[IO.File]::WriteAllText('$startedFile', '1'); while(`$true){`$null = 1+1}"
+}
+function Start-Burner([string]$startedFile, [int]$maxSec = 300) {
+  $body = (Get-BurnerTemplate $startedFile $maxSec).Replace('__OWNER_PID__', "$PID").Replace('__OWNER_TICKS__', "$((Get-Process -Id $PID).StartTime.Ticks)")
+  Start-Process pwsh -ArgumentList '-NoProfile', '-Command', $body -WindowStyle Hidden -PassThru
+}
+# Every process a case starts names this run's temp root (its script, log or marker), so the finally at the end can
+# find them all - a case that throws, or a run that stops early, must not leave a helper behind.
+function Get-RunProcesses {
+  @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and "$($_.CommandLine)".IndexOf($tmp, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+}
+
+try {
 
 # --- wait-job: DONE with a literal marker containing regex metacharacters ---------------------------
 $l1 = Join-Path $tmp 'done.log'
@@ -79,7 +97,7 @@ $burnStart = Join-Path $tmp 'flat-burn.started'
 # precondition, waited for and checked, never a bound. The case used to sleep 400 ms and judge a tree whose pwsh had
 # not reached its loop yet - idle and silent, so wait-job rightly said STALLED (release full run #6, serial: the tree
 # held only the burner's conhost, 0.1 s CPU; a pwsh start takes 10-40 s at times on this box).
-$burn = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', "[IO.File]::WriteAllText('$burnStart', '1'); while(`$true){`$null = 1+1}" -WindowStyle Hidden -PassThru
+$burn = Start-Burner $burnStart
 $bsw = [Diagnostics.Stopwatch]::StartNew()
 while (-not (Test-Path -LiteralPath $burnStart) -and -not $burn.HasExited -and $bsw.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }
 Check 'precondition: the burner reached its loop before the check' (Test-Path -LiteralPath $burnStart) "burner pid $($burn.Id) exited=$($burn.HasExited) after $([math]::Round($bsw.Elapsed.TotalSeconds, 1)) s"
@@ -88,6 +106,35 @@ Check 'flat log + CPU-burning tree is NOT STALLED (no exit 2)' ($r.code -ne 2) "
 Check 'a silent-but-working tree prints the one-line "quiet but working" notice' ($r.out -match 'quiet but working') $r.out
 Check 'the burning tree bounds out at -MaxSec (exit 3), never STALLED' ($r.code -eq 3) "code=$($r.code) $($r.out)"
 $burn | Stop-Process -Force -ErrorAction SilentlyContinue
+# (a2) the burner dies with its OWNER even when nobody runs the owner's cleanup (2026-12-27, coordinator 56d6cfca): a
+#      killed run of this suite left one burner spinning ~2 h at 0.5-0.6 core with its parent gone (pid 106744, created
+#      03:41:41Z). An owner process starts a burner exactly as Start-Burner does, then the owner is KILLED - its
+#      finally never runs - and the burner must leave on its own.
+$pdStart = Join-Path $tmp 'pd-burn.started'; $pdPid = Join-Path $tmp 'pd-burn.pid'; $pdTpl = Join-Path $tmp 'pd-burn.tpl'
+[IO.File]::WriteAllText($pdTpl, (Get-BurnerTemplate $pdStart 300))
+$pdOwnerPs = Join-Path $tmp 'pd-owner.ps1'
+Set-Content -LiteralPath $pdOwnerPs -Value @"
+`$me = Get-Process -Id `$PID
+`$body = [IO.File]::ReadAllText('$pdTpl').Replace('__OWNER_PID__', "`$PID").Replace('__OWNER_TICKS__', "`$(`$me.StartTime.Ticks)")
+`$b = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', `$body -WindowStyle Hidden -PassThru
+[IO.File]::WriteAllText('$pdPid', "`$(`$b.Id)")
+Start-Sleep -Seconds 600
+"@
+$pdOwner = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', "`"$pdOwnerPs`"") -WindowStyle Hidden -PassThru
+$pdBurner = $null
+try {
+  $psw = [Diagnostics.Stopwatch]::StartNew()
+  while (-not ((Test-Path -LiteralPath $pdStart) -and (Test-Path -LiteralPath $pdPid)) -and -not $pdOwner.HasExited -and $psw.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }
+  $pdBurner = if (Test-Path -LiteralPath $pdPid) { Get-Process -Id ([int](Get-Content -LiteralPath $pdPid -Raw)) -ErrorAction SilentlyContinue } else { $null }
+  Check 'precondition: the owner started a burner that reached its loop' ([bool]$pdBurner -and (Test-Path -LiteralPath $pdStart)) "owner exited=$($pdOwner.HasExited) after $([math]::Round($psw.Elapsed.TotalSeconds, 1)) s"
+  Stop-Process -Id $pdOwner.Id -Force -ErrorAction SilentlyContinue
+  $gone = $false
+  if ($pdBurner) { $gone = $pdBurner.WaitForExit(20000) }
+  Check 'a burner whose owner was killed (no finally ran) exits by itself within 20 s' $gone "burner pid $(if ($pdBurner) { $pdBurner.Id }) still running 20 s after its owner died"
+} finally {
+  Stop-Process -Id $pdOwner.Id -Force -ErrorAction SilentlyContinue
+  if ($pdBurner -and -not $pdBurner.HasExited) { Stop-Process -Id $pdBurner.Id -Force -ErrorAction SilentlyContinue }
+}
 # (b) flat log + an IDLE child (Start-Sleep 60, ~0 CPU) -> STALLED exactly as before
 $lb2 = Join-Path $tmp 'flat-idle.log'
 Set-Content -LiteralPath $lb2 -Value 'step 1'
@@ -674,6 +721,21 @@ Start-Sleep 1
 $left = @(Get-ChildItem (Join-Path $env:AGENTQ_HOME 'queues') -Recurse -Filter '*.wedged' -File -ErrorAction SilentlyContinue)
 Check 'reaping the holder removes the wedged sidecar' ($left.Count -eq 0) ($left.FullName -join ',')
 
-Remove-Item Env:AGENTQ_HOME, Env:AGENTQ_NO_SIGNAL, Env:AGENTQ_SESSION
-cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+} finally {
+  # 2026-12-27 (coordinator 56d6cfca): kill whatever this run started that still runs - by literal pid, tree included -
+  # then remove the temp root, guarded: only the exact leaf this run minted (an equality, never a pattern), retried
+  # because a just-killed child can still hold a handle. The checks below turn a silent leftover into red.
+  foreach ($p in @(Get-RunProcesses)) { & taskkill.exe /T /F /PID ([int]$p.ProcessId) 2>&1 | Out-Null }
+  Remove-Item Env:AGENTQ_HOME, Env:AGENTQ_NO_SIGNAL, Env:AGENTQ_SESSION -ErrorAction SilentlyContinue
+  if ((Split-Path -Leaf $tmp) -ceq $tmpLeaf) {
+    for ($i = 0; $i -lt 5 -and (Test-Path -LiteralPath $tmp); $i++) {
+      cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+      if (Test-Path -LiteralPath $tmp) { Start-Sleep -Milliseconds 500 }
+    }
+  }
+}
+$alive = @(Get-RunProcesses)
+for ($i = 0; $i -lt 20 -and $alive.Count; $i++) { Start-Sleep -Milliseconds 500; $alive = @(Get-RunProcesses) }
+Check 'no process of this run outlives it (no flat-log burner, writer or owner left)' ($alive.Count -eq 0) (($alive | ForEach-Object { "$($_.ProcessId) $("$($_.CommandLine)".Substring(0, [Math]::Min(120, "$($_.CommandLine)".Length)))" }) -join ' | ')
+Check 'this run left no temp root behind' (-not (Test-Path -LiteralPath $tmp)) $tmp
 if ($fail) { Write-Host "test-jobs: $fail failure(s)"; exit 1 } else { Write-Host 'test-jobs: all passed'; exit 0 }
