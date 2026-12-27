@@ -6,6 +6,19 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **An agentq install no longer overwrites the Stop-hook files codai owns: one writer per installed file (2026-12-27,
+  P0, coordinator 56d6cfca + WS10 95ea3469, ADR 0036).**
+  - Symptom: the hotfix install at 13:45:59Z replaced the live `hooks\no-permission-stop.ps1`,
+    `hooks\lib\StopClassifier.psm1` and `hooks\test-no-permission-stop.ps1` with agentq's 12-20 copies. That undid
+    WS10's live fix for the Stop-hook loop (codai c16cfad109, installed 06:37Z by codai's own installer).
+  - Cause: codai's `scripts/ops/vscode-hooks` owns those files, but they were still in agentq's install map, and
+    `install.ps1` copies every map file whose live bytes differ from the source. A live file another owner changed
+    looks exactly like drift. agentq had not changed the 3 files since 12-20.
+  - Fix: the 3 entries leave the map. Install, `-Check`, the manifest, `agentq doctor` and `test-install-drift` stop
+    expecting agentq's hashes for them. `install.ps1` declares them in `$externalOwned` and REFUSES (exit 5, nothing
+    gated or written) an install or `-Check` whose map names one again. The `install` suite pins it (case 10: seeded
+    live files stay byte-identical; a re-added entry is refused). The `install wiring` suite reads the same list.
+
 - **A docs-only land no longer fails while the land slot's deps are stale (2026-12-26, coordinator 56d6cfca, ADR
   0030).**
   - Symptom: after a lockfile change on main, every land-slot install in an app-hosted process hit os error 448 and

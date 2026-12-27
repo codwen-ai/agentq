@@ -164,8 +164,26 @@ $trackExcept = @{}
 # install.ps1 map entry it asked for, in the same commit - which is the contract this file documents.
 $mapExcept = @{}
 
+# ADR 0036 (2026-12-27): sources whose DESTINATION another installer owns - install.ps1's `$externalOwned` (codai's
+# scripts/ops/vscode-hooks owns the Stop-hook family). They are never map keys: the installer REFUSES a map that names
+# one (exit 5). So a suite that runs such a file FROM THE CHECKOUT (the 'stop hook' suite, -HookRoot ps\hooks) is wired
+# without a map key. Read from the installer itself so the two lists cannot disagree, and PRINTED on every run. If the
+# block cannot be read, nothing is excused and checks 1, 4 and 11 go red (fail closed).
+function Get-ExternalOwnedKeys([string]$InstallPath) {
+  $text = Get-Content -LiteralPath $InstallPath -Raw
+  $m = [regex]::Match($text, '(?ms)^\$externalOwned\s*=\s*\[ordered\]@\{(?<body>.*?)^\}')
+  if (-not $m.Success) { return @() }
+  $body = @($m.Groups['body'].Value -split "`r?`n" | Where-Object { "$_".Trim() -notmatch '^#' }) -join "`n"
+  @([regex]::Matches($body, "'([^']+)'\s*=\s*'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+}
+$externalKeys = @(Get-ExternalOwnedKeys $install)
+$ownedInMap = @($externalKeys | Where-Object { $mapKeys -contains $_ })
+Check 'ADR 0036: no externally owned source is an install map key (one writer per installed file)' ($ownedInMap.Count -eq 0) "$($ownedInMap -join ', ')"
+foreach ($e in $externalKeys) { Note "NOT INSTALLED BY AGENTQ (another installer owns its destination, ADR 0036): $e" }
+$wiringExcept = @(@($mapExcept.Keys) + $externalKeys)
+
 # --- 1: every suite reference is installed -------------------------------------------------------
-$drift = @(Get-MapDrift $runAll $install -Except @($mapExcept.Keys))
+$drift = @(Get-MapDrift $runAll $install -Except $wiringExcept)
 Check 'every file the suites reference is in the install map' ($drift.Count -eq 0) "$($drift.Count) missing: $($drift -join '; ')"
 if ($drift.Count) { $drift | ForEach-Object { Note "not installed: $_" } }
 # The exceptions are named on every run and reported STALE once the map carries them, so the only way to
@@ -213,11 +231,15 @@ Check 'the suite files are readable (not an empty match)' ($suiteFiles.Count -ge
 $unmappedSuites = @($suiteFiles | Where-Object { -not $_.Mapped })
 # An excepted suite is PRINTED on every run (same rule as $trackExcept): the hole is deliberate and
 # temporary, so it must never be silent.
-$unmappedBare = @($unmappedSuites | Where-Object { -not @($_.Cand | Where-Object { $mapExcept.ContainsKey($_) }).Count })
+$unmappedBare = @($unmappedSuites | Where-Object { -not @($_.Cand | Where-Object { $wiringExcept -contains $_ }).Count })
 Check 'every suite -File is a map key (the installed gate carries what it runs)' ($unmappedBare.Count -eq 0) "$($unmappedBare.Count): $((@($unmappedBare | ForEach-Object { "$($_.Name) ($($_.Cand -join ' or '))" })) -join '; ')"
 foreach ($u in @($unmappedSuites | Where-Object { @($_.Cand | Where-Object { $mapExcept.ContainsKey($_) }).Count })) {
   $key = @($u.Cand | Where-Object { $mapExcept.ContainsKey($_) })[0]
   Note "EXCEPTED (in flight, not an install map key yet): suite '$($u.Name)' -> $key - $($mapExcept[$key])"
+}
+foreach ($u in @($unmappedSuites | Where-Object { @($_.Cand | Where-Object { $externalKeys -contains $_ }).Count })) {
+  $key = @($u.Cand | Where-Object { $externalKeys -contains $_ })[0]
+  Note "NOT INSTALLED BY AGENTQ (ADR 0036): suite '$($u.Name)' runs $key from the checkout; another installer owns its destination"
 }
 
 # --- 12: the map destinations are unique and inside the install root -------------------------------
@@ -251,7 +273,7 @@ function Get-GateFindings([string]$CfgPath, [string]$Repo, [string[]]$Names, [st
   foreach ($n in $list) { if (-not $known.ContainsKey("$n".ToLowerInvariant())) { $f += "gateSuites.$Repo names '$n', which is not a suite in run-all.ps1" } }
   if (-not @($list | Where-Object { "$_".Trim().ToLowerInvariant() -eq 'status readonly' }).Count) { $f += "gateSuites.$Repo does not include 'status readonly'" }
   # a gated suite whose tool is not installed cannot run from the installed gate
-  $missingRef = @(Get-MapDrift $RunAllPath (Join-Path (Split-Path -Parent $RunAllPath) '..\install.ps1') -Except @($mapExcept.Keys))
+  $missingRef = @(Get-MapDrift $RunAllPath (Join-Path (Split-Path -Parent $RunAllPath) '..\install.ps1') -Except $wiringExcept)
   if ($missingRef.Count) { $f += "the install map is missing $($missingRef -join '; ')" }
   $f
 }
