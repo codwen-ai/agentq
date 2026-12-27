@@ -134,6 +134,23 @@ Check 'agentq run (quick lane): command runs BelowNormal' ($pq -eq 'BelowNormal'
 Check 'agentq run (batch lane): command runs Idle' ($pb -eq 'Idle') "got '$pb'"
 $jl = Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'done' } | Select-Object -Last 1
 Check 'agentq run: done event records the priority' ($jl.priority -eq 'Idle') ($jl | ConvertTo-Json -Compress)
+# 7b (2026-12-27, coordinator 56d6cfca; KI36J measured `agentq run -Resource push` at BelowNormal WHILE it held push:codai,
+#    05:30-05:34Z, until its tree was raised by hand): a run that HOLDS a quick lane - commit:* or push:* - runs at Normal,
+#    even when its caller runs BelowNormal. The probe reads the run's own class: agentq sets it explicitly, and a Normal
+#    parent hands its child Normal.
+$me = Get-Process -Id $PID; $was = $me.PriorityClass
+Push-Location $rp
+try {
+  $me.PriorityClass = 'BelowNormal'
+  & pwsh -NoProfile -File $aqRun run -Resource push -Purpose 'prio push lane' -- pwsh -NoProfile -Command $probe *> $null
+  $pPush = if (Test-Path $prF) { Get-Content $prF -Raw } else { '' }
+  Remove-Item $prF -ErrorAction SilentlyContinue
+  & pwsh -NoProfile -File $aqRun run -Resource commit -Purpose 'prio commit lane' -- pwsh -NoProfile -Command $probe *> $null
+  $pCommit = if (Test-Path $prF) { Get-Content $prF -Raw } else { '' }
+  Remove-Item $prF -ErrorAction SilentlyContinue
+} finally { $me.PriorityClass = $was; Pop-Location }
+Check 'agentq run holding push:<repo> runs Normal, even from a BelowNormal caller' ($pPush -eq 'Normal') "got '$pPush'"
+Check 'agentq run holding commit:<repo> runs Normal, even from a BelowNormal caller' ($pCommit -eq 'Normal') "got '$pCommit'"
 Remove-Item Env:AGENTQ_HOME, Env:AGENTQ_CONFIG -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $tmpA -ErrorAction SilentlyContinue
 
