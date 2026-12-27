@@ -351,6 +351,57 @@ try {
   } else {
     Check '9 (skipped: the source is not a git checkout)' $true
   }
+
+  # 10. EXTERNALLY OWNED destinations (ADR 0036, 2026-12-27 P0). codai's scripts/ops/vscode-hooks owns the Stop-hook
+  #     family (its own installer and CI). The hotfix install at 13:45:59Z overwrote codai's live fix (c16cfad109) with
+  #     agentq's 12-20 copies: the installer copies EVERY map file whose live bytes differ from the source, and a file
+  #     another owner changed is indistinguishable from drift. This snapshot still CARRIES agentq's stale copies under
+  #     ps\ - the exact shape that bit - so the owner's live files must come out byte-identical, unrecorded and not
+  #     drift, and a map that names one of them again must be refused before anything is written.
+  $own = [ordered]@{
+    'hooks\no-permission-stop.ps1'      = 'hooks\no-permission-stop.ps1'
+    'hooks\lib\StopClassifier.psm1'     = 'hooks\lib\StopClassifier.psm1'
+    'tests\test-no-permission-stop.ps1' = 'hooks\test-no-permission-stop.ps1'
+  }
+  function Initialize-OwnedSeed([string]$Root) {
+    $h = @{}
+    foreach ($d in $own.Values) {
+      $p = Join-Path $Root $d
+      New-Item -ItemType Directory -Force (Split-Path -Parent $p) | Out-Null
+      [IO.File]::WriteAllText($p, "# live copy of $d, installed by codai scripts/ops/vscode-hooks`n")
+      $h[$d] = Sha $p
+    }
+    $h
+  }
+  Check '10 the fixture: the source still carries agentq''s stale copies of all 3' (@($own.Keys | Where-Object { Test-Path -LiteralPath (Join-Path $Src $_) }).Count -eq 3)
+  $dst10 = Join-Path $tmp 'dst10'
+  $seed10 = Initialize-OwnedSeed $dst10
+  $keep = $dst; $dst = $dst10
+  try { $o10 = Install $Src @('-SkipTests'); $c10 = $script:code; $o10c = Install $Src @('-Check'); $c10c = $script:code } finally { $dst = $keep }
+  $hit10 = @($own.Values | Where-Object { (Sha (Join-Path $dst10 $_)) -ne $seed10[$_] })
+  Check '10a an install from a tree that carries stale copies leaves the owner''s 3 live files byte-identical' ($c10 -eq 0 -and $hit10.Count -eq 0) "exit=$c10 overwritten=$($hit10 -join ', ')"
+  Check '10a ... and never reports one of them as installed' ($o10 -notmatch 'installed hooks\\(no-permission-stop\.ps1|lib\\StopClassifier\.psm1|test-no-permission-stop\.ps1)') $o10
+  $mf10 = Get-Content -LiteralPath (Join-Path $dst10 'bin\agentq-install.json') -Raw | ConvertFrom-Json
+  $rec10 = @($own.Values | Where-Object { $mf10.files.PSObject.Properties[$_] })
+  Check '10b the manifest records none of them (doctor stops expecting agentq''s hashes)' ($rec10.Count -eq 0) ($rec10 -join ', ')
+  Check '10c -Check right after is in sync: the owner''s bytes are not drift' ($c10c -eq 0 -and $o10c -match 'in sync') "exit=$c10c :: $o10c"
+  # 10d/10e. the guard: a map that names an owned destination again is REFUSED before anything is read or written.
+  $ps10 = Join-Path $tmp 'ps10'
+  Copy-Item -LiteralPath $Src -Destination $ps10 -Recurse
+  $i10 = Join-Path $ps10 'install.ps1'
+  $t10 = [IO.File]::ReadAllText($i10)
+  $t10m = ([regex]'(\$map = \[ordered\]@\{\r?\n)').Replace($t10, ('$1' + "  'tests\test-no-permission-stop.ps1' = 'hooks\test-no-permission-stop.ps1'`n"), 1)
+  Check '10d the fixture: the mutated map names an owned destination' ($t10m -ne $t10)
+  [IO.File]::WriteAllText($i10, $t10m)
+  $dst10d = Join-Path $tmp 'dst10d'
+  $seed10d = Initialize-OwnedSeed $dst10d
+  $keep = $dst; $dst = $dst10d
+  try { $o10d = Install $ps10 @('-SkipTests'); $c10d = $script:code; $o10e = Install $ps10 @('-Check'); $c10e = $script:code } finally { $dst = $keep }
+  Check '10d a map that names an owned destination is REFUSED (exit 5) and names its owner' ($c10d -eq 5 -and $o10d -match 'REFUSED' -and $o10d -match 'scripts/ops/vscode-hooks') "exit=$c10d :: $o10d"
+  $files10d = @(Get-ChildItem -LiteralPath $dst10d -Recurse -File)
+  $hit10d = @($own.Values | Where-Object { (Sha (Join-Path $dst10d $_)) -ne $seed10d[$_] })
+  Check '10d ... and nothing was written: the 3 seeded files are the only files, byte-identical' ($files10d.Count -eq 3 -and $hit10d.Count -eq 0) "files=$($files10d.Count) changed=$($hit10d -join ', ')"
+  Check '10e -Check from that map is refused too (a report never blesses an owned destination)' ($c10e -eq 5) "exit=$c10e :: $o10e"
 } finally {
   Remove-Item Env:AGENTQ_INSTALL_DIR -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

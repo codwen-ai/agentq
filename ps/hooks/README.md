@@ -5,6 +5,13 @@ directory is their source in this repo, installed by `ps/install.ps1`. They are 
 keeps an agent from ending a turn with work outstanding, so a defect here is paid for by **every
 session at once** — that has happened twice, and this file records what was learned.
 
+> **Not installed by agentq (ADR 0036, 2026-12-27):** `no-permission-stop.ps1`, `lib/StopClassifier.psm1`
+> and `ps/tests/test-no-permission-stop.ps1` are **owned by codai** (`scripts/ops/vscode-hooks`, with its
+> own installer and CI). Change them there. The copies here are only the test subject of agentq's
+> `stop hook` suite, and they are a stale fork: on 2026-12-27 an agentq install wrote them over codai's
+> live P0 fix. `ps/install.ps1` now lists them in `$externalOwned` and refuses (exit 5) a map that names
+> them again.
+
 ## Round 15 — a dangling comma killed the hook for every session
 
 `lib/StopClassifier.psm1` had a **trailing comma** before the closing `)` of a pattern list.

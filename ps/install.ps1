@@ -34,6 +34,9 @@
                 mitigations live. Such an install is REFUSED (exit 4, nothing written, nothing gated) unless every
                 changed key is named here by its exact dotted path, as the refusal and -Check print it
                 (e.g. landHookToolchainPaths.codai). Accepted changes are printed and recorded in the manifest.
+  ADR 0036: a destination another installer owns ($externalOwned below the map: codai's scripts/ops/vscode-hooks
+                owns the Stop-hook family) is never written. An install or -Check whose map names one is REFUSED
+                (exit 5, nothing gated or written): one writer per installed file.
   bin/agentq-install.json records what was installed (source dir, commit, SHA-256 per file);
   `agentq doctor` compares the live files against it.
   AGENTQ_INSTALL_DIR overrides the destination (tests).
@@ -363,10 +366,11 @@ $map = [ordered]@{
   # (whose resume cue now folds diacritics by CODE POINT like its two siblings, so
   # an ANSI read cannot silently stop it capturing), and the two suites beside them
   # in hooks\, which is where test-config-integrity.ps1 looks for a hook's suite.
-  'hooks\no-permission-stop.ps1' = 'hooks\no-permission-stop.ps1'
-  'hooks\lib\StopClassifier.psm1' = 'hooks\lib\StopClassifier.psm1'
+  # 2026-12-27 (ADR 0036): the hook, its classifier module and its suite are OWNED by codai's
+  # scripts/ops/vscode-hooks (its own installer and CI) - see $externalOwned below the map,
+  # which this installer refuses to write. agentq keeps capture-handoff and the mutation
+  # harness here.
   'hooks\capture-handoff.ps1' = 'hooks\capture-handoff.ps1'
-  'tests\test-no-permission-stop.ps1' = 'hooks\test-no-permission-stop.ps1'
   'tests\test-stop-mutations.ps1' = 'hooks\test-stop-mutations.ps1'
   # 2026-12-05: the research LATCH (no-permission-stop names research-continue.ps1 -Clear in its block
   # text) shipped in d8f797f without a map entry; the reachability suite flagged both files.
@@ -509,6 +513,34 @@ $map = [ordered]@{
   'tests\test-cloud-queue-report.ps1' = 'bin\test-cloud-queue-report.ps1'
 }
 $dst = if ($env:AGENTQ_INSTALL_DIR) { $env:AGENTQ_INSTALL_DIR } else { Join-Path $env:USERPROFILE '.copilot' }
+# --- externally owned destinations (ADR 0036) ------------------------------------------------------------------
+# ONE WRITER PER INSTALLED FILE (2026-12-27 P0). codai's scripts/ops/vscode-hooks owns the Stop-hook family, with its own
+# installer and CI. This installer copies every map file whose live bytes differ from the source, and a live file that
+# another owner changed is indistinguishable from drift: the hotfix install at 13:45:59Z "repaired" codai's live fix
+# (c16cfad109) back to agentq's 12-20 copies. So these destinations are never map entries, and an install or a -Check
+# whose map (or $outMap) names one is REFUSED, exit 5, before anything is gated or written. Source path -> destination,
+# like the map. Declared AFTER the `$dst =` line on purpose: the suites read the map up to that line, so this block can
+# never be parsed as map entries. The agentq copies under ps\ stay only as the 'stop hook' suite's test subject (ADR
+# 0036 phase 2 retires them).
+$externalOwner = 'codai scripts/ops/vscode-hooks'
+$externalOwned = [ordered]@{
+  'hooks\no-permission-stop.ps1' = 'hooks\no-permission-stop.ps1'
+  'hooks\lib\StopClassifier.psm1' = 'hooks\lib\StopClassifier.psm1'
+  'tests\test-no-permission-stop.ps1' = 'hooks\test-no-permission-stop.ps1'
+}
+function Get-ExternalOwnedClash($Pairs, $Owned) {
+  $srcs = @($Owned.Keys | ForEach-Object { "$_".ToLowerInvariant() })
+  $dests = @($Owned.Values | ForEach-Object { "$_".ToLowerInvariant() })
+  @(foreach ($k in $Pairs.Keys) {
+    if (($srcs -contains "$k".ToLowerInvariant()) -or ($dests -contains "$($Pairs[$k])".ToLowerInvariant())) { "$k -> $($Pairs[$k])" }
+  })
+}
+function Stop-ExternalOwnedClash([string[]]$Clash) {
+  if (-not @($Clash).Count) { return }
+  [Console]::Error.WriteLine("install: REFUSED - the install map names $(@($Clash).Count) file(s) whose destination $externalOwner owns and installs (ADR 0036): $($Clash -join '; '). One writer per installed file: drop the map entry, never this guard. Nothing was gated or written.")
+  exit 5
+}
+Stop-ExternalOwnedClash @(Get-ExternalOwnedClash $map $externalOwned)
 # ANTI-REGRESSION (2026-12-01, measured): every install COPIES the source tree over the live ~/.copilot, and
 # the source is whatever tree the caller stands in - a land slot mid-land, an older gate, a stale worktree.
 # On 2026-11-30 the live copy was installed from `E:\gh\.wt\agentq\land` at e7ea4dc4, a commit BEHIND main,
@@ -717,6 +749,7 @@ $outMap = [ordered]@{
   '..\tools\validate-registry.mjs' = 'bin\validate-registry.mjs'; '..\tools\validate-registry.test.mjs' = 'bin\validate-registry.test.mjs'
   '..\spec\tracker.schema.json' = 'spec\tracker.schema.json'; '..\spec\machine-roots.json' = 'spec\machine-roots.json'
 }
+Stop-ExternalOwnedClash @(Get-ExternalOwnedClash $outMap $externalOwned)
 $outDrift = @()
 foreach ($k in $outMap.Keys) {
   $a = Join-Path $src $k
