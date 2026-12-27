@@ -48,11 +48,19 @@ function Start-Burner([string]$startedFile, [int]$maxSec = 300) {
 # CI 52072762536: three held ab/fan jobs kept their cwds (abwork, otherwork) and the temp root alive, unseen.
 function Get-RunProcesses {
   $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-  $byCmd = @($all | Where-Object { $_.ProcessId -ne $PID -and "$($_.CommandLine)".IndexOf($tmp, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+  # Never this suite or anything above it: a fixture record may name this very process ('fan-live' plants pid = $PID
+  # with its start time), and CI 52078028211 shows what a tree kill of it does - the suite killed itself mid-cleanup.
+  $self = @{}; $cur = [int]$PID; $n = 0
+  while ($cur -gt 0 -and $n -lt 16 -and -not $self.ContainsKey($cur)) {
+    $self[$cur] = $true; $n++
+    $pp = @($all | Where-Object { [int]$_.ProcessId -eq $cur }) | Select-Object -First 1
+    $cur = if ($pp) { [int]$pp.ParentProcessId } else { 0 }
+  }
+  $byCmd = @($all | Where-Object { -not $self.ContainsKey([int]$_.ProcessId) -and "$($_.CommandLine)".IndexOf($tmp, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
   $regDir = Join-Path $tmp 'coord\jobs'
   $byReg = @(foreach ($f in @(Get-ChildItem -LiteralPath $regDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq '.json' })) {
       $j = try { Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $null }
-      if (-not $j -or [int]$j.pid -le 0 -or -not $j.pidStart) { continue }
+      if (-not $j -or [int]$j.pid -le 0 -or -not $j.pidStart -or $self.ContainsKey([int]$j.pid)) { continue }
       $p = Get-Process -Id ([int]$j.pid) -ErrorAction SilentlyContinue
       if ($p -and $(try { $p.StartTime.ToUniversalTime().Ticks } catch { 0 }) -eq [long]$j.pidStart) { $all | Where-Object { $_.ProcessId -eq $p.Id } }
     })
