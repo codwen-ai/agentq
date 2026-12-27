@@ -10,6 +10,7 @@ land:<repo> is a capacity-1 lock. On 2026-12-26 it was held about 86% of the day
 minute of the whole queue's wait.
 
 The reapers (ADR 0028, Context) break a holder only when it is:
+
 - dead;
 - wedged (stale and green);
 - futile (its own failures);
@@ -57,6 +58,7 @@ against 3-8 min normally, and no land on main for 49 min.
 
    The marker is used once. It is ignored for another target and dropped after `landHoldRequeueMin` (default 120).
    A land with no marker, which is every land unless one was timed out, pays one `File.Exists`.
+
 4. **Off until measured.** The switch stays 0 until a day of `land-hold-long` lines (ADR 0028) shows how often a hold
    passes 30 min and why. The proposed value is 45.
 

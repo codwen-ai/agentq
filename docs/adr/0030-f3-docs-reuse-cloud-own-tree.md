@@ -15,6 +15,7 @@ the paths it changes, `scripts/ci/green-ledger.mjs owntree`). Such a gate leaves
 evidence reads `land-slot` and F3 refused it.
 
 2026-12-26:
+
 - 16:56Z: TRAIN's undici land changed `pnpm-lock.yaml`.
 - Every land-slot install after that ran in an app-hosted process and hit 448 (16:57, 17:09, 17:11Z).
 - The last unrestricted install was 15:47Z.
@@ -38,7 +39,7 @@ In the in-lock gate's F3 check, a PASS with no exact-tree attest still counts wh
 3. **The reused verdict came from a cloud run.** agentq's own green ledger (the file codai's `green-ledger.mjs`
    shares) must hold a fresh entry (`greenTtlHours`) for (T, the gate command) that was recorded either:
    - by `cloud-land-gate`: codai writes that entry only after its evidence-judged cloud PASS (`cloud-gate-verdict.mjs
-     judge` requires the runner's attest), and its reuse path writes nothing; or
+judge` requires the runner's attest), and its reuse path writes nothing; or
    - with `verified = attest`.
 
 When all three hold, the land is credited and journalled as `land-deps-stale-reuse` (with `ownTree`, `at`, `where`).

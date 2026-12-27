@@ -64,10 +64,10 @@ Measured on 2026-12-27, 05:07Z, 11 land:codai waiters behind one holder, the hos
   minute each, behind a live holder:
   - the old code ran it on every poll (dozens);
   - the new code runs it 2-6 times, while the trace shows at least 10 polls.
-  `cloud place` case 2b checks that a child of a BelowNormal parent inherits BelowNormal (the precondition), then
-  reads the cloud client's own class: Normal, or exactly `AGENTQ_RUN_PRIORITY`. `job object` case 7b runs push and
-  commit lanes from a BelowNormal caller and reads the command's class: Normal; case 7c commits from a BelowNormal
-  caller and reads the class its pre-commit hook got: Normal.
+    `cloud place` case 2b checks that a child of a BelowNormal parent inherits BelowNormal (the precondition), then
+    reads the cloud client's own class: Normal, or exactly `AGENTQ_RUN_PRIORITY`. `job object` case 7b runs push and
+    commit lanes from a BelowNormal caller and reads the command's class: Normal; case 7c commits from a BelowNormal
+    caller and reads the class its pre-commit hook got: Normal.
 - **Test hygiene, same hotfix.** A killed run of `jobs` left its flat-log CPU burner spinning about 2 h (12-27, parent
   gone, 0.5-0.6 core). The burner is now bounded by itself: it leaves when its owner process (pid and start time) is
   gone, or after 300 s. Case a2 kills an owner that started one and requires the burner to exit within 20 s. The whole

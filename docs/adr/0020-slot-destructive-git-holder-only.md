@@ -38,6 +38,7 @@ slot-writing verbs refuse a non-holder, `Assert-SlotWriter`).
 
 **D1. One prefix for git's global options.** Every git rule in the guard starts with `$script:GitPreG`. That is
 `git`, or `git.exe`, possibly closing a quoted path, then any of:
+
 - `-C <path>` and `-c <k>=<v>`, quoted values included;
 - `--git-dir[=]<p>` and `--work-tree[=]<p>`;
 - `--namespace`, `--no-pager`, `-P`, `-p`, `--paginate`, `--no-optional-locks`, `--literal-pathspecs`,
@@ -46,6 +47,7 @@ slot-writing verbs refuse a non-holder, `Assert-SlotWriter`).
 The rule then appends its subcommand. There is one copy, so the rules cannot drift.
 
 **D2. In a slot, destructive git belongs to the current lease holder (HARD).**
+
 - The ops:
   - reset (any form) and clean with `-f`;
   - checkout with any argument, and switch: a plain branch switch was WS5's incident;
@@ -91,6 +93,7 @@ The rule then appends its subcommand. There is one copy, so the rules cannot dri
 D1's prefix: `git -C <clone> reset --hard` is HARD-blocked like `git reset --hard`.
 
 **D4. The machine-wide chat hint is VS Code's.**
+
 - The guard writes `<coord>\chats\.last.json` (and the per-window hint) only for a VS Code-dialect payload (one with
   `hook_event_name`).
 - An agentq call in a VS Code window resolves its chat from that hint, and the lease records it as its renting chat.
@@ -99,6 +102,7 @@ D1's prefix: `git -C <clone> reset --hard` is HARD-blocked like `git reset --har
 - This must ship before the guard is ever registered for app sessions (A18).
 
 Out of scope, documented:
+
 - commit, merge, rebase, pull, cherry-pick and am. They refuse to overwrite uncommitted work, their result is a new
   commit the holder can see, and B1 covers agentq's own commit and publish.
 - git run from a script file the command only names. The guard reads the command text.
@@ -165,6 +169,7 @@ Out of scope, documented:
 
 Decision (coordinator ba444d3f; the coordinator's recommendation to the owner for A18): the resident client
 `hookc` keeps only the guard's own answers, 0 (allow, or a JSON decision on stdout) and 2 (its deny).
+
 - Any other outcome becomes exit 0, a stderr warning and ONE journal line `hook-infra-error` (agentq's journal,
   under agentq's journal mutex). The cases:
   - the client's own infrastructure errors: guard missing, no temp path or file, USERPROFILE unset, out of memory;

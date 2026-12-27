@@ -31,7 +31,7 @@ tool call, a detached task). Using the pid as proof of death was the defect.
 
 - 07:15-07:17Z three leases (WS7 a877b9dd twice, term-70088 once) were handed codai/task-10 while WS9 was still
   writing there; each died on `cannot check out branch ...: Your local changes to the following files would be
-  overwritten by checkout: packages/providers/src/translate.ts`. The other 12 slots were held, so WS7's lands stalled.
+overwritten by checkout: packages/providers/src/translate.ts`. The other 12 slots were held, so WS7's lands stalled.
 - codai/scratch-1, an EMPTY directory (no `.git`) since 2026-12-21T17:59Z, failed 7 leases of 4 sessions today:
   `Backup-Slot` threw "no valid HEAD" before `Initialize-Slot`, which re-creates a worktree in an empty directory,
   could run.
@@ -160,7 +160,7 @@ another process, and the session beat gives the same protection without touching
     push), gives its slot back and exits 3 (`land-ticket-lost`); it never polls without a ticket.
 15. **An environment failure is exit 12, never a conflict** (`land-push-env`): a pre-push that could not run its tool
     (`environment, not a budget verdict`, os error 448, `ERR_INVALID_PACKAGE_CONFIG`, `xargs: <tool>: Permission
-    denied`, plus `landPushEnvPatterns`). It is not retried as a flake, not quarantined, and not blamed on a member;
+denied`, plus `landPushEnvPatterns`). It is not retried as a flake, not quarantined, and not blamed on a member;
     the holder's own topic is retried alone once and absorbed members are requeued. A holder whose process cannot read
     the toolchain (`landToolchainProbe`, default `typescript`) absorbs no topic touching `landHookToolchainPaths`
     (`land-batch-skip-env`), and its own such topic is refused before queueing with exit 12. RedirectionGuard is a host
@@ -230,6 +230,7 @@ recover dances and had already hit codai/task-1.
 
 23:03:08Z the old engine's D7 chat hand-back gave WS6's live codai/task-3 (session 73c880b7) to `term-70088`, the
 owner's VS Code agent doing WS4 work. Three facts combined:
+
 - The VS Code guard hook writes its chat id (c3996c6b) to the machine-wide `chats/.last.json`.
 - Every agentq call adopts that hint as "my chat" while it is under 30 s old (`Get-CurrentChatId`), so app sessions'
   leases were recorded with the VS Code chat, and that chat's binding made WS6's lease look like the VS Code agent's
@@ -257,6 +258,7 @@ owner's VS Code agent doing WS4 work. Three facts combined:
    - Window and process keys keep the hint exactly as before: a reloaded VS Code window still gets its slot back.
 
 Rejected:
+
 - Rewriting live leases' owner pids after a restart. That means another process editing live records, and the session
   record gives the same protection read-only.
 - Disabling fair share as the interim knob (`AGENTQ_NO_FAIRSHARE`). It is a per-process environment variable, so it
@@ -275,6 +277,7 @@ Rejected:
 
 Suite `restart liveness` (`ps/tests/test-lease-restart-liveness.ps1`, 17 checks; 10 FAILED on the engine before the
 change):
+
 - L1-L4 pin the events clock, its control, the restart grace and the no-grace case for an unknown session.
 - L1e reproduces the 00:04Z reclaim: an unpinned lease by another session must not take a live app session's slot.
 - H1 reproduces the 23:03:08Z hand-back: an app session's lease bound to chat C with a dead owner pid, and a
@@ -283,6 +286,7 @@ change):
 - H3 pins that an app session never adopts the machine-wide hint.
 
 Config: `leaseRestartGraceMin` (30; 0 disables the grace) and `appHostProcessNames` (`["copilotapphost"]`).
+
 ## Addendum 2026-12-25 (post-install #1): the in-lock gate goes first; a land's source slot is the caller's own
 
 ### Context
@@ -318,6 +322,7 @@ Config: `leaseRestartGraceMin` (30; 0 disables the grace) and `appHostProcessNam
     - The branch checked out in the cwd stays protected from the post-land reap: it is a live checkout either way.
 
 Rejected:
+
 - A config-only purpose or lane priority map. None exists: both gate kinds use `-Lane gate`, and effective priority is
   class + lane + prio + bump + aging.
 - Holding new pre-gates while a land holder waits for its gate (the coordinator's alternative). Pinning the gate first
@@ -438,6 +443,7 @@ never lifted blind - and a second mechanism would have to repeat all of it.
 ### Tests
 
 Suite `slot quarantine`:
+
 - Q12 (contract updated): a lease naming a tree whose `.git` names a gone gitdir is refused before setup (exit 3, BROKEN
   and why) with no `lease-failed`; the slot is quarantined with its files; the next lease is refused as QUARANTINED;
   it is never lifted blind.
@@ -487,7 +493,7 @@ Suite `slot quarantine`:
   - With the config on, a failed condition is journalled `land-slot-kept` {slot, branch, ticket, why}. With it off,
     nothing is written.
 - **The caller gets one line**: the release, the re-lease command (`agentq lease -Repo <repo> -Branch <topic>
-  -Purpose '<why>'`) and the hint "Stacking another branch on this one in the same slot? Pass -KeepSlot to agentq land."
+-Purpose '<why>'`) and the hint "Stacking another branch on this one in the same slot? Pass -KeepSlot to agentq land."
 - **`-KeepSlot`** (new `land` switch) keeps the lease. It is for an agent that keeps building in the same slot after
   `agentq land`, such as a stacked branch on top of the one it lands (EB2 and EB3 do this).
 - The post-land reap reads the working slots' branches AFTER the release. A released slot is detached, so it no longer
@@ -502,6 +508,7 @@ Suite `slot quarantine`:
     release within 30 min, the codai default is revisited.
 
 Rejected:
+
 - Releasing at land success instead of at queue time: the slot would idle through the whole wait, which is the cost
   this removes.
 - Releasing without the origin check (trusting the pre-gate's tree): commits only in the slot would then live only in
@@ -526,6 +533,7 @@ Rejected:
 ### Tests
 
 Suite `land release slot` (new, R1-R8; one shared clone `rs` with a bare origin, one session per case):
+
 - R1: every condition holds. The land lands, the lease is released, `land-slot-released` carries {slot, branch, sha,
   ticket}, and the one-line message carries the re-lease command and the `-KeepSlot` hint.
 - R2: `-KeepSlot` lands and keeps the lease, journalled `land-slot-kept` (KeepSlot).
