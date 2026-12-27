@@ -51,7 +51,8 @@ $plHome = Join-Path $env:AGENTQ_HOME 'post-land'
 function Test-Hook([int]$id) { $p = Get-Process -Id $id -ErrorAction SilentlyContinue; [bool]($p -and "$($p.CommandLine)".IndexOf($plHome, [StringComparison]::OrdinalIgnoreCase) -ge 0) }
 function Stop-Hook([int]$id) { if (Test-Hook $id) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } }
 
-# The hook script. Mode file <main clone>\hook-mode: exit1 | throw | sleep (600 s). VERSION tells copies apart;
+# The hook script. Mode file <main clone>\hook-mode: exit1 | throw | sleep (blocks until <main clone>\hook-release
+# exists - the test creates it only after its checks; 30 min hang guard). VERSION tells copies apart;
 # SHOW is the show-window value the process was created with (0 = hidden).
 function HookScript([int]$version) {
   @"
@@ -67,7 +68,7 @@ try {
 @("VERSION=$version", "REPO=`$env:AGENTQ_POSTLAND_REPO", "BRANCH=`$env:AGENTQ_POSTLAND_BRANCH", "SHA=`$env:AGENTQ_POSTLAND_SHA", "CWD=`$((Get-Location).Path)", "PID=`$PID", "SCRIPT=`$PSCommandPath", "HELD=`$env:AGENTQ_HELD", "SHOW=`$show") | Set-Content `$f
 `$m = Join-Path `$env:AGENTQ_POSTLAND_REPO 'hook-mode'
 `$mode = if (Test-Path `$m) { (Get-Content `$m -Raw).Trim() } else { '' }
-switch (`$mode) { 'exit1' { exit 1 } 'throw' { throw 'hook boom' } 'sleep' { Start-Sleep -Seconds 600 } }
+switch (`$mode) { 'exit1' { exit 1 } 'throw' { throw 'hook boom' } 'sleep' { `$rel = Join-Path `$env:AGENTQ_POSTLAND_REPO 'hook-release'; `$end = [DateTime]::UtcNow.AddMinutes(30); while (-not (Test-Path -LiteralPath `$rel) -and [DateTime]::UtcNow -lt `$end) { Start-Sleep -Milliseconds 500 } } }
 'hook ok'
 "@
 }
@@ -206,6 +207,8 @@ try {
   Check '3 throw: launcher recorded the exception' ([bool](Wait-Output 'hook boom'))
   Check '3 throw: no further post-land-failed event (a failing script is not a start failure)' (@(Events 'post-land-failed').Count -eq 1)
   Set-Content $modeFile 'sleep'
+  $releaseFile = Join-Path $repo 'hook-release'
+  Remove-Item -LiteralPath $releaseFile -Force -ErrorAction SilentlyContinue
   Topic 'five' 'e.txt'
   $sw = [Diagnostics.Stopwatch]::StartNew()
   # Under `agentq run`: the land sits in a kill-on-close job object, like every queued land gate.
@@ -213,11 +216,13 @@ try {
   $code = $LASTEXITCODE
   $landSec = [math]::Round($sw.Elapsed.TotalSeconds)
   Check '3 sleep: land exit 0' ($code -eq 0) $o
-  # Load-independent: the hook sleeps 600 s; a land that waited for it could not be back before that.
-  # (A limit near the land's own duration fails under load: a land took 149 s with 4 suites in parallel.)
-  Check '3 sleep: land returned in under half the hook''s sleep (600 s)' ($landSec -lt 300) "land took $landSec s"
-  Check '3 sleep: hook ran' (Wait-Runs 5) $o
+  Check '3 sleep: hook ran' (Wait-Runs 5 300) $o
+  # CAUSAL (batch 4+5 run #7, 2026-12-27): this was "the land returned in under half the hook's 600 s sleep", and a
+  # land that took 504 s at 100 % CPU failed it without waiting for the hook. The hook now BLOCKS until the test
+  # creates hook-release, which it does only after these checks: a land that waited for its hook could never return.
   $sleepLog = Join-Path (Split-Path (Read-Run (@(Runs) | Select-Object -Last 1))['SCRIPT']) 'output.log'
+  $hookPid5 = [int](Read-Run (@(Runs) | Select-Object -Last 1))['PID']
+  Check '3 sleep: the land returned while its hook still blocked (the hook can only end after the test releases it)' ((Test-Hook $hookPid5) -and -not (Test-Path -LiteralPath $releaseFile)) "land took $landSec s; hook pid $hookPid5 alive=$(Test-Hook $hookPid5)"
   Check '3 sleep: hook had not finished when the land returned (no EXIT line yet)' (-not ((Get-Content $sleepLog -Raw -ErrorAction SilentlyContinue) -match 'EXIT='))
   Check '3 sleep: the land ran inside a job object' (@(Events 'jobobj-failed').Count -eq 0 -and @(Events 'done' | Where-Object { $_.cpuWeight -ge 1 }).Count -ge 1)
   # --- 4. the sleeping hook outlived the land and its job object --------------------------------
@@ -226,8 +231,10 @@ try {
   Start-Sleep -Seconds 3
   $alive = Test-Hook $hookPid
   Check '4 hook still alive after the land (and its job object) ended' $alive "pid=$hookPid"
+  Set-Content -LiteralPath $releaseFile 'x'
   Stop-Hook $hookPid
   Remove-Item $modeFile -Force
+  Remove-Item -LiteralPath $releaseFile -Force -ErrorAction SilentlyContinue
 
   # --- 6. AGENTQ_NO_POSTLAND=1: no process, no event -------------------------------------------------
   $n6 = @(Runs).Count; $e6 = @(Events 'post-land').Count
