@@ -589,6 +589,10 @@ $c = Get-JobDeathCause @{ startedAt = $dcStarted.ToString('o'); hostPid = $PID; 
 Remove-Item Env:AGENTQ_JOB_BOOT_AT
 Check 'ADR 0026: a boot after the job started -> host-reboot' ($c.cause -eq 'host-reboot' -and $c.evidence -match 'booted') "$($c.cause): $($c.evidence)"
 function Get-JobLiveHosts([string[]]$Names) { @([pscustomobject]@{ id = 4242; name = 'copilot'; start = [DateTime]::UtcNow.AddMinutes(-10) }) }
+# The rules below read no clock of this box: the boot is stubbed well BEFORE the fixture job started. Without it they
+# read the REAL boot time, and a hosted CI runner boots minutes before the suite - after this job's start, so every
+# case said host-reboot (CI run 52053236247, 12-27: 3 red on a runner booted 2 min earlier, green on a long-up box).
+$env:AGENTQ_JOB_BOOT_AT = $dcStarted.AddDays(-2).ToString('o')
 $c = Get-JobDeathCause @{ startedAt = $dcStarted.ToString('o') } $dcStarted.AddMinutes(2)
 Check 'ADR 0026: an older record (no host) whose every live host started after its last output -> host-exit-inferred' ($c.cause -eq 'host-exit-inferred' -and $c.evidence -match 'copilot 4242') "$($c.cause): $($c.evidence)"
 function Get-JobLiveHosts([string[]]$Names) { @([pscustomobject]@{ id = 4243; name = 'copilot'; start = [DateTime]::UtcNow.AddHours(-2) }) }
@@ -596,6 +600,7 @@ $c = Get-JobDeathCause @{ startedAt = $dcStarted.ToString('o') } $dcStarted.AddM
 Check 'ADR 0026: a live host older than the last output -> unknown (no inference)' ($c.cause -eq 'unknown') "$($c.cause): $($c.evidence)"
 function Get-JobLiveHosts([string[]]$Names) { @() }
 $c = Get-JobDeathCause @{ startedAt = $dcStarted.ToString('o') } $dcStarted.AddMinutes(2)
+Remove-Item Env:AGENTQ_JOB_BOOT_AT
 Check 'ADR 0026: no live host at all -> unknown' ($c.cause -eq 'unknown') "$($c.cause)"
 # (f) job-start records the host: the nearest AGENT-HOST ancestor (here this suite's pwsh, named through the env list)
 $env:AGENTQ_JOB_HOST_NAMES = 'pwsh'
