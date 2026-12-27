@@ -13,6 +13,7 @@ $env:AGENTQ_CONFIG = $cfgFile
 $stub = Join-Path $tmp 'stub.ps1'; $rec = Join-Path $tmp 'stub.log'
 @"
 `$a = @(`$args); Add-Content -LiteralPath '$rec' -Value (`$a -join ' ')
+if (`$env:STUB_PRIO) { Add-Content -LiteralPath `$env:STUB_PRIO -Value "`$((Get-Process -Id `$PID).PriorityClass)" }
 exit ([int]`$(if (`$env:STUB_EXIT) { `$env:STUB_EXIT } else { 0 }))
 "@ | Set-Content $stub
 $env:AGENTQ_CLOUD_TOOL = $stub
@@ -46,6 +47,26 @@ Check 'cloud delegates with ws + command' ("$c" -match '-Ws wsrepo' -and "$c" -m
 Check 'cloud exit code propagates' ($rc -eq 7) "rc=$rc"
 Check 'cloud run takes no local ticket' (@(Journal | Where-Object { $_.event -eq 'start' -and $_.purpose -eq 'cloudtest' }).Count -eq 1) ''
 Check 'placement journaled' (@(Journal | Where-Object { $_.event -eq 'placement' -and $_.where -eq 'cloud' -and $_.ws -eq 'wsrepo' }).Count -eq 1) ''
+
+# 2b. ADR 0035 (2026-12-27): a cloud placement only bundles, uploads and polls - it runs at least at Normal even when its
+# caller runs BelowNormal (an agent shell, a hook): 3D measured `git --version` at 53 s BelowNormal vs 0.5 s Normal on the
+# saturated host. AGENTQ_RUN_PRIORITY still names the class. The stub runs INSIDE agentq's process (`& $tool`), so the
+# class it records is the cloud client's own. The child inherits BelowNormal from this process (Windows passes Idle and
+# BelowNormal on to a child) - checked first, or a Normal reading would prove nothing.
+$prio = Join-Path $tmp 'prio.log'
+$me = Get-Process -Id $PID; $was = $me.PriorityClass
+try {
+  $me.PriorityClass = 'BelowNormal'
+  $inherit = "$(& pwsh -NoProfile -Command '(Get-Process -Id $PID).PriorityClass')".Trim()
+  $env:STUB_PRIO = $prio
+  $rcP = Run $repo @('-Where', 'cloud') 'pnpm --filter x typecheck'
+  $env:AGENTQ_RUN_PRIORITY = 'BelowNormal'
+  $rcP2 = Run $repo @('-Where', 'cloud') 'pnpm --filter x typecheck'
+} finally { $me.PriorityClass = $was; Remove-Item Env:STUB_PRIO, Env:AGENTQ_RUN_PRIORITY -ErrorAction SilentlyContinue }
+$pc = @(Get-Content -LiteralPath $prio -ErrorAction SilentlyContinue)
+Check 'precondition: a child of a BelowNormal parent starts BelowNormal' ($inherit -eq 'BelowNormal') "child=$inherit"
+Check 'a cloud placement from a BelowNormal caller runs its client at Normal' ($rcP -eq 0 -and $pc.Count -ge 1 -and $pc[0] -eq 'Normal') "rc=$rcP classes=$($pc -join ',')"
+Check 'AGENTQ_RUN_PRIORITY still names the cloud client''s class' ($rcP2 -eq 0 -and $pc.Count -ge 2 -and $pc[1] -eq 'BelowNormal') "rc=$rcP2 classes=$($pc -join ',')"
 
 # 3. -Where cloud for a repo without a workspace is an error (no silent local fallback).
 $n = (Calls).Count
