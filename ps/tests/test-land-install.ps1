@@ -15,6 +15,10 @@ $env:AGENTQ_NO_ADMISSION = '1'; $env:AGENTQ_NO_FLAKES = '1'; $env:AGENTQ_NO_POST
 $env:AGENTQ_LAND_NO_PREGATE = '1'
 $env:AGENTQ_SESSION = 'test-li'
 $env:AGENTQ_RUN_BUILD = Join-Path $PSScriptRoot 'fake-gate.ps1'
+# The suite takes 13 task slots and returns none. The task-slot budget is derived from the slot volume's REAL free disk
+# (Get-TaskSlotBudget): on a hosted runner (D: 24.7 GB free) it is floor+1 = 11, so case 14's lease waited the lease's
+# 60-min default (CI 52066688208: slot-admission-denied budget 11 held 11). Pin it, as the slot suites do.
+$env:AGENTQ_TEST_SLOT_BUDGET = '1000,1000'
 $env:GIT_AUTHOR_NAME = 't'; $env:GIT_AUTHOR_EMAIL = 't@t'; $env:GIT_COMMITTER_NAME = 't'; $env:GIT_COMMITTER_EMAIL = 't@t'
 New-Item -ItemType Directory -Force $tmp | Out-Null
 
@@ -85,9 +89,11 @@ function Slot([string]$branch) {
   $prev = $env:AGENTQ_SESSION
   try {
     $env:AGENTQ_SESSION = "li-$branch"
-    $o = AQ lease -Purpose "work $branch" -Branch $branch -Ref origin/dev -Json
+    # -TimeoutMin 2: no slot frees in this fixture, so a refused lease fails the suite now instead of waiting 60 min
+    $o = AQ lease -Purpose "work $branch" -Branch $branch -Ref origin/dev -Json -TimeoutMin 2
   } finally { $env:AGENTQ_SESSION = $prev; Pop-Location }
   $l = $o -split "`n" | Where-Object { $_ -match '^\{.*leaseId' } | Select-Object -Last 1 | ConvertFrom-Json
+  if (-not $l) { throw "lease for $branch refused (exit $code): $o" }
   git -C $l.path config core.autocrlf false
   $l
 }

@@ -65,6 +65,11 @@ Exit code: 0 when every suite passed, 1 when a suite failed or no suite ran, 2 f
   so a lease or a build in a suite is never held back by the real load probe. A suite that tests admission clears
   the variable and fakes the probe with `AGENTQ_PROBE_FAKE`. Set the variable yourself when you run one suite
   file directly on a busy machine.
+- A suite must not depend on how much disk the machine has free either. A task lease is admitted against a budget
+  derived from the slot volume's free space (`Get-TaskSlotBudget`): on a hosted runner (about 25 GB free on D:) that
+  budget is its floor + 1 = 11 slots. A suite that holds more task slots at once pins the probe with
+  `AGENTQ_TEST_SLOT_BUDGET=1000,1000`, and bounds its own leases (`-TimeoutMin 2`) so a shortage fails the suite at
+  once. `land install` takes 13 and its 12th lease waited the lease's 60-min default in CI (2026-12-27).
 - A suite waits for a state, not for a number of seconds. A helper process that must outlive a check runs until a
   stop file exists; a fixed sleep ends too early on a slow machine.
 - A TIMING assertion measures the box as much as the code, so one red sample is not a verdict: retry before
