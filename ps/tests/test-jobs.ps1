@@ -29,9 +29,13 @@ function Start-Writer([string]$log, [string]$body) {
 }
 # The CPU burner of the flat-log liveness check, as a -Command body. __OWNER_PID__ / __OWNER_TICKS__ name the process
 # that owns it (pid + start time), filled in by whoever starts it. No double quotes: Start-Process passes the body
-# unquoted.
+# unquoted. It burns in short bursts and leaves as soon as its owner is gone (pid AND start time, so a reused pid does
+# not keep it alive) or after $maxSec, whichever comes first: a killed run cannot leave it spinning (12-27: one ran
+# ~2 h at 0.5-0.6 core with its parent dead). The burst of 100 000 additions keeps it above 0.25 core between checks.
 function Get-BurnerTemplate([string]$startedFile, [int]$maxSec) {
-  "[IO.File]::WriteAllText('$startedFile', '1'); while(`$true){`$null = 1+1}"
+  "[IO.File]::WriteAllText('$startedFile', '1'); `$end = [DateTime]::UtcNow.AddSeconds($maxSec); " +
+  "while ([DateTime]::UtcNow -lt `$end) { `$o = Get-Process -Id __OWNER_PID__ -ErrorAction SilentlyContinue; " +
+  "if (-not `$o -or `$o.StartTime.Ticks -ne __OWNER_TICKS__) { break }; for (`$i = 0; `$i -lt 100000; `$i++) { `$null = 1+1 } }"
 }
 function Start-Burner([string]$startedFile, [int]$maxSec = 300) {
   $body = (Get-BurnerTemplate $startedFile $maxSec).Replace('__OWNER_PID__', "$PID").Replace('__OWNER_TICKS__', "$((Get-Process -Id $PID).StartTime.Ticks)")
