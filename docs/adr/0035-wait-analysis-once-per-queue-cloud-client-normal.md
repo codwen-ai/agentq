@@ -1,4 +1,4 @@
-# ADR 0035: a waiting queue pays for one holder analysis per 30 s, and a cloud client never runs below Normal
+# ADR 0035: a waiting queue pays for one holder analysis per 30 s, and a cloud client or a lane holder never runs below Normal
 
 Status: accepted (coordinator 56d6cfca, 2026-12-27, URGENT land-waiter spin: "GO to build the hotfix as ONE sha on
 5f527b5ae9"). Built as a hotfix on batch 4+5; batch 6 (ADR 0031) keeps its rank-based poll intervals on top of it.
@@ -44,6 +44,13 @@ Measured on 2026-12-27, 05:07Z, 11 land:codai waiters behind one holder, the hos
 3. **A cloud client runs at least at Normal.** Invoke-CloudRun raises its own process from Idle or BelowNormal to Normal.
    A higher class is kept, and `AGENTQ_RUN_PRIORITY` still names the class exactly. The bundle, upload and poll
    children inherit it.
+4. **A process that holds a quick lane runs at Normal.** A local `agentq run` whose held resources include `commit:*` or
+   `push:*` runs Normal, like a land run, instead of the quick lane's BelowNormal. `agentq commit` raises itself the
+   same way the moment it holds commit:<repo> (it keeps the class through its push:<repo> phase), so its hooks run
+   Normal too. Every other commit or push of the repo waits on that lane. Measured 12-27: `agentq run -Resource push`
+   sat at BelowNormal holding push:codai 05:30-05:34Z until its 7 processes were raised by hand (KI36J), and a commit
+   started BelowNormal held commit:codai while its launcher took 51 s to spawn (EB1). `AGENTQ_RUN_PRIORITY` still
+   overrides; one helper (`Set-LaneHolderPriority`) serves the cloud client and the commit verb.
 
 ## Consequences
 
@@ -58,7 +65,9 @@ Measured on 2026-12-27, 05:07Z, 11 land:codai waiters behind one holder, the hos
   - the old code ran it on every poll (dozens);
   - the new code runs it 2-6 times, while the trace shows at least 10 polls.
   `cloud place` case 2b checks that a child of a BelowNormal parent inherits BelowNormal (the precondition), then
-  reads the cloud client's own class: Normal, or exactly `AGENTQ_RUN_PRIORITY`.
+  reads the cloud client's own class: Normal, or exactly `AGENTQ_RUN_PRIORITY`. `job object` case 7b runs push and
+  commit lanes from a BelowNormal caller and reads the command's class: Normal; case 7c commits from a BelowNormal
+  caller and reads the class its pre-commit hook got: Normal.
 - **Test hygiene, same hotfix.** A killed run of `jobs` left its flat-log CPU burner spinning about 2 h (12-27, parent
   gone, 0.5-0.6 core). The burner is now bounded by itself: it leaves when its owner process (pid and start time) is
   gone, or after 300 s. Case a2 kills an owner that started one and requires the burner to exit within 20 s. The whole

@@ -2686,6 +2686,17 @@ function Set-CloudRefused([string]$ws, $repo, [string]$cmdLine, [int]$rc) {
   } catch {}
 }
 
+# ADR 0035: raise THIS process to at least Normal - a higher class is kept - unless AGENTQ_RUN_PRIORITY names the class
+# exactly. For a process whose wait others pay for: a cloud client (bundle, upload, poll) and the holder of a quick lane
+# (commit:*, push:*). Children started afterwards inherit it. Best effort: a refusal leaves the class as it was.
+function Set-LaneHolderPriority {
+  try {
+    $me = Get-Process -Id $PID
+    $want = if ($env:AGENTQ_RUN_PRIORITY) { [Diagnostics.ProcessPriorityClass]$env:AGENTQ_RUN_PRIORITY } elseif ($me.PriorityClass -in 'Idle', 'BelowNormal') { [Diagnostics.ProcessPriorityClass]::Normal } else { $null }
+    if ($null -ne $want -and $me.PriorityClass -ne $want) { $me.PriorityClass = $want }
+  } catch {}
+}
+
 function Invoke-CloudRun($repo, [string[]]$cmdArgs, $placement) {
   $tool = if ($env:AGENTQ_CLOUD_TOOL) { $env:AGENTQ_CLOUD_TOOL } else { Join-Path $PSScriptRoot 'agentq-cloud.ps1' }
   if (-not (Test-Path $tool)) { throw "agentq: $tool missing (install agentq cloud)" }
@@ -2694,11 +2705,7 @@ function Invoke-CloudRun($repo, [string[]]$cmdArgs, $placement) {
   # it on a saturated host (3D: `git --version` took 53 s at BelowNormal vs 0.5 s at Normal). It runs at least at Normal
   # now - a higher class is kept - unless AGENTQ_RUN_PRIORITY names the class; its children (git bundle, the uploads,
   # the poll) inherit it.
-  try {
-    $me = Get-Process -Id $PID
-    $want = if ($env:AGENTQ_RUN_PRIORITY) { [Diagnostics.ProcessPriorityClass]$env:AGENTQ_RUN_PRIORITY } elseif ($me.PriorityClass -in 'Idle', 'BelowNormal') { [Diagnostics.ProcessPriorityClass]::Normal } else { $null }
-    if ($null -ne $want -and $me.PriorityClass -ne $want) { $me.PriorityClass = $want }
-  } catch {}
+  Set-LaneHolderPriority
   $a = @('-Ws', $placement.ws, '-Purpose', $Purpose, '-Repo', $repo.Top, '-Lane', $(if ($Lane) { $Lane } else { 'gate' }))
   if ($TimeoutGiven) { $a += @('-TimeoutMin', "$TimeoutMin") }
   $all = @($a) + @('--') + @($cmdArgs)
@@ -2887,7 +2894,10 @@ function Invoke-Run {
     $pcByLane = @{ interactive = 'Normal'; quick = 'BelowNormal'; gate = 'BelowNormal'; heavy = 'BelowNormal'; batch = 'Idle' }
     # 'land pregate' matches with 'land gate' on purpose: the owner's rule is the land gate runs Normal
     # while ordinary builds stay BelowNormal, and the pre-gate IS the land gate.
-    $pc = if ($env:AGENTQ_RUN_PRIORITY) { $env:AGENTQ_RUN_PRIORITY } elseif ($held -like 'land:*' -or $Purpose -match '^land (pre)?gate') { 'Normal' } elseif ($pcByLane.ContainsKey("$($tickets[0].lane)")) { $pcByLane["$($tickets[0].lane)"] } else { 'BelowNormal' }
+    # ADR 0035 (2026-12-27, KI36J): a run that HOLDS a quick lane - commit:* or push:* - runs Normal too. Every other commit
+    # or push of the repo waits on that lane, and `agentq run -Resource push` sat at BelowNormal holding push:codai for
+    # 4 min (05:30-05:34Z) until its tree was raised by hand.
+    $pc = if ($env:AGENTQ_RUN_PRIORITY) { $env:AGENTQ_RUN_PRIORITY } elseif ($held -like 'land:*' -or $Purpose -match '^land (pre)?gate' -or $held -match '(^|,)(commit|push):') { 'Normal' } elseif ($pcByLane.ContainsKey("$($tickets[0].lane)")) { $pcByLane["$($tickets[0].lane)"] } else { 'BelowNormal' }
     try { (Get-Process -Id $PID).PriorityClass = [Diagnostics.ProcessPriorityClass]$pc; if ($jobInfo) { $jobInfo.priority = $pc } } catch {}
     try {
       $exe = $cmdArgs[0]; $argv = @($cmdArgs | Select-Object -Skip 1)
@@ -2990,6 +3000,10 @@ function Invoke-Commit {
   $tPush = $null
   try {
     Wait-Turn $t $TimeoutMin $null
+    # ADR 0035: this process now HOLDS commit:<repo> (and later push:<repo>) - every other commit of the repo waits on it,
+    # so it and its hooks run at least Normal whatever class the caller had (EB1 12-27: a commit started BelowNormal held
+    # commit:codai while its launcher took 51 s to spawn). AGENTQ_RUN_PRIORITY still names the class.
+    Set-LaneHolderPriority
     $env:AGENTQ_HELD = (@($env:AGENTQ_HELD, $res) | Where-Object { $_ }) -join ','
     $env:AGENTQ_PURPOSE = $Purpose; $env:AGENTQ_SESSION = $Session
     Push-Location $repo.Top
