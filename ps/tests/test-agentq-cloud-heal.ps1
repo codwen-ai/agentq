@@ -22,7 +22,7 @@ function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
 # ---- the policy helpers, straight out of the production file --------------------------------------
 $tok = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tok, [ref]$errs)
-$fns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -match '(?i)CloudHeal|HealBackoff|HealFirstInterval|CloudPeerBusy|StaleBundle|CloudStall' }, $true))
+$fns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -match '(?i)CloudHeal|HealBackoff|HealFirstInterval|CloudPeerBusy|StaleBundle|CloudStall|CloudMemberLostDecision|CloudNoResultLine' }, $true))
 Check 'the heal-policy helpers are defined in agentq-cloud.ps1' ($fns.Count -ge 3) "found $($fns.Count) in $Source"
 if ($fns.Count) { . ([scriptblock]::Create((($fns | ForEach-Object { $_.Extent.Text }) -join "`n"))) }
 if (-not (Get-Command Get-CloudHealDecision -ErrorAction SilentlyContinue)) {
@@ -165,4 +165,76 @@ Check '(stall) the message names the silence in minutes' ((Get-CloudStallAbortRe
 Check '(stall) the loop computes it every tick and breaks on it' ($src.Contains('if ($stallAbortSec -gt 0)') -and $src.Contains('$stallReason = $why; Out-Line') -and $src.Contains('break }')) ''
 Check '(stall) the abort is recorded on the cloud-fail row (stalled + reason)' ($src.Contains('stalled = [bool]$stallReason')) ''
 Check '(stall) the threshold is configurable and defaults to 900 s' ($src.Contains('$stallAbortSec = 900') -and $src.Contains('agentqCloudStallAbortSec')) ''
+
+# ---- ADR 0037 item 1 (a) + note 7 (c): a LOST MEMBER ends the wait at once (exit 67) -----------------------
+# MEASURED 2026-12-27: GCE stopped ws-codai-b2 (maxRunDuration 6 h) 20 s after it claimed land gate
+# 20261227-143303-daa342, and the client waited for the 2400 s silence abort while land:codai was held (38 min); the
+# boot script of ws-agentq-win killed the runner 8 s after it claimed 20261227-174234-1e3a91, and nothing noticed for
+# 15 min. jobs/<id>/alive is the evidence. The decision is pure and driven here from the production definition.
+$mlFn = Get-Command Get-CloudMemberLostDecision -ErrorAction SilentlyContinue
+Check '(member) Get-CloudMemberLostDecision is defined in agentq-cloud.ps1' ([bool]$mlFn) 'missing'
+if ($mlFn) {
+  function ML([hashtable]$Over) {
+    $p = @{ AliveAgeSec = 5; IntervalSec = 10; VmState = 'RUNNING'; AliveAt = ''; NodeHbAt = ''; NodeHbState = '' }
+    foreach ($k in $Over.Keys) { $p[$k] = $Over[$k] }
+    Get-CloudMemberLostDecision @p
+  }
+  $d = ML @{ AliveAgeSec = 95; VmState = 'STOPPING' }
+  Check '(member) daa342: alive 95 s on a STOPPING VM -> lost (vm-stopped)' ($d.lost -and $d.cause -eq 'vm-stopped') "$($d.lost) $($d.cause)"
+  foreach ($s in 'STOPPED', 'TERMINATED', 'SUSPENDED', 'SUSPENDING') {
+    $d = ML @{ AliveAgeSec = 95; VmState = $s }
+    Check "(member) alive 95 s on a $s VM -> lost (vm-stopped)" ($d.lost -and $d.cause -eq 'vm-stopped') "$($d.lost) $($d.cause)"
+  }
+  $d = ML @{ AliveAgeSec = 85; VmState = 'STOPPED' }
+  Check '(member) alive 85 s (<= 9 x 10 s) on a STOPPED VM -> not yet' (-not $d.lost) "$($d.cause)"
+  $d = ML @{ AliveAgeSec = 95; VmState = 'RUNNING' }
+  Check '(member) alive 95 s on a RUNNING VM -> NOT lost (a slow alive write is not a dead member)' (-not $d.lost) "$($d.cause)"
+  $d = ML @{ AliveAgeSec = 95; VmState = '' }
+  Check '(member) an unreadable VM state is not a stop' (-not $d.lost) "$($d.cause)"
+  $d = ML @{ AliveAgeSec = 301; VmState = 'RUNNING' }
+  Check '(member) alive 301 s whatever the VM state -> lost (runner-gone)' ($d.lost -and $d.cause -eq 'runner-gone') "$($d.lost) $($d.cause)"
+  $d = ML @{ AliveAgeSec = 301; VmState = '' }
+  Check '(member) alive 301 s with an unreadable VM state -> lost (runner-gone)' ($d.lost -and $d.cause -eq 'runner-gone') "$($d.cause)"
+  $d = ML @{ AliveAgeSec = 299; VmState = 'RUNNING' }
+  Check '(member) alive 299 s on a RUNNING VM -> not yet' (-not $d.lost) "$($d.cause)"
+  # note 7 (c), the 174234 shape: the VM stays RUNNING, the claimer was killed at boot, a fresh agent heartbeats idle
+  $d = ML @{ AliveAgeSec = 31; AliveAt = '2026-12-27T17:43:00.614Z'; NodeHbAt = '2026-12-27T17:43:13.000Z'; NodeHbState = 'idle' }
+  Check '(member) 174234: a newer IDLE node heartbeat after the alive -> lost (runner-restarted)' ($d.lost -and $d.cause -eq 'runner-restarted') "$($d.lost) $($d.cause)"
+  $d = ML @{ AliveAgeSec = 31; AliveAt = '2026-12-27T17:43:00.614Z'; NodeHbAt = '2026-12-27T17:43:13.000Z'; NodeHbState = 'boot-setup' }
+  Check '(member) a newer boot-setup heartbeat -> lost (runner-restarted)' ($d.lost -and $d.cause -eq 'runner-restarted') "$($d.cause)"
+  $d = ML @{ AliveAgeSec = 31; AliveAt = '2026-12-27T17:43:00.614Z'; NodeHbAt = '2026-12-27T17:43:13.000Z'; NodeHbState = 'busy' }
+  Check '(member) a newer BUSY heartbeat is the job holder itself -> not lost' (-not $d.lost) "$($d.cause)"
+  $d = ML @{ AliveAgeSec = 31; AliveAt = '2026-12-27T17:43:00.614Z'; NodeHbAt = '2026-12-27T17:42:50.000Z'; NodeHbState = 'idle' }
+  Check '(member) an idle heartbeat OLDER than the alive says nothing -> not lost' (-not $d.lost) "$($d.cause)"
+  $d = ML @{ AliveAgeSec = 25; AliveAt = '2026-12-27T17:43:00.614Z'; NodeHbAt = '2026-12-27T17:43:13.000Z'; NodeHbState = 'idle' }
+  Check '(member) a fresh alive (<= 3 x interval) is never lost, whatever the heartbeat' (-not $d.lost) "$($d.cause)"
+  $d = ML @{ AliveAgeSec = 31; AliveAt = 'not a time'; NodeHbAt = '2026-12-27T17:43:13.000Z'; NodeHbState = 'idle' }
+  Check '(member) unparseable times are not evidence -> not lost' (-not $d.lost) "$($d.cause)"
+  $d = ML @{ AliveAgeSec = -1; VmState = 'TERMINATED' }
+  Check '(member) no alive object (a runner older than per-job liveness) is never lost' (-not $d.lost) "$($d.cause)"
+  $d = ML @{ AliveAgeSec = 95; VmState = 'STOPPED'; IntervalSec = 0 }
+  Check '(member) a missing or zero intervalSec falls back to 10 s' ($d.lost -and $d.cause -eq 'vm-stopped') "$($d.cause)"
+  $d = ML @{ AliveAgeSec = 95; VmState = 'STOPPED'; IntervalSec = 30 }
+  Check '(member) the thresholds follow the runner''s own intervalSec (9 x 30 s = 270 s)' (-not $d.lost) "$($d.cause)"
+  $w = "$((ML @{ AliveAgeSec = 95; VmState = 'STOPPING' }).why)"
+  Check '(member) the reason names the evidence (VM state and alive age)' ($w -match 'STOPPING' -and $w -match '95 s') $w
+}
+$nrFn = Get-Command Get-CloudNoResultLine -ErrorAction SilentlyContinue
+Check '(no-result) Get-CloudNoResultLine is defined in agentq-cloud.ps1' ([bool]$nrFn) 'missing'
+if ($nrFn) {
+  $l1 = Get-CloudNoResultLine -JobId 'j1' -Claimed $true -HostName 'ws-codai-b2' -Cause 'member-lost' -QuietSec 50
+  Check '(no-result) a claimed member-lost line, exact format' ($l1 -ceq '[agentq-cloud] j1 no result: claimed=true host=ws-codai-b2 cause=member-lost quiet=50s') $l1
+  $l2 = Get-CloudNoResultLine -JobId 'j2' -Claimed $false -HostName '' -Cause 'deadline'
+  Check '(no-result) an unclaimed line names no host' ($l2 -ceq '[agentq-cloud] j2 no result: claimed=false host=- cause=deadline quiet=0s') $l2
+}
+# wiring: the watchdog runs in the wait loop, a lost member exits 67 and is parked, only an UNCLAIMED job is re-marked
+Check '(member) the wait loop checks the member once the job is claimed' ($src.Contains('if ($claimedAt -and $memberCheckSec -gt 0') -and $src.Contains('$ml = Test-CloudMemberLost $id')) ''
+Check '(member) the check reads the job''s alive object and the member''s node heartbeat' ($src.Contains('"$Bucket/jobs/$JobId/alive"') -and $src.Contains('"$Bucket/ws/$Ws/nodes/$($out.host).json"')) ''
+Check '(member) the VM state is read only when alive is stale (a healthy run costs one GET)' ($src -match '(?s)if \(\$age -le 3 \* \$iv\) \{ return \$out \}.*?Get-VmStatus') ''
+Check '(member) a lost member ends the wait with exit 67' ($src.Contains('if ($memberLost) {') -and $src.Contains('exit 67')) ''
+Check '(member) it is journalled cloud-member-lost with host and claimedAt' ($src -match "event = 'cloud-member-lost'.{0,200}host = \`$claimHost.{0,80}claimedAt") ''
+Check '(member) the lost member is parked with the existing cloud-down breaker for 10 min' ($src.Contains('reason = "member-lost:') -and $src.Contains('AddMinutes(10)')) ''
+Check '(e) a claimed stall-abort is journalled cloud-stall-abort, not cloud-abandoned' ($src.Contains("event = 'cloud-stall-abort'")) ''
+Check '(e) only an UNCLAIMED job is re-marked abandoned in the queue' ($src -match '(?s)if \(-not \$claimedAt\) \{\s*try \{.{0,1200}cloud-abandoned') ''
+Check '(e) every no-result wait ends with the machine-readable line' ($src.Contains('Out-Line (Get-CloudNoResultLine -JobId $id -Claimed ([bool]$claimedAt)')) ''
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }
