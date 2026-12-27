@@ -39,10 +39,14 @@ $body = "Add-Content '$marker' ('S ' + [DateTime]::UtcNow.ToString('o')); Start-
 $p1 = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', $aq, 'run', '-Resource', 'build', '-Purpose', 'p1', '-MinFreeGB', '0', '--', 'pwsh', '-NoProfile', '-Command', $body) -WorkingDirectory $repo -PassThru -WindowStyle Hidden
 Start-Sleep -Milliseconds 800
 $p2 = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', $aq, 'run', '-Resource', 'build', '-Purpose', 'p2', '-MinFreeGB', '0', '--', 'pwsh', '-NoProfile', '-Command', $body) -WorkingDirectory $wt -PassThru -WindowStyle Hidden
-$p1.WaitForExit(60000) | Out-Null; $p2.WaitForExit(60000) | Out-Null
+# The ORDER of the two bodies is the verdict, so each run is waited for until it EXITS; 10 min is only a hang guard.
+# Batch 4+5 run #7 (2026-12-27 00:09Z, pooled at 100 % CPU) was red here with ONE S/E pair: the first 3 s body took
+# 11 s and the second had not started when the old 60 s wait gave up - the order was never violated, the evidence
+# was cut off.
+$p1.WaitForExit(600000) | Out-Null; $p2.WaitForExit(600000) | Out-Null
 $ev = @(Get-Content $marker)
 $seqOk = ($ev.Count -eq 4) -and ($ev[0] -like 'S *') -and ($ev[1] -like 'E *') -and ($ev[2] -like 'S *') -and ($ev[3] -like 'E *')
-Check 'worktrees share build:<repo> (no overlap)' $seqOk ($ev -join ' | ')
+Check 'worktrees share build:<repo> (no overlap)' $seqOk "$($ev -join ' | ') (p1 exited=$($p1.HasExited) p2 exited=$($p2.HasExited))"
 
 # 3. mark frozen refuses; clear allows.
 Push-Location $repo
