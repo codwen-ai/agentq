@@ -1,6 +1,7 @@
 # ADR 0028: a land HOLD is shown as "held Xm, waited Ym", and a hold past 30 minutes is announced, never broken
 
 Status: accepted (coordinator 56d6cfca, 2026-12-26, throughput decisions 1 and 2:
+
 - "held Xm, waited Ym" on the HOLD row: GO, build + enable (display only);
 - an alert for a hold over 30 min (a journal line, plus a note to the holder and the coordinator every 15 min): GO,
   build + enable).
@@ -11,6 +12,7 @@ Item 3 (a hard timeout at 45 min with requeue at the head, default OFF) is a sep
 
 On 2026-12-26 at 11:01Z the coordinator escalated "land:codai HELD by FLEET for ~94 min, 17 waiting". The journal
 showed otherwise:
+
 - FLEET's ticket had WAITED 90.2 min, been granted at 10:55:24Z, gated in 100 s and landed. It held the lock for 244 s.
 - The status HOLD row prints `ageMin`, the ticket's age (queue + hold).
 - The waiter's progress line `held by: <session> '<purpose>' [lane] 94.1m` used the same age.
@@ -32,6 +34,7 @@ gate that is alive and progressing is, by design, none of these.
    - the waiter's "held by" line uses the same text.
 
    `ageMin` keeps its meaning (the ticket's age) for every row, so no consumer changes meaning silently.
+
 2. **Long-hold alert** (`landHoldAlert`: `minutes` 30, `everyMin` 15, `notify`: sessions):
    - A land holder past `minutes` of HOLD (from the grant) raises ONE `land-hold-long` journal line. It carries the
      ticket, holder session, heldMin, waitedMin and the threshold.

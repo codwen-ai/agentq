@@ -109,12 +109,14 @@ out), and merge queue products. Lessons that match our data:
 ## Addendum 2026-12-25: admission by load requires a real shortage
 
 Coordinator ba444d3f, measured 23:45Z:
+
 - The start probe said SATURATED: median ~985 ms over the 400 ms limit.
 - The box was idle: 32 cores, the busiest process at 3.9 % CPU, 96.6 of 191.8 GB RAM free.
 - ~1,100 live processes and ~270 consoles made every process start slow, and the hold blocked slots and gates for
   nothing. The interim fix raised `admission.probeMs` to 1500.
 
 Decision:
+
 - **A sample records what the machine is short of.**
   - CPU busy over the interval since the previous sample, from GetSystemTimes deltas, so there is no extra wait.
   - Available RAM and available commit, from GlobalMemoryStatusEx.
@@ -130,6 +132,7 @@ Decision:
 - **Visible.** `status` and `probe` print the pressure and the shortage that held admission.
 
 Consequences:
+
 - On the 23:45Z box admission stays open.
 - At ~03:20Z the same box read CPU 89-90 % busy (GetSystemTimes 89 %, the performance counter 89.6 %), and slow starts
   would then hold, which is the intended meaning.

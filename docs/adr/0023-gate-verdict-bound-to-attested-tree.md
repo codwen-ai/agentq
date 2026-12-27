@@ -10,14 +10,14 @@ codai, 2026-12-25. b0b362b5 landed `retention-budget-sweeps` (dde3a50ad9). The l
 merged onto origin/main 22ec95153b. Everything below is VERIFIED from the slot's HEAD reflog
 (`<gitdir>/worktrees/task-5/logs/HEAD`), the journal and the two build logs:
 
-| Time (Z) | What happened |
-|---|---|
-| 15:34:18 | The pre-gate detached the LANDER'S OWN slot codai/task-5 onto its merge commit f3148d8807 (tree 23f233c2). |
-| 15:34:25 | The lander itself, in a parallel tool call, checked out a new branch `conv-training-consent-guard` at origin/main in the same slot. |
+| Time (Z) | What happened                                                                                                                                                                            |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 15:34:18 | The pre-gate detached the LANDER'S OWN slot codai/task-5 onto its merge commit f3148d8807 (tree 23f233c2).                                                                               |
+| 15:34:25 | The lander itself, in a parallel tool call, checked out a new branch `conv-training-consent-guard` at origin/main in the same slot.                                                      |
 | 15:34:27 | The gate started there. Its HEAD was main, so the wrapper's "land's own tree" came back blank and the cloud run attested main's tree 31dec912 (job 20261225-153500-baac9e, log line 22). |
-| 15:36:52 | agentq's restore checked out `waitlist-leave-link` again - moving the lander's slot under it. |
-| 15:36:54 | agentq journalled `land-pregate-ok tree=23f233c2`. |
-| 15:37:23 | The in-queue gate was skipped on that credit (`land-gate-skipped-green`), and the push carried `AGENTQ_LAND_GREEN_TREE=23f233c2`. |
+| 15:36:52 | agentq's restore checked out `waitlist-leave-link` again - moving the lander's slot under it.                                                                                            |
+| 15:36:54 | agentq journalled `land-pregate-ok tree=23f233c2`.                                                                                                                                       |
+| 15:37:23 | The in-queue gate was skipped on that credit (`land-gate-skipped-green`), and the push carried `AGENTQ_LAND_GREEN_TREE=23f233c2`.                                                        |
 
 `.husky/pre-push` skips every gate it would run when `AGENTQ_LAND_GREEN_TREE` names the pushed tree: the cheap
 gates, `gate-land.mjs --no-cheap`, `test:serial`, the bundle budget and `build-perf --built`. The push was stopped
@@ -166,21 +166,21 @@ Rejected:
 
 New suite `land gate attest` (fake-gate.ps1 writes the log a cloud gate leaves when `FAKE_GATE_ATTEST=1`):
 
-| Case | What it pins |
-|---|---|
-| G1 | The incident: the lander moves its slot mid-pre-gate. Not credited, the queue re-gates, the slot is left where the lander put it. |
-| G2 | The cloud run attests another tree, with nothing moved. Not credited. |
-| G3 | Control: an honest attest is credited, with `verified=attest`. |
-| G4 | An in-lock attest mismatch is not pushed (exit 6) and nothing is quarantined; a re-land lands. |
-| G5 | An old-engine pre-gate green entry is not trusted. |
-| G6 | `AGENTQ_GATE_TREE` reaches both gates. |
-| G8 | A red gate in a moved slot is not the topic's: no quarantine, the land lands. |
-| G9 | landExactTree: a code land whose gates ran no cloud job is not pushed (exit 6), nothing quarantined. |
-| G10 | landExactTree: a docs/ + root `*.md` land with no cloud job is credited (`slot-intact`) and lands. |
-| G11 | landExactTree: a nested `pkg/README.md` counts as code - not pushed without an exact-tree attest. |
-| H1 | `HUSKY=0` is removed and the push runs the hook without it. |
-| Q1 | A real queued land run through `& agentq.ps1` inside a session is admitted and lands. |
-| S1 | The exit-64 retry sits before the restore. |
-| S2 | AST guard: no `GetNewClosure()` block calls an agentq function by name. |
+| Case | What it pins                                                                                                                      |
+| ---- | --------------------------------------------------------------------------------------------------------------------------------- |
+| G1   | The incident: the lander moves its slot mid-pre-gate. Not credited, the queue re-gates, the slot is left where the lander put it. |
+| G2   | The cloud run attests another tree, with nothing moved. Not credited.                                                             |
+| G3   | Control: an honest attest is credited, with `verified=attest`.                                                                    |
+| G4   | An in-lock attest mismatch is not pushed (exit 6) and nothing is quarantined; a re-land lands.                                    |
+| G5   | An old-engine pre-gate green entry is not trusted.                                                                                |
+| G6   | `AGENTQ_GATE_TREE` reaches both gates.                                                                                            |
+| G8   | A red gate in a moved slot is not the topic's: no quarantine, the land lands.                                                     |
+| G9   | landExactTree: a code land whose gates ran no cloud job is not pushed (exit 6), nothing quarantined.                              |
+| G10  | landExactTree: a docs/ + root `*.md` land with no cloud job is credited (`slot-intact`) and lands.                                |
+| G11  | landExactTree: a nested `pkg/README.md` counts as code - not pushed without an exact-tree attest.                                 |
+| H1   | `HUSKY=0` is removed and the push runs the hook without it.                                                                       |
+| Q1   | A real queued land run through `& agentq.ps1` inside a session is admitted and lands.                                             |
+| S1   | The exit-64 retry sits before the restore.                                                                                        |
+| S2   | AST guard: no `GetNewClosure()` block calls an agentq function by name.                                                           |
 
 Red first: the suite fails 29 of its 42 checks on the installed engine 30eded03 (the 13 that pass are the fixture and control checks: G1/G2 fixtures and lands, G2 restore, G3 lands/credited/skipped, G4 no quarantine and re-land, G5/G10/G11-control lands, H1 lands); Q1 reproduces the live crash there (exit 1, "not recognized"). Green: 42/42.

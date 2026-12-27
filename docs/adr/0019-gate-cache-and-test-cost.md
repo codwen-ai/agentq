@@ -13,11 +13,11 @@ sessions (150-180 pwsh processes).
 
 The B1-B6 land (`agentq land -Branch fix/agentq-session-liveness`, installed engine) ran its gate three times:
 
-| Run | Where | Duration | Selection |
-|---|---|---|---|
-| pre-gate round 1 | caller's slot, rebased topic | 52 min | full list |
-| pre-gate round 2 | same, because origin/main had moved | 42 min | full list |
-| in-queue gate | land slot, under the cap-1 land lock | 50 min | full list |
+| Run              | Where                                | Duration | Selection |
+| ---------------- | ------------------------------------ | -------- | --------- |
+| pre-gate round 1 | caller's slot, rebased topic         | 52 min   | full list |
+| pre-gate round 2 | same, because origin/main had moved  | 42 min   | full list |
+| in-queue gate    | land slot, under the cap-1 land lock | 50 min   | full list |
 
 That is 2 h 25 min for one verdict. Three facts made it so:
 
@@ -37,10 +37,10 @@ That is 2 h 25 min for one verdict. Three facts made it so:
 
 Measured full runs (`run-all.ps1`, all suites):
 
-| Run | Parallelism | Wall time |
-|---|---|---|
-| runs 1-3 | serial | 1 h 43 min to 2 h 49 min |
-| this ADR's validation run | `-Parallel 8`, barriers first | see Rollout |
+| Run                       | Parallelism                   | Wall time                |
+| ------------------------- | ----------------------------- | ------------------------ |
+| runs 1-3                  | serial                        | 1 h 43 min to 2 h 49 min |
+| this ADR's validation run | `-Parallel 8`, barriers first | see Rollout              |
 
 `install.ps1` already gates at `-Parallel 4`; AGENTS.md still advised serial full runs.
 
@@ -48,25 +48,26 @@ Measured full runs (`run-all.ps1`, all suites):
 
 Each agentq call is a new pwsh process, measured on the task-2 engine:
 
-| Component | Cost |
-|---|---|
-| bare `pwsh -NoProfile` start | 0.39 s |
-| `agentq help` | 1.1 s |
-| `agentq status`, empty home | 1.9 s |
-| `agentq status`, the live home | 5.3 s |
+| Component                      | Cost   |
+| ------------------------------ | ------ |
+| bare `pwsh -NoProfile` start   | 0.39 s |
+| `agentq help`                  | 1.1 s  |
+| `agentq status`, empty home    | 1.9 s  |
+| `agentq status`, the live home | 5.3 s  |
 
 An instrumented copy split the ~0.55 s of engine start-up:
 
-| Step | Cost |
-|---|---|
-| compile and argument parsing up to `Get-SessionId` | 170-260 ms |
-| dot-sourcing `agentq-v2.ps1` (500 KB; parsing alone is 105 ms) | 130-190 ms |
-| the probe, msgs and perf modules | ~80 ms |
-| `Register-Agent` (every mutating verb) | ~175 ms; it walks up to 8 parent processes at ~20 ms each |
+| Step                                                           | Cost                                                      |
+| -------------------------------------------------------------- | --------------------------------------------------------- |
+| compile and argument parsing up to `Get-SessionId`             | 170-260 ms                                                |
+| dot-sourcing `agentq-v2.ps1` (500 KB; parsing alone is 105 ms) | 130-190 ms                                                |
+| the probe, msgs and perf modules                               | ~80 ms                                                    |
+| `Register-Agent` (every mutating verb)                         | ~175 ms; it walks up to 8 parent processes at ~20 ms each |
 
 Suites make dozens to hundreds of such calls.
 
 On top of that, the serial-only "barrier" suites wait on REAL engine bounds:
+
 - `land share lock`: 240 s, including a fixed 50 s sleep and a 1-minute `landSlotWaitMin`;
 - `land holder reap`: 150 s, including a fixed 45 s sleep and the stall probe's 60-s throttle;
 - also `land precheck`, `land flakes` and `agentq v3`.
