@@ -1913,6 +1913,39 @@ function Drop-Ticket($t) {
   Remove-Item -LiteralPath $f, "$f.hb" -Force -ErrorAction SilentlyContinue
 }
 
+# ADR 0035 (hotfix 2026-12-27, coordinator 56d6cfca): the HOLDER ANALYSIS of a poll - the land wedge/futile/stalled/
+# hold hooks (WaitPoll), the generic stalled-holder reaper and the priority preemptor - reads the journal and every
+# ticket. Run by EVERY waiter on EVERY 1.5 s poll it was nearly all of a waiting queue's CPU: on 12-27 the 11 land:codai
+# waiters burnt 0.5-0.75 core each (~7 cores) while their holder held past landFutileMin, every poll reading the whole
+# 48.7 MB journal about twice. It now runs on a waiter's FIRST poll - a new waiter still gives every reaper its verdict
+# at once - and after that only when nobody has run it for waitHooksEverySec (30 s) on one of its queues: the
+# `hooks.ran` stamp in the queue folder, first come first served, so a whole queue pays about one analysis per 30 s.
+# Admissibility is still judged every 1.5 s, so a freed lock is taken exactly as fast. An unreadable stamp means "due"
+# (fail closed: analysing too often costs load, never a lock).
+function Get-WaitHooksEverySec {
+  if ("$env:AGENTQ_WAIT_HOOKS_EVERY_SEC" -match '^\d+(\.\d+)?$') { return [double]$env:AGENTQ_WAIT_HOOKS_EVERY_SEC }
+  $c = Get-Config
+  if ($c.ContainsKey('waitHooksEverySec') -and $null -ne $c['waitHooksEverySec']) { return [double]$c['waitHooksEverySec'] }
+  30.0
+}
+function Test-WaitHooksDue([object[]]$tickets, [bool]$first) {
+  if ($first) { return $true }
+  $every = Get-WaitHooksEverySec
+  if ($every -le 0) { return $true }
+  foreach ($t in $tickets) {
+    $f = Join-Path (Split-Path -Parent "$($t.file)") 'hooks.ran'
+    try { if (-not [IO.File]::Exists($f) -or ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($f)).TotalSeconds -ge $every) { return $true } } catch { return $true }
+  }
+  $false
+}
+# Claims the period BEFORE the analysis runs, so the queue's other waiters skip it from this moment.
+function Set-WaitHooksRan([object[]]$tickets) {
+  foreach ($t in $tickets) {
+    $f = Join-Path (Split-Path -Parent "$($t.file)") 'hooks.ran'
+    try { if (-not [IO.File]::Exists($f)) { [IO.File]::WriteAllText($f, '') }; [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow) } catch {}
+  }
+}
+
 # Acquire ALL tickets of one run atomically (DC-013): nothing is held while any part waits, so a
 # run waiting for build:machine no longer blocks build:<repo> (96.5 h measured in 15 days).
 # Check+grant happens under one machine-wide mutex so two runs never both take the last slot.
@@ -1920,15 +1953,23 @@ function Wait-All([object[]]$tickets, [hashtable]$gates, [int]$timeoutMin) {
   $deadline = (Now).AddMinutes($timeoutMin)
   $announced = [DateTime]::MinValue
   $ready = @{}; foreach ($t in $tickets) { $ready[$t.id] = $true }
+  $firstPoll = $true
   while ($true) {
     # ADR 0003 W2-5: a land waiter absorbed into another holder's batch stops waiting once its result exists.
     if ($script:WaitAbort -and (& $script:WaitAbort)) { $script:WaitAborted = $true; return }
     foreach ($t in $tickets) { Assert-NotMarked $t.resource; [IO.File]::SetLastWriteTimeUtc("$($t.file).hb", (Now)) }
+    # ADR 0035: the holder analysis below runs on the first poll, then once per waitHooksEverySec per queue.
+    $hooksDue = Test-WaitHooksDue $tickets $firstPoll
+    $firstPoll = $false
+    if ($hooksDue) { Set-WaitHooksRan $tickets }
+    # Opt-in diagnostic: one line per poll (when, which process, whether it ran the analysis). Off unless
+    # AGENTQ_POLL_TRACE names a file; it never changes a decision.
+    if ($env:AGENTQ_POLL_TRACE) { try { [IO.File]::AppendAllText($env:AGENTQ_POLL_TRACE, "$(Iso (Now)) $PID hooks=$([int]$hooksDue)`n") } catch {} }
     # A land waiter installs a per-poll hook (Invoke-LandWedgeReap in agentq-v2.ps1): it reaps a WEDGED
     # land HOLDER (heartbeat stale, gate green, no land event) so the freed cap-1 lock goes to this waiter
     # instead of needing a manual `agentq break -Id` (2026-11-23: 85.9 min on one topic, gate already green).
     # `$null =`: the hook RETURNS a bool, and an emitted value from here would land on agentq's STDOUT.
-    if ($script:WaitPoll) { try { $null = & $script:WaitPoll } catch {} }
+    if ($hooksDue -and $script:WaitPoll) { try { $null = & $script:WaitPoll } catch {} }
     # 2026-11-29 (crash recovery): EVERY waiter also reaps a STALLED holder of a resource it waits for -
     # not only a land waiter (the WaitPoll hook above) and not only when somebody happens to run `sweep`.
     # Nothing scheduled calls sweep (the 1-minute task is the LEASE reaper), so without this caller the
@@ -1939,7 +1980,7 @@ function Wait-All([object[]]$tickets, [hashtable]$gates, [int]$timeoutMin) {
     # bottom of this file, so it is set long before any waiter polls; the Get-Variable guard is this
     # file's existing idiom for a helper that may not be loaded. Fail closed - the reaper re-checks
     # liveness, the step-event whitelist and the CPU of the whole process tree before it breaks anything.
-    if ((Get-Variable -Name HasStalledReap -Scope Script -ErrorAction SilentlyContinue) -and $script:HasStalledReap) {
+    if ($hooksDue -and (Get-Variable -Name HasStalledReap -Scope Script -ErrorAction SilentlyContinue) -and $script:HasStalledReap) {
       try { $null = Invoke-StalledHolderReap $tickets } catch {}
     }
     # OQ-004: refresh the load sample (at most every admission.everySec, one sampler at a time) BEFORE
@@ -2648,6 +2689,16 @@ function Set-CloudRefused([string]$ws, $repo, [string]$cmdLine, [int]$rc) {
 function Invoke-CloudRun($repo, [string[]]$cmdArgs, $placement) {
   $tool = if ($env:AGENTQ_CLOUD_TOOL) { $env:AGENTQ_CLOUD_TOOL } else { Join-Path $PSScriptRoot 'agentq-cloud.ps1' }
   if (-not (Test-Path $tool)) { throw "agentq: $tool missing (install agentq cloud)" }
+  # ADR 0035 (2026-12-27, coordinator 56d6cfca): a cloud placement only bundles, uploads and polls - light work whose
+  # latency the caller waits on. It used to keep its CALLER's class, and an agent shell or a hook at BelowNormal starved
+  # it on a saturated host (3D: `git --version` took 53 s at BelowNormal vs 0.5 s at Normal). It runs at least at Normal
+  # now - a higher class is kept - unless AGENTQ_RUN_PRIORITY names the class; its children (git bundle, the uploads,
+  # the poll) inherit it.
+  try {
+    $me = Get-Process -Id $PID
+    $want = if ($env:AGENTQ_RUN_PRIORITY) { [Diagnostics.ProcessPriorityClass]$env:AGENTQ_RUN_PRIORITY } elseif ($me.PriorityClass -in 'Idle', 'BelowNormal') { [Diagnostics.ProcessPriorityClass]::Normal } else { $null }
+    if ($null -ne $want -and $me.PriorityClass -ne $want) { $me.PriorityClass = $want }
+  } catch {}
   $a = @('-Ws', $placement.ws, '-Purpose', $Purpose, '-Repo', $repo.Top, '-Lane', $(if ($Lane) { $Lane } else { 'gate' }))
   if ($TimeoutGiven) { $a += @('-TimeoutMin', "$TimeoutMin") }
   $all = @($a) + @('--') + @($cmdArgs)
