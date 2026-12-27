@@ -151,6 +151,24 @@ try {
 } finally { $me.PriorityClass = $was; Pop-Location }
 Check 'agentq run holding push:<repo> runs Normal, even from a BelowNormal caller' ($pPush -eq 'Normal') "got '$pPush'"
 Check 'agentq run holding commit:<repo> runs Normal, even from a BelowNormal caller' ($pCommit -eq 'Normal') "got '$pCommit'"
+# 7c: the same for the `agentq commit` verb, which holds commit:<repo> itself (EB1 12-27: a commit started BelowNormal held
+#     commit:codai while its launcher took 51 s to spawn). Its pre-commit hook is a child of the lane holder (agentq -> git
+#     -> sh -> pwsh), so the class the hook reads is the holder's.
+git -C $rp config user.email t@t; git -C $rp config user.name t; git -C $rp config core.autocrlf false
+$hk = Join-Path $rp '.githooks'; New-Item -ItemType Directory -Force $hk | Out-Null
+$hookPrio = Join-Path $tmpA 'hook-prio.txt'; $hookPs = Join-Path $tmpA 'hook-probe.ps1'
+[IO.File]::WriteAllText($hookPs, "[IO.File]::WriteAllText('$hookPrio', [string](Get-Process -Id `$PID).PriorityClass)")
+[IO.File]::WriteAllText((Join-Path $hk 'pre-commit'), "#!/bin/sh`npwsh -NoProfile -File '$($hookPs -replace '\\', '/')'`nexit 0`n")
+git -C $rp config core.hooksPath .githooks
+[IO.File]::WriteAllText((Join-Path $rp 'lane.txt'), "lane`n")
+Push-Location $rp
+try {
+  $me.PriorityClass = 'BelowNormal'
+  & pwsh -NoProfile -File $aqRun commit -Purpose 'prio commit verb' -Message 'test: lane holder class' -Paths 'lane.txt' -NoPush *> $null
+  $cRc = $LASTEXITCODE
+} finally { $me.PriorityClass = $was; Pop-Location }
+$pHook = if (Test-Path $hookPrio) { Get-Content $hookPrio -Raw } else { '' }
+Check 'agentq commit (holding commit:<repo>) runs its hook at Normal, even from a BelowNormal caller' ($cRc -eq 0 -and $pHook -eq 'Normal') "exit=$cRc hook class '$pHook'"
 Remove-Item Env:AGENTQ_HOME, Env:AGENTQ_CONFIG -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $tmpA -ErrorAction SilentlyContinue
 
