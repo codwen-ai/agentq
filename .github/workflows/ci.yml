@@ -27,10 +27,17 @@ jobs:
         pnpm audit --audit-level high
   # The PowerShell implementation under ps/ (see ps/tests/README.md). One suite after another, each in
   # its own process with a time limit; the full output of every suite is uploaded as an artifact.
+  # Three SHARDS in parallel (2026-12-27): one serial job ran 117 min against the hosted runner's 120-min cap and was
+  # cancelled with its artifact lost. run-all -Shard k/3 takes every 3rd suite of the table, so the 3 jobs partition
+  # the list; -EchoLogs prints each suite's log the moment it ends, so even a cancelled job keeps its output.
   ps:
-    name: PowerShell suites
+    name: PowerShell suites (${{ matrix.shard }}/3)
     runs-on: windows-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     defaults:
       run:
         shell: pwsh
@@ -98,12 +105,12 @@ jobs:
           "temp   $([IO.Path]::GetTempPath())"
           "drives $((Get-PSDrive -PSProvider FileSystem | ForEach-Object Name) -join ',')"
       - name: Run the suites
-        run: pwsh -NoProfile -File ps/tests/run-all.ps1 -LogDir "$env:RUNNER_TEMP/ps-logs" -TimeoutMin 25
+        run: pwsh -NoProfile -File ps/tests/run-all.ps1 -LogDir "$env:RUNNER_TEMP/ps-logs" -TimeoutMin 25 -Shard "${{ matrix.shard }}/3" -EchoLogs
       - name: Upload suite logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ps-logs
+          name: ps-logs-${{ matrix.shard }}
           path: ${{ runner.temp }}/ps-logs
           if-no-files-found: warn
           retention-days: 7
