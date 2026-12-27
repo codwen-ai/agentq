@@ -42,9 +42,21 @@ function Start-Burner([string]$startedFile, [int]$maxSec = 300) {
   Start-Process pwsh -ArgumentList '-NoProfile', '-Command', $body -WindowStyle Hidden -PassThru
 }
 # Every process a case starts names this run's temp root (its script, log or marker), so the finally at the end can
-# find them all - a case that throws, or a run that stops early, must not leave a helper behind.
+# find them all - a case that throws, or a run that stops early, must not leave a helper behind. A job-start RUNNER is
+# the exception: its command line is `pwsh -File <bin>\job-run.ps1 -Id <id>`, with the temp root only as its cwd, so the
+# jobs this run registered are found by their recorded pid AND start time (a reused pid is never taken for one).
+# CI 52072762536: three held ab/fan jobs kept their cwds (abwork, otherwork) and the temp root alive, unseen.
 function Get-RunProcesses {
-  @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and "$($_.CommandLine)".IndexOf($tmp, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+  $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+  $byCmd = @($all | Where-Object { $_.ProcessId -ne $PID -and "$($_.CommandLine)".IndexOf($tmp, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+  $regDir = Join-Path $tmp 'coord\jobs'
+  $byReg = @(foreach ($f in @(Get-ChildItem -LiteralPath $regDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq '.json' })) {
+      $j = try { Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $null }
+      if (-not $j -or [int]$j.pid -le 0 -or -not $j.pidStart) { continue }
+      $p = Get-Process -Id ([int]$j.pid) -ErrorAction SilentlyContinue
+      if ($p -and $(try { $p.StartTime.ToUniversalTime().Ticks } catch { 0 }) -eq [long]$j.pidStart) { $all | Where-Object { $_.ProcessId -eq $p.Id } }
+    })
+  @(@($byCmd) + @($byReg) | Where-Object { $_ } | Sort-Object ProcessId -Unique)
 }
 
 try {
@@ -736,6 +748,8 @@ Check 'reaping the holder removes the wedged sidecar' ($left.Count -eq 0) ($left
   # process releases its handles (its cwd, a redirected log) only once it has EXITED, and on a loaded runner that is
   # seconds after taskkill returns: CI 52066241941 gave up on the root after a 2.5 s retry while every process of the
   # run was gone within the 10 s the check below allows. So wait for the run's processes first, then retry the removal.
+  # The held ab/fan jobs wait for a release file: write them all, so those jobs end on their own before any kill.
+  foreach ($rel in @($abNever, $abGo, $fanGo)) { if ($rel) { Set-Content -LiteralPath $rel -Value 'end' -ErrorAction SilentlyContinue } }
   foreach ($p in @(Get-RunProcesses)) { & taskkill.exe /T /F /PID ([int]$p.ProcessId) 2>&1 | Out-Null }
   $exitSw = [Diagnostics.Stopwatch]::StartNew()
   while (@(Get-RunProcesses).Count -and $exitSw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 500 }
