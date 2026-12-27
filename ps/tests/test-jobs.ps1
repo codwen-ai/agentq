@@ -732,12 +732,16 @@ Check 'reaping the holder removes the wedged sidecar' ($left.Count -eq 0) ($left
 
 } finally {
   # 2026-12-27 (coordinator 56d6cfca): kill whatever this run started that still runs - by literal pid, tree included -
-  # then remove the temp root, guarded: only the exact leaf this run minted (an equality, never a pattern), retried
-  # because a just-killed child can still hold a handle. The checks below turn a silent leftover into red.
+  # then remove the temp root, guarded: only the exact leaf this run minted (an equality, never a pattern). A killed
+  # process releases its handles (its cwd, a redirected log) only once it has EXITED, and on a loaded runner that is
+  # seconds after taskkill returns: CI 52066241941 gave up on the root after a 2.5 s retry while every process of the
+  # run was gone within the 10 s the check below allows. So wait for the run's processes first, then retry the removal.
   foreach ($p in @(Get-RunProcesses)) { & taskkill.exe /T /F /PID ([int]$p.ProcessId) 2>&1 | Out-Null }
+  $exitSw = [Diagnostics.Stopwatch]::StartNew()
+  while (@(Get-RunProcesses).Count -and $exitSw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 500 }
   Remove-Item Env:AGENTQ_HOME, Env:AGENTQ_NO_SIGNAL, Env:AGENTQ_SESSION -ErrorAction SilentlyContinue
   if ((Split-Path -Leaf $tmp) -ceq $tmpLeaf) {
-    for ($i = 0; $i -lt 5 -and (Test-Path -LiteralPath $tmp); $i++) {
+    for ($i = 0; $i -lt 40 -and (Test-Path -LiteralPath $tmp); $i++) {
       cmd /c rmdir /s /q "`"$tmp`"" 2>$null
       if (Test-Path -LiteralPath $tmp) { Start-Sleep -Milliseconds 500 }
     }
@@ -746,5 +750,6 @@ Check 'reaping the holder removes the wedged sidecar' ($left.Count -eq 0) ($left
 $alive = @(Get-RunProcesses)
 for ($i = 0; $i -lt 20 -and $alive.Count; $i++) { Start-Sleep -Milliseconds 500; $alive = @(Get-RunProcesses) }
 Check 'no process of this run outlives it (no flat-log burner, writer or owner left)' ($alive.Count -eq 0) (($alive | ForEach-Object { "$($_.ProcessId) $("$($_.CommandLine)".Substring(0, [Math]::Min(120, "$($_.CommandLine)".Length)))" }) -join ' | ')
-Check 'this run left no temp root behind' (-not (Test-Path -LiteralPath $tmp)) $tmp
+$leftover = @(Get-ChildItem -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -First 6 | ForEach-Object { $_.FullName.Substring($tmp.Length) })
+Check 'this run left no temp root behind' (-not (Test-Path -LiteralPath $tmp)) "$tmp still holds: $($leftover -join ', ')"
 if ($fail) { Write-Host "test-jobs: $fail failure(s)"; exit 1 } else { Write-Host 'test-jobs: all passed'; exit 0 }
