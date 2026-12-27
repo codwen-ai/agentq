@@ -184,6 +184,8 @@ function Queued([string[]]$more, [string]$where = '') {
 function FakeArgs { if (Test-Path -LiteralPath $fakeOut) { (Get-Content -LiteralPath $fakeOut -Raw).Trim() } else { '' } }
 
 # ---- wedge watcher: launch run-build in a child, poll the <ticket>.wedged marker over the run --------
+# The hang guard of one case (seconds). Not an observation window: Test-Wedge polls until run-build exits.
+$script:WedgeHangCapSec = 600
 function Test-Wedge([string]$tag, [string]$command, [hashtable]$cfg) {
   # OWN repo per case. run-build's mutex is `Global\brivio-build-<repo path, scrubbed>`: with one
   # shared repo every case serialised on the SAME system-wide mutex as the case just killed, which
@@ -218,7 +220,12 @@ function Test-Wedge([string]$tag, [string]$command, [hashtable]$cfg) {
   $seen = $false; $clearedAfter = $false
   # WHEN the marker was on, not only whether: h2 judges the marker against the burn's own clock (see h2).
   $timeline = [Collections.Generic.List[object]]::new(); $markerWas = $false
-  $deadline = (Get-Date).AddSeconds([double]$cfg.PollSec)
+  # The poll ends when run-build EXITS - every case's run ends on its own: the child exits, or run-build kills it on
+  # a verdict or at its own -TimeoutMin. The deadline is only a HANG guard (2026-12-27, batch 4+5 run #8 red: w1, w5,
+  # w6, h1 and h3 all TimedOut=True at a 60 s poll with the host at 100 % CPU - run-build had not even reached its
+  # verdict, so the cases judged a run cut off mid-way). The verdicts still come from run-build's own log lines and
+  # marker; no product bound moves (WedgeMin 3 s, the 9 s hard window, run-build's -TimeoutMin 1).
+  $deadline = (Get-Date).AddSeconds($script:WedgeHangCapSec)
   while ((Get-Date) -lt $deadline -and -not $p.HasExited) {
     $markerNow = Test-Path -LiteralPath $marker
     if ($markerNow) { $seen = $true } elseif ($seen) { $clearedAfter = $true }
@@ -401,9 +408,9 @@ try {
   # TOO TIGHT on a loaded box: the verdict moves with how long the sweep takes, and w1 went red as an
   # empty-tail kill (no WEDGED line and no exit line in the build log), and once with Seen=False and no
   # marker at all because the sweep had swallowed the child's entire silence window (2026-11-26).
-  # PollSec 60 is free: the poll breaks the moment run-build exits (the quiet child lives ~40 s), it
-  # only bounds the worst case so a slow init sweep cannot push the run past the window.
-  $w = @{ WedgeMin = 0.05; PollSec = 60; WaitMs = 8000 }
+  # The poll ends at run-build's exit (the quiet child lives ~40 s); $script:WedgeHangCapSec only guards a hang. The
+  # old 60 s window was read as a verdict on 2026-12-27 (run #8: w1/w5 TimedOut with run-build not yet at its verdict).
+  $w = @{ WedgeMin = 0.05; WaitMs = 8000 }
   $cmd = "pwsh -NoProfile -File $quiet"
 
   $r = Test-Wedge 'w1' $cmd $w
@@ -422,13 +429,12 @@ try {
   Check '3 -Where local: WEDGED still written (no over-suppression)' ($r.Locked -and $r.Seen) $($r | Out-String)
 
   # Output resumes after the quiet period -> the marker must be cleared while the run is still going.
-  # 60 s poll: the fixture is silent for 25 s (a verdict), resumes, and is silent 25 s again, so the
-  # case legitimately outlives a 40 s window on a loaded box.
-  $r = Test-Wedge 'w6' ("pwsh -NoProfile -File $resume") @{ WedgeMin = 0.05; PollSec = 60; WaitMs = 8000 }
+  # The fixture is silent for 25 s (a verdict), resumes, and is silent 25 s again; the poll follows the run to its end.
+  $r = Test-Wedge 'w6' ("pwsh -NoProfile -File $resume") @{ WedgeMin = 0.05; WaitMs = 8000 }
   Check '3 local run: WEDGED written then CLEARED when output resumes' ($r.Locked -and $r.Seen -and $r.ClearedAfterSeen) $($r | Out-String)
 
   # A cloud-bound run whose output resumes is equally irrelevant (never marked), so no clear needed.
-  $r = Test-Wedge 'w7' ("pwsh -NoProfile -File $resume") @{ WedgeMin = 0.05; PollSec = 60; WaitMs = 8000; EnvWhere = 'cloud' }
+  $r = Test-Wedge 'w7' ("pwsh -NoProfile -File $resume") @{ WedgeMin = 0.05; WaitMs = 8000; EnvWhere = 'cloud' }
   Check '3 AGENTQ_WHERE=cloud + resume: ran, never WEDGED' ($r.Locked -and (-not $r.Seen)) $($r | Out-String)
 
   }   # end -Only w (sections 1-3)
@@ -438,7 +444,7 @@ try {
   # the code (RUN_BUILD_HARD_WEDGE_MIN, default max(-WedgeMin, 10) min) so no caller can shorten the
   # evidence window; the override pins the kill in ~9 s here instead of 10 min.
   if (-not $Only -or $Only -eq 'all' -or $Only -eq 'h') {
-  $hard = @{ WedgeMin = 0.05; PollSec = 60; WaitMs = 8000; ExtraEnv = @{ RUN_BUILD_HARD_WEDGE_MIN = '0.15' } }
+  $hard = @{ WedgeMin = 0.05; WaitMs = 8000; ExtraEnv = @{ RUN_BUILD_HARD_WEDGE_MIN = '0.15' } }
   # h1/h2 evidence is CAUSAL, not wall-clock (2026-12-25, AGENTS.md "Tests and the green record").
   # On this box, starting or ending a hidden cmd -> pwsh pair intermittently takes 10-40 s:
   #   - a trivial `cmd /c exit 0` build took 10.1 s, and a cmd -> pwsh start ~43 s;
@@ -454,8 +460,8 @@ try {
   #     A wrapper that never kills still fails: the quiet child ends 0 on its own after 40 s.
   #   - h2: never killed, exit 0, and the marker is never ON inside the burn (Get-BurnVerdict). The 3 s -WedgeMin
   #     stays. A wrapper blind to CPU keeps its marker on through the burn and still fails.
-  $hardH1 = @{ WedgeMin = 0.05; PollSec = 60; WaitMs = 90000; ExtraEnv = @{ RUN_BUILD_HARD_WEDGE_MIN = '0.15' } }
-  $hardH2 = @{ WedgeMin = 0.05; PollSec = 150; WaitMs = 8000; ExtraEnv = @{ RUN_BUILD_HARD_WEDGE_MIN = '0.15' } }
+  $hardH1 = @{ WedgeMin = 0.05; WaitMs = 90000; ExtraEnv = @{ RUN_BUILD_HARD_WEDGE_MIN = '0.15' } }
+  $hardH2 = @{ WedgeMin = 0.05; WaitMs = 8000; ExtraEnv = @{ RUN_BUILD_HARD_WEDGE_MIN = '0.15' } }
 
   # h1: silent AND idle past the hard window -> the tree is killed and the run finishes 124, so the
   # agentq ticket is released and the failure is visible instead of an invisible multi-hour block.
