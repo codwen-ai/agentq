@@ -69,6 +69,7 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - **Prep stays local.** The repo's prep script runs with `AGENTQ_WHERE=local`; the generic install uses
     `-Where local`.
   - **Readiness is truthful.** A pnpm slot with no `node_modules` after prep is never ready, and the record says why.
+
 - **A dead job names its cause: one killed with its agent host reads "re-run it", not a bare `dead` (2026-12-26,
   coordinator 56d6cfca, ADR 0026).** Every tool-call shell of the Copilot app runs in its own kill-on-close Windows job
   object (breakaway not allowed), and a `job-start` runner stays in it. So an app restart, or the app shutting down one
@@ -208,7 +209,7 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   `git -C <slot> reset --hard origin/main`. No guard rule matched that form: each was written `git\s+<sub>`.
   - D1: one shared prefix, `$script:GitPreG`, for every git rule. It takes `-C`, `-c`, `--git-dir`, `--work-tree`
     (quoted or not), `--no-pager` and the other global options, and a quoted `git.exe` path. `git -C <clone> reset
-    --hard` is now HARD-blocked like `git reset --hard`.
+--hard` is now HARD-blocked like `git reset --hard`.
   - D2 (HARD) covers reset, clean -f, checkout, switch, restore, stash (push/pop/apply/drop/clear/branch), branch
     -f/-d/-D/-m/-M/-c/-C and update-ref. Aimed at a task, scratch or pinned slot, these are refused unless the payload's
     session id holds the slot's CURRENT lease.
@@ -308,7 +309,7 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   minutes: every agent process here is restricted (os error 448), and codai's hook now accepts such a push on a
   cloud gate:land PASS recorded for the EXACT pushed tree (codai 67b9d97d).
   - Config `landPushVerdictCheck` { repo: command with `{tree}` } names the repo's check (codai: `node
-    scripts/ci/cloud-gate-verdict.mjs verify --tree {tree}`), run in the land slot, failing closed.
+scripts/ci/cloud-gate-verdict.mjs verify --tree {tree}`), run in the land slot, failing closed.
   - With a check: no up-front refusal (`land-push-env-deferred`); a green tree with no verdict is gated again, not
     skipped (`land-gate-green-no-verdict`); the push goes only on a verdict for the exact tree
     (`land-push-env-verdict`), else exit 12 with nothing pushed and nobody blamed (`land-push-env-refused`,
@@ -418,7 +419,7 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     `-RepoSuites`; `-Only`, `-Skip` and `AGENTQ_TEST_SKIP` narrow a run, and the tree must be unchanged from start to
     end. A narrowed run says so and records nothing. `gate.ps1` only reads.
   - The record is keyed by a fingerprint of the WHOLE repo at HEAD: every tracked file's blob id (`ls-tree -r
-    --full-tree`), minus the explicit exclusions in `gateCacheExclude.<repo>`, plus the exclusion list itself and
+--full-tree`), minus the explicit exclusions in `gateCacheExclude.<repo>`, plus the exclusion list itself and
     the pwsh and node versions. For agentq the only exclusion is `.agentq/**`, the tracker mirror. A dirty or
     untracked file anywhere else means no fingerprint, so nothing is read or written.
   - A later gate of the same content (`ps/devcloud/gate.ps1`, pre-gate or in-queue) passes from the record
@@ -636,9 +637,9 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - the chain's start-up;
   - run-build's first process sweep (5-12 s under load, subtracted from the silence by design);
   - the 3 s verdict.
-  Twice today the run ended before a poll saw the marker; the last status read "QUEUES: idle". The child now stays
-  silent far longer than a 300 s poll deadline. The poll stops once the verdict is seen or the holder is gone, and
-  the test kills the tree itself, matched by this suite's own ping. The assertion is unchanged.
+    Twice today the run ended before a poll saw the marker; the last status read "QUEUES: idle". The child now stays
+    silent far longer than a 300 s poll deadline. The poll stops once the verdict is seen or the holder is gone, and
+    the test kills the tree itself, matched by this suite's own ping. The assertion is unchanged.
 - **Suite `agentq v1` case 9 watches the beater's own heartbeat while it waits (2026-12-24).** It backdated the
   first `.hb` in the `build:<repo>` queue, which need not be the beater's, and demanded a refresh within 5 s. One
   `Wait-All` poll (heartbeat, admission-load probe, scheduler mutex, 1.5 s sleep) ran past 5 s under peer load: the
@@ -781,7 +782,7 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   addendum release-slot-at-land-queue).** A land queues for minutes to hours, and its source slot stayed leased for
   the whole wait. But the pre-gate runs before the ticket, and the in-lock gate and the merge run in the `land` slot.
   - New config `landReleaseSlot` (`true` or a per-repo map). Only a JSON `true` turns it on. It ships `{"codai":
-    true}`; every other repo stays off.
+true}`; every other repo stays off.
   - When it is on, `agentq land` releases the caller's own TASK lease the moment its ticket is queued, only when
     nothing can be lost:
     - no `-KeepSlot`;

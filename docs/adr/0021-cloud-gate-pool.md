@@ -34,7 +34,7 @@ local gate waiters, is parked.
    - **cloud pool**: capacity = max(sticky capacity, liveCount + extra);
    - **local pool**: the sticky capacity (+ burst), so local gates stay at 1 and the RAM/commit guards keep applying
      to them.
-   Ranking (priority, in-lock gate first, fair share) is unchanged inside a pool.
+     Ranking (priority, in-lock gate first, fair share) is unchanged inside a pool.
 3. **One definition of "live".** The count is the wrapper's own `-ListLive -Json`, run from the repo's shared clone
    (main).
    - It is cached in `<queue>\cloud-live.json` for `cacheSec`. That file lives in the queue folder but is not a ticket:
@@ -46,9 +46,10 @@ local gate waiters, is parked.
    cloud pool the sticky capacity, which is today's behaviour. A broken probe can never raise a cap.
 5. **The load-hold exemption uses the same classifier.** A cloud gate is not held by the machine-load hold.
 6. **Visible.** `status` prints `== CLOUD GATES verify:<repo>: cloud pool cap N (live L + E, -ListLive S s ago); local
-   pool cap M`, and `status -Json` carries `cloudGates`. Status only reads the cache; it never runs -ListLive.
+pool cap M`, and `status -Json` carries `cloudGates`. Status only reads the cache; it never runs -ListLive.
 
 Rejected:
+
 - **Raising the sticky capacity.** That is the stopgap. It also lets local gates run in parallel, and it does not follow
   the fleet.
 - **Counting members from the autoscale files directly.** That would be a second definition beside the wrapper's.
@@ -69,6 +70,7 @@ Rejected:
 Suite `verify cloud pool` (`ps/tests/test-verify-cloud-pool.ps1`) uses a fixture shared clone with a fake wrapper whose
 `-ListLive` count the test controls. It judges the journal's `acquired`/`done` order: `done` is journaled before a
 ticket is removed, so a replay never shows an overlap that did not happen.
+
 - A: the classifier, including the real 2026-12-25 ticket shape; no config means no cloud gate; the dead matcher is gone.
 - B1/B2: with live 2, three cloud gates hold at once and never four.
 - B3: a local gate starts while the cloud pool is full.
