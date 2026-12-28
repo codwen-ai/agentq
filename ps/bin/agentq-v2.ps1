@@ -4669,11 +4669,26 @@ function Get-GateReuse([string[]]$Lines) {
 function Get-SlotHeadMark([string]$path) {
   $gd = "$(& git -C $path rev-parse --absolute-git-dir 2>$null)".Trim()
   $rl = if ($gd) { Join-Path $gd 'logs\HEAD' } else { '' }
+  # 72 (2026-12-28): the reflog's ENTRIES, not its byte length. A gc `reflog expire --all` rewrites every worktree's HEAD
+  # log and drops its old entries - the file shrinks though nothing moved (brivio 16:54:59Z: ten logs rewritten in 160 ms
+  # inside INTEG's pre-gate, whose PASS was then not credited). Test-GateEvidence counts the entries after Pre's newest.
+  $ent = $null
+  if ($rl -and [IO.File]::Exists($rl)) { try { $ent = @([IO.File]::ReadAllLines($rl) | Where-Object { $_ }) } catch { $ent = $null } }
   [pscustomobject]@{
     head = "$(& git -C $path rev-parse -q --verify HEAD 2>$null)".Trim()
     tree = "$(& git -C $path rev-parse -q --verify 'HEAD^{tree}' 2>$null)".Trim()
-    log  = $(if ($rl -and [IO.File]::Exists($rl)) { ([IO.FileInfo]$rl).Length } else { -1 })
+    log  = $(if ($null -ne $ent) { $ent.Count } else { -1 })
+    last = $(if ($ent -and $ent.Count) { "$($ent[$ent.Count - 1])" } else { '' })
+    entries = $ent
   }
+}
+# 72: how many HEAD reflog entries $Post holds after $Pre's newest one; -1 when that cannot be told (the reflog could not
+# be read, or Pre's newest entry is gone - an expiry only ever drops OLD entries, so then a move cannot be ruled out).
+function Get-ReflogEntriesAfter($Pre, $Post) {
+  if (-not $Post -or $Post.log -lt 0 -or $null -eq $Post.entries) { return -1 }
+  if (-not $Pre.last) { return [int]$Post.log }
+  for ($i = $Post.entries.Count - 1; $i -ge 0; $i--) { if ($Post.entries[$i] -ceq $Pre.last) { return ($Post.entries.Count - 1 - $i) } }
+  -1
 }
 # Is a gate's outcome evidence about $Tree? -Pre/-Post are Get-SlotHeadMark of the gated slot before/after the gate;
 # -NoSlot skips that half (the land slot, which agentq alone writes). -ExactPaths are the land's paths that need an
@@ -4688,7 +4703,11 @@ function Test-GateEvidence([string]$Tree, [object[]]$Jobs, $Pre, $Post, [switch]
     if (-not $Pre -or -not $Post -or -not $Pre.head -or -not $Post.head) { $r.why = 'the gated slot''s HEAD could not be read'; $r.moved = $true; return $r }
     if ($Pre.tree -ne $Tree) { $r.why = "the gated slot was on tree $(Short $Pre.tree 12), not $(Short $Tree 12), when the gate started"; $r.moved = $true; return $r }
     if ($Post.head -ne $Pre.head) { $r.why = "the gated slot moved while the gate ran ($(Short $Pre.head 12) -> $(Short $Post.head 12)): something checked out or committed in it"; $r.moved = $true; return $r }
-    if ($Pre.log -ge 0 -and $Post.log -ne $Pre.log) { $r.why = 'the gated slot moved while the gate ran and came back (its HEAD reflog grew)'; $r.moved = $true; return $r }
+    if ($Pre.log -ge 0) {
+      $after = Get-ReflogEntriesAfter $Pre $Post
+      if ($after -gt 0) { $r.why = 'the gated slot moved while the gate ran and came back (its HEAD reflog grew)'; $r.moved = $true; return $r }
+      if ($after -lt 0) { $r.why = 'the gated slot''s HEAD reflog lost its newest entry while the gate ran (or could not be read), so a move cannot be ruled out'; $r.moved = $true; return $r }
+    }
   }
   $un = @($js | Where-Object { -not "$($_.tree)" })
   if ($un.Count) { $r.why = "cloud job(s) $(@($un | ForEach-Object { $_.id }) -join ', ') left no attest line, so nothing binds the run to a tree"; return $r }
