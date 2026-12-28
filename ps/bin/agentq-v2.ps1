@@ -5056,6 +5056,20 @@ function Release-PregateSlot($lease = $null, [string]$repoName = '', [string]$wh
   if ($exit) { [Console]::Error.WriteLine("land: WARNING could not release the scratch slot $sp (lease $(P $lease 'leaseId'), exit $exit): $($uo -join ' ')") }
   Write-Journal @{ event = 'land-pregate-slot-released'; resource = "land:$repoName"; branch = $Branch; slot = "$(P $lease 'slot')"; leaseId = "$(P $lease 'leaseId')"; path = $sp; exit = $exit; reason = $why; repo = $repoName }
 }
+# 57 (2026-12-28, coordinator 2b67e1b5 from HYBRID's code read): the pre-gate MOVES the HEAD of the slot it gates in
+# (`checkout --detach` for the whole gate, then back), so it may do that only in a slot this session still holds: the
+# lease that covers the path NOW is ours and is the very lease the pre-gate chose. A land armed while it waits for a GO
+# can outlive its lease, and the slot can be re-leased in the meantime (05:33:48Z HYBRID's task-4 lease d9b68f78
+# expired, then MEMORY and ROUTER c188c5d8 took the slot). A lease that cannot be read is NOT held (fail closed).
+function Test-PregateSlotHeld($slot) {
+  $id = "$(P $slot 'leaseId' '')"
+  $sp = "$(P $slot 'path' '')"
+  if (-not $id -or -not $sp) { return $false }
+  $now = $null
+  try { $now = Find-LeaseForPath $sp } catch { return $false }
+  if (-not $now -or -not (Test-LeaseOurs $now)) { return $false }
+  "$(P $now 'leaseId' '')" -eq $id
+}
 # Result in $script:PregateResult: ok | failed | skipped. Uses $Gate, $Onto, $Branch from Invoke-Land.
 function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
   $script:PregateResult = 'skipped'
@@ -5080,7 +5094,16 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
   # last ~10 lands skipped with "no scratch slot was free", and the queue holder (landing from scratch-3)
   # spent 49 of its 99 min running gates under the mutex. `land` stays excluded (agentq manages that slot's
   # HEAD while a land is in flight) and so does `release` (deploy-clean owns it for the length of a deploy).
-  $slot = Read-Leases $repo.Name | Where-Object { $_.role -in 'task', 'pinned', 'scratch' -and -not $_.stale -and $cwdN.StartsWith((Norm-Dir "$(P $_ 'path')")) } | Select-Object -First 1
+  # 57: only a slot THIS session holds. A land run from inside a slot another session holds now (its own lease expired
+  # while the land waited, and the slot was re-leased) used to gate there anyway, and `checkout --detach` moved the new
+  # holder's HEAD for the length of the gate. That slot is named and left alone; the pre-gate goes on as from the clone.
+  $inSlot = Read-Leases $repo.Name | Where-Object { $_.role -in 'task', 'pinned', 'scratch' -and -not $_.stale -and $cwdN.StartsWith((Norm-Dir "$(P $_ 'path')")) } | Select-Object -First 1
+  $slot = $null
+  if ($inSlot -and (Test-LeaseOurs $inSlot)) { $slot = $inSlot }
+  elseif ($inSlot) {
+    Write-Journal @{ event = 'land-pregate-foreign-slot'; resource = $res; branch = $Branch; slot = "$(P $inSlot 'slot')"; holder = "$(P $inSlot 'session' '')"; leaseId = "$(P $inSlot 'leaseId' '')"; reason = 'the caller stands in a slot another session holds: the pre-gate never moves its HEAD'; repo = $repo.Name }
+    Write-Output "land: the caller stands in $($repo.Name)/$(P $inSlot 'slot'), which session $(P $inSlot 'session' '') holds now - the pre-gate does not touch that slot (it uses a slot this session holds, or rents a scratch)"
+  }
   if ($slot) { Write-Output "land: pre-gate in the slot the caller stands in ($($repo.Name)/$(P $slot 'slot'), role $(P $slot 'role'))" }
   # A land is usually started from the SHARED CLONE ROOT, not from inside the slot the same chat already
   # holds - so the containment test above missed the one tree that was ready, and the land fell through to
@@ -5182,6 +5205,13 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
       if ($locks.Count) { & $skip "a lockfile differs between the slot and the rebased result ($($locks -join ', ')): rebase the slot on origin/$Onto and install to get the pre-gate"; return }
       $m = "$(& git -C $sp -c user.name=agentq -c user.email=agentq@localhost commit-tree $tree -p $tip -p $topicSha -m "agentq pre-gate: $Branch onto $Onto (local only)" 2>$null)".Trim()
       if ($LASTEXITCODE -or -not $m) { & $skip 'could not build the rebased result'; return }
+      # 57: re-checked right before EVERY move (round 2 comes a whole gate after the selection): the lease may have
+      # expired or been re-leased since.
+      if (-not (Test-PregateSlotHeld $slot)) {
+        Write-Journal @{ event = 'land-pregate-slot-lost'; resource = $res; branch = $Branch; slot = "$(P $slot 'slot')"; leaseId = "$(P $slot 'leaseId' '')"; phase = 'checkout'; round = $round; reason = 'the lease the pre-gate chose is no longer this session''s: the slot is not touched'; repo = $repo.Name }
+        & $skip "$($repo.Name)/$(P $slot 'slot') is no longer leased by this session (lease $(P $slot 'leaseId' '')) - the pre-gate does not move its HEAD"
+        return
+      }
       & git -C $sp checkout -q --detach $m 2>$null
       if ($LASTEXITCODE) { & $skip 'could not check out the rebased result in the slot'; return }
       $moved = $true
@@ -5227,6 +5257,11 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
         # back to waitlist-leave-link under b0b362b5), so it stays where it is; the caller's branch was never touched.
         Write-Journal @{ event = 'land-pregate-slot-moved'; resource = $res; branch = $Branch; slot = "$(P $slot 'slot')"; head = $nowHead; expected = $m; restore = $(if ($branchNow) { $branchNow } else { $head }); reason = 'the slot was moved while its pre-gate ran; it is left where it was put, not checked out again'; repo = $repo.Name }
         [Console]::Error.WriteLine("land: $sp was moved while its pre-gate ran (HEAD $(Short $nowHead 12), not the pre-gate commit $(Short $m 12)) - it is left where it is, and $(if ($branchNow) { "branch $branchNow" } else { "commit $(Short $head 12)" }) is untouched.")
+      } elseif ($moved -and -not (Test-PregateSlotHeld $slot)) {
+        # 57: the lease was lost while the gate ran (expired, or the slot was re-leased). Whoever holds the slot now owns its
+        # HEAD, so it is NOT checked out again. Nothing is lost: the pre-gate only detached HEAD onto its own commit.
+        Write-Journal @{ event = 'land-pregate-slot-lost'; resource = $res; branch = $Branch; slot = "$(P $slot 'slot')"; leaseId = "$(P $slot 'leaseId' '')"; phase = 'restore'; head = $nowHead; restore = $(if ($branchNow) { $branchNow } else { $head }); reason = 'the lease was lost while the pre-gate ran: the slot stays on the pre-gate commit and is not checked out again'; repo = $repo.Name }
+        [Console]::Error.WriteLine("land: $sp is no longer leased by this session (its lease was lost while the pre-gate ran) - it stays on the pre-gate commit $(Short $m 12) and is NOT checked out again; $(if ($branchNow) { "branch $branchNow" } else { "commit $(Short $head 12)" }) is untouched.")
       } elseif ($moved) {
         if ($branchNow) { & git -C $sp checkout -q $branchNow 2>$null } else { & git -C $sp checkout -q --detach $head 2>$null }
         if ($LASTEXITCODE -or "$(& git -C $sp rev-parse HEAD 2>$null)".Trim() -ne $head) {
