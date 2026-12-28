@@ -4695,17 +4695,27 @@ function Test-GateEvidence([string]$Tree, [object[]]$Jobs, $Pre, $Post, [switch]
 }
 # The coordinator's path rule (2026-12-25): for a repo in config `landExactTree` ({ "<repo>": [globs] }), only a land
 # whose every changed path matches one of the globs may be credited without a cloud attest of its exact tree. Globs:
-# `**` crosses directories, `*` does not - so "*.md" is a ROOT-level markdown file only (a .md under apps/, packages/,
-# .github/ or scripts/ can be bundled or read by a gate). Returns the land's paths that are NOT exempt; @() when the
-# repo is not configured or every path is exempt. A diff that cannot be listed is one non-exempt "path" (fail closed).
+# `**` crosses directories; `*` matches one or more characters inside one directory - so "*.md" is a ROOT-level
+# markdown file only (a .md under apps/, packages/, .github/ or scripts/ can be bundled or read by a gate), the same
+# answer as codai scripts/ops/cloud-land-gate.ps1's `^[^/]+\.md$` (ADR 0038 L3a pins the two to one fixture list).
+# Case-insensitive, like that rule's -notmatch.
+function Test-LandExactTreeExempt([string]$path, [string[]]$globs) {
+  if (-not "$path") { return $false }
+  foreach ($g in @($globs | Where-Object { "$_".Trim() })) {
+    if ("$path" -match ('^' + (([regex]::Escape("$g".Trim()) -replace '\\\*\\\*', '.*' -replace '\\\*', '[^/]+')) + '$')) { return $true }
+  }
+  $false
+}
+# Returns the land's paths that are NOT exempt; @() when the repo is not configured or every path is exempt. A diff that
+# cannot be listed is one non-exempt "path" (fail closed).
 function Get-LandExactPaths([string]$repoName, [string]$dir, [string]$from, [string]$to) {
   $c = Get-Config
   $m = if ($c -and $c.ContainsKey('landExactTree')) { $c['landExactTree'] } else { $null }
   if (-not ($m -is [Collections.IDictionary]) -or -not $m.Contains($repoName)) { return @() }
-  $rxs = @(@($m[$repoName]) | Where-Object { "$_".Trim() } | ForEach-Object { '^' + (([regex]::Escape("$_".Trim()) -replace '\\\*\\\*', '.*' -replace '\\\*', '[^/]*')) + '$' })
+  $globs = @(@($m[$repoName]) | Where-Object { "$_".Trim() })
   $paths = @(& git -C $dir diff --name-only --no-renames $from $to 2>$null | Where-Object { $_ })
   if ($LASTEXITCODE) { return @("(the diff $(Short $from 12)..$(Short $to 12) could not be listed)") }
-  @($paths | Where-Object { $p = "$_"; -not @($rxs | Where-Object { $p -match $_ }).Count })
+  @($paths | Where-Object { -not (Test-LandExactTreeExempt "$_" $globs) })
 }
 # ADR 0030 (coordinator 56d6cfca, 2026-12-26): F3's one exception. With the land slot's deps stale, a gate PASS with no
 # exact-tree attest still counts when the gate ran NOTHING - it reused the verdict a cloud run recorded for the land's OWN
@@ -4727,6 +4737,92 @@ function Test-LandDepsStaleReuse([string]$repoName, [string]$wt, [string]$onto, 
   if (-not $e) { $r.why = "the green ledger holds no fresh verdict for own tree $(Short $own 12)"; return $r }
   $r.at = "$($e['at'])"; $r.where = "$($e['where'])"
   if ($r.where -ne 'cloud-land-gate' -and "$($e['verified'])" -ne 'attest') { $r.why = "the own-tree verdict was recorded by '$($r.where)', not by a cloud run"; return $r }
+  $r.ok = $true
+  $r
+}
+# The land's OWN tree - codai scripts/ci/green-ledger.mjs landOwnTree, the key cloud-land-gate.ps1 records a cloud PASS
+# under: a tree of exactly the paths the land adds, copies, modifies or type-changes from $base to HEAD, with their HEAD
+# entries. It does not move when main does, and it changes the moment any of those files does. Built in a throwaway
+# index, so the slot's own index is never touched; diff and ls-tree quote paths alike (core.quotePath) and update-index
+# unquotes them. '' when it cannot be built - the caller then gates.
+function Get-LandOwnTree([string]$dir, [string]$base) {
+  if (-not $dir -or -not $base) { return '' }
+  $want = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $changed = @(& git -c core.quotePath=true -C $dir diff --name-only --no-renames --diff-filter=ACMRT $base HEAD 2>$null)
+  if ($LASTEXITCODE) { return '' }
+  foreach ($p in $changed) { if ("$p") { [void]$want.Add("$p") } }
+  if (-not $want.Count) { return '' }
+  # git filters by literal pathspec in C; a quoted (special-character) path or a very long list reads the whole tree.
+  # Either way only lines whose path is in $want are kept, so both give the same records.
+  $plain = @($want | Where-Object { -not $_.StartsWith('"') })
+  $ls = if ($plain.Count -eq $want.Count -and ($plain -join ' ').Length -lt 20000) { @(& git --literal-pathspecs -c core.quotePath=true -C $dir ls-tree -r HEAD -- @($plain) 2>$null) } else { @(& git -c core.quotePath=true -C $dir ls-tree -r HEAD 2>$null) }
+  if ($LASTEXITCODE) { return '' }
+  $rec = @(foreach ($ln in $ls) { $t = "$ln".IndexOf("`t"); if ($t -ge 0 -and $want.Contains("$ln".Substring($t + 1))) { "$ln" } })
+  if (-not $rec.Count) { return '' }
+  $idx = Join-Path ([IO.Path]::GetTempPath()) "agentq-own-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 8)).index"
+  $prevIdx = $env:GIT_INDEX_FILE
+  try {
+    $env:GIT_INDEX_FILE = $idx
+    [void](Invoke-GitStdin $dir @('update-index', '--index-info') $rec)
+    $tree = "$(& git -C $dir write-tree 2>$null)".Trim()
+    if ($LASTEXITCODE -or $tree -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') { return '' }
+    $tree
+  } catch { '' } finally {
+    if ($null -eq $prevIdx) { Remove-Item Env:\GIT_INDEX_FILE -ErrorAction SilentlyContinue } else { $env:GIT_INDEX_FILE = $prevIdx }
+    Remove-Item -LiteralPath $idx, "$idx.lock" -Force -ErrorAction SilentlyContinue
+  }
+}
+# ADR 0038 L3a, option 2 (coordinator 2b67e1b5, 2026-12-28): the verdict-only docs lane. For a repo whose config
+# landOwnTreeLane.<repo> is a JSON true, the land HOLDER credits a land without starting the gate wrapper when:
+#   - the repo declares landExactTree and every path the land changes is exempt under it (Test-LandExactTreeExempt;
+#     codai: docs/**, plan/**, root *.md - the rule cloud-land-gate.ps1 applies before its own-tree reuse);
+#   - the land deletes nothing (an own tree holds no deletion, so no own-tree verdict attests one);
+#   - the land slot's tracked files are exactly HEAD (the credit is for HEAD's content, and the push sends HEAD);
+#   - the green ledger holds a fresh verdict for the land's OWN tree (Get-LandOwnTree) under the land gate's command,
+#     recorded by a cloud run (cloud-land-gate writes it only after its evidence-judged cloud PASS) or verified
+#     'attest' (ADR 0030's condition) - the evidence the wrapper itself would reuse (cloud-land-gate.ps1 l.395-443),
+#     in the same ledger under the same key.
+# What it saves is the wrapper's spawn chain inside the cap-1 land lock (agentq run -> run-build -> pwsh -> node, which
+# then makes the same git calls). Anything else - lane off, a path outside the rule, a deletion, no or a stale verdict, a
+# verdict no cloud run recorded, a git or ledger error - is ok=$false and the land gates exactly as before; docs=$true
+# says the land passed the path rule (its miss is worth a journal line). AGENTQ_NO_OWNTREE_LANE=1 turns it off.
+function Test-LandOwnTreeLane([string]$repoName, [string]$wt, [string]$onto, [string]$gate) {
+  $r = @{ ok = $false; docs = $false; why = ''; own = ''; key = ''; at = ''; where = ''; verified = ''; base = ''; files = 0 }
+  if ($env:AGENTQ_NO_OWNTREE_LANE -eq '1') { $r.why = 'AGENTQ_NO_OWNTREE_LANE=1'; return $r }
+  $c = Get-Config
+  $on = if ($c -and $c.ContainsKey('landOwnTreeLane')) { $c['landOwnTreeLane'] } else { $null }
+  if (-not ($on -is [Collections.IDictionary]) -or -not $on.Contains($repoName) -or -not (($on[$repoName] -is [bool]) -and $on[$repoName])) { $r.why = "landOwnTreeLane.$repoName is not a JSON true"; return $r }
+  if (-not $gate) { $r.why = 'no land gate command'; return $r }
+  $m = if ($c.ContainsKey('landExactTree')) { $c['landExactTree'] } else { $null }
+  $globs = @(if ($m -is [Collections.IDictionary] -and $m.Contains($repoName)) { @($m[$repoName]) | Where-Object { "$_".Trim() } })
+  if (-not $globs.Count) { $r.why = "landExactTree.$repoName declares no paths creditable on an own-tree verdict"; return $r }
+  $base = "$(& git -C $wt merge-base "origin/$onto" HEAD 2>$null)".Trim()
+  if ($LASTEXITCODE -or $base -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') { $r.why = "no merge-base of HEAD and origin/$onto"; return $r }
+  $r.base = $base
+  $rows = @(& git -c core.quotePath=true -C $wt diff --name-status --no-renames $base HEAD 2>$null | Where-Object { $_ })
+  if ($LASTEXITCODE) { $r.why = "the diff $(Short $base 12)..HEAD could not be listed"; return $r }
+  if (-not $rows.Count) { $r.why = 'the land changes nothing'; return $r }
+  $r.files = $rows.Count
+  $paths = @(); $deleted = @()
+  foreach ($row in $rows) {
+    $t = "$row".IndexOf("`t")
+    if ($t -lt 1) { $r.why = "unreadable diff line '$row'"; return $r }
+    $p = "$row".Substring($t + 1); $paths += $p
+    if ("$row".Substring(0, 1) -eq 'D') { $deleted += $p }
+  }
+  $exact = @($paths | Where-Object { -not (Test-LandExactTreeExempt $_ $globs) })
+  if ($exact.Count) { $r.why = "the land touches $($exact[0])$(if ($exact.Count -gt 1) { " and $($exact.Count - 1) more path(s)" }) outside landExactTree.$repoName"; return $r }
+  $r.docs = $true
+  if ($deleted.Count) { $r.why = "the land deletes $($deleted[0])$(if ($deleted.Count -gt 1) { " and $($deleted.Count - 1) more path(s)" }): an own tree holds no deletion, so no own-tree verdict attests it"; return $r }
+  & git -C $wt diff-index --quiet HEAD -- 2>$null
+  if ($LASTEXITCODE) { $r.why = "the land slot's tracked files differ from HEAD"; return $r }
+  $own = Get-LandOwnTree $wt $base
+  if (-not $own) { $r.why = "the land's own tree could not be built"; return $r }
+  $r.own = $own; $r.key = Get-GateKey $own $gate
+  $e = Test-GreenTree $repoName $own $gate
+  if (-not $e) { $r.why = "the green ledger holds no fresh verdict for own tree $(Short $own 12) under '$gate'"; return $r }
+  $r.at = "$($e['at'])"; $r.where = "$($e['where'])"; $r.verified = "$($e['verified'])"
+  if ($r.where -ne 'cloud-land-gate' -and $r.verified -ne 'attest') { $r.why = "the own-tree verdict was recorded by '$($r.where)', not by a cloud run"; return $r }
   $r.ok = $true
   $r
 }
@@ -5856,9 +5952,21 @@ function Invoke-LandSet([object[]]$set) {
         Write-Output "land: tree $(Short $gateTree 12) already passed '$Gate', but not in a cloud run that attested it, and this land slot's deps are stale - running the gate"
         $green = $null
       }
+      # ADR 0038 L3a (option 2): no verdict for this exact tree. A land of landExactTree paths only may still be credited
+      # here, in the holder, on the cloud verdict for its OWN tree - the verdict the gate wrapper would find and reuse
+      # after its whole spawn chain. Anything short of that runs the gate below, exactly as before.
+      $ownLane = if ($green) { $null } else { Test-LandOwnTreeLane $repo.Name $wt $Onto $Gate }
+      if ($ownLane -and -not $ownLane.ok -and $ownLane.docs) {
+        Write-Journal @{ event = 'land-gate-owntree-miss'; resource = $res; branch = $names; tree = $gateTree; ownTree = $ownLane.own; why = $ownLane.why; files = $ownLane.files; paths = @($picked | ForEach-Object { $_.branch }); ticket = "$($script:LandTicketId)"; reason = "every path is creditable on an own-tree verdict, but $($ownLane.why) - running the gate"; repo = $repo.Name }
+      }
       if ($green) {
         Write-Journal @{ event = 'land-gate-skipped-green'; resource = $res; branch = $Onto; tree = $gateTree; paths = @($picked | ForEach-Object { $_.branch }); reason = "tree $(Short $gateTree 12) passed '$Gate' at $($green['at']) ($($green['where']))"; repo = $repo.Name }
         Write-Output "land: gate skipped for $names - tree $(Short $gateTree 12) already passed '$Gate' ($($green['where']), $($green['at']))"
+      } elseif ($ownLane -and $ownLane.ok) {
+        $ownSha = "$(& git -C $wt rev-parse HEAD 2>$null)".Trim()
+        Write-Journal @{ event = 'land-gate-owntree-credit'; resource = $res; branch = $names; sha = $ownSha; tree = $gateTree; ownTree = $ownLane.own; verdictKey = $ownLane.key; at = $ownLane.at; where = $ownLane.where; verified = $ownLane.verified; base = $ownLane.base; files = $ownLane.files; paths = @($picked | ForEach-Object { $_.branch }); ticket = "$($script:LandTicketId)"; reason = "every path is creditable on an own-tree verdict (landExactTree) and its own tree $(Short $ownLane.own 12) passed '$Gate' in a cloud run ($($ownLane.where), $($ownLane.at)): credited in the holder, no gate run (ADR 0038 L3a)"; repo = $repo.Name }
+        Write-Output "land: gate credited for $names without a run - its own tree $(Short $ownLane.own 12) passed '$Gate' in a cloud run ($($ownLane.where), $($ownLane.at)) and it touches only landExactTree paths (ADR 0038 L3a)"
+        Set-GreenTree $repo.Name $gateTree $Gate 0 'land' 'owntree'
       } else {
         $script:GateExit = 1; $script:GateSec = 0
         # NARROW THE IN-QUEUE GATE against the tree the PRE-GATE gated (2026-12-16). `Test-GreenTree` keys
