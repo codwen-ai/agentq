@@ -153,6 +153,8 @@
       "timeoutSec": 90
     }
   },
+  "landGateDirect": { "codai": false },
+  "_why_landGateDirect": "W1, ADR 0038 W (AGENTQ-PERF 2026-12-28; AGENTQ r3 OK): true = the IN-LOCK gate of the repo, when it is the repo's landGateCloud wrapper placed locally, runs run-build directly instead of through `agentq run -Resource verify:<repo>` (a pwsh start, a script load, placement and a queue wait inside the cap-1 land lock; phases C+D, p50 31 + 16 s on codai 07:23-09:17Z). A cloud wrapper is already exempt from the load hold, its own cloud run takes no ticket, and the holder re-declares its gate (land-gate-progress) every gateDeclareMin/3 while it runs, so the stall reaper still sees it. Pre-gates and every other gate keep the hop. Journal: land-gate-direct / land-gate-direct-done / land-gate-direct-skipped. Default off; AGENTQ_NO_GATE_DIRECT=1 turns it off for one call.",
   "landResolverPaths": {
     "_comment": "Surfaces a repo's land resolver/finalizer REGENERATES. A merge conflict on one of these is not a conflict: the land rewrites the file anyway, so the precheck must not refuse what the resolver can fix. Plain paths are exact; `*` inside one entry is a wildcard. The built-ins (CHANGELOG.md, package.json, changes/**) are always skipped and need no entry. Declared from each resolver's own surfaces list.",
     "frontiers-index": ["research/problems.jsonl", "research/atlas.html"]
