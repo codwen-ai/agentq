@@ -625,8 +625,14 @@ function Merge-ConfigMap([string]$prefix, $to, $from) {
       # to `"db-live"` on the first install, so taking that as a change reported drift on every later
       # install (measured: `changed pinned.codai = db-live ...` on the second install). Only a REAL change
       # (the scalar is not the array's sole element) takes the checkout value.
+      # The REVERSE, a live ARRAY that holds the checkout's scalar, is the array having GROWN on this machine, as for 3c:
+      # the devcloud autoscaler's Add-ConfigMember appends each new pool member to the live `cloudWorkspaces.<ws>`
+      # (2026-12-28: brivio-b1/-b2 made it ["brivio","brivio-b1","brivio-b2"]). Taking the checkout's scalar there
+      # dropped the members from placement, and the ADR 0025 guard then refused EVERY install. The live array is kept.
       $lv = @($fv)
-      if (-not ($lv.Count -eq 1 -and "$($lv[0])" -eq "$tv")) {
+      $liveGrew = ($tv -is [Collections.IList]) -and -not ($fv -is [Collections.IList]) -and (@($tv | ForEach-Object { Get-ConfigItemKey $_ }) -contains (Get-ConfigItemKey $fv))
+      if ($liveGrew) { $o[$k] = $tv }
+      elseif (-not ($lv.Count -eq 1 -and "$($lv[0])" -eq "$tv")) {
         $o[$k] = $fv
         $script:CfgChanged = @($script:CfgChanged) + @("$path = $(@($fv) -join ', ')")
       } else { $o[$k] = $tv }
