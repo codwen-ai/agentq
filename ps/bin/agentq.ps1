@@ -2735,6 +2735,12 @@ function Invoke-CloudRun($repo, [string[]]$cmdArgs, $placement) {
 }
 
 function Invoke-Run {
+  # 52 (2026-12-28, coordinator 2b67e1b5): a run whose wait others pay for is raised to at least Normal FIRST - before
+  # the repo info, the slot-writer check, placement and the ticket wait, which are exactly the steps that starved:
+  # an explicit cloud run (WS9 +23.7 min and TRAIN's land gate 21 min before the submit, BelowNormal on a saturated
+  # host) and a deploy:* run (prod deploy/rollback: FLEET's L2 tag step hung 7+ min with deploy-clean -Inner and its
+  # `lease -Role release -Exclusive` at BelowNormal). AGENTQ_RUN_PRIORITY still names the class.
+  if ("$Resource" -match '(^|,)\s*deploy:' -or (Test-ExplicitCloud)) { Set-LaneHolderPriority }
   $repo = Get-RepoInfo $Repo
   Assert-ExpectedRepo $repo
   # B1 (2026-12-24): a command run in a slot writes to it - only its lease holder may run one (Assert-SlotWriter).
@@ -2752,7 +2758,7 @@ function Invoke-Run {
   # mistake a cloud wait for a local wedge (run-build.ps1's wedge watch) reads the engine's decision
   # instead of re-deriving it. local for every ordinary run; cloud only when cloud was chosen.
   $env:AGENTQ_PLACEMENT = "$($pl.where)"
-  if ($Where -or $env:AGENTQ_WHERE) { Write-Journal @{ event = 'placement'; resource = $resList[0]; repo = $(if ($repo) { $repo.Name } else { '' }); where = $pl.where; ws = "$($pl.ws)"; reason = $pl.why; purpose = $Purpose; cmd = $cmdLine } }
+  if ($Where -or $env:AGENTQ_WHERE) { Write-Journal @{ event = 'placement'; resource = $resList[0]; repo = $(if ($repo) { $repo.Name } else { '' }); where = $pl.where; ws = "$($pl.ws)"; reason = $pl.why; purpose = $Purpose; cmd = $cmdLine; priority = "$((Get-Process -Id $PID).PriorityClass)" } }
   if ($pl.where -eq 'cloud') { [Console]::Error.WriteLine("agentq: placement cloud:$($pl.ws) ($($pl.why))"); Invoke-CloudRun $repo $cmdArgs $pl }
   if ($pl.where -eq 'refused') { Write-CloudFailClosed "$($pl.ws)" 4 (Test-ExplicitCloud) (Test-CloudStrict $null) "is down ($($pl.why)), nothing submitted"; exit 4 }
   $tickets = @()
@@ -2897,7 +2903,9 @@ function Invoke-Run {
     # ADR 0035 (2026-12-27, KI36J): a run that HOLDS a quick lane - commit:* or push:* - runs Normal too. Every other commit
     # or push of the repo waits on that lane, and `agentq run -Resource push` sat at BelowNormal holding push:codai for
     # 4 min (05:30-05:34Z) until its tree was raised by hand.
-    $pc = if ($env:AGENTQ_RUN_PRIORITY) { $env:AGENTQ_RUN_PRIORITY } elseif ($held -like 'land:*' -or $Purpose -match '^land (pre)?gate' -or $held -match '(^|,)(commit|push):') { 'Normal' } elseif ($pcByLane.ContainsKey("$($tickets[0].lane)")) { $pcByLane["$($tickets[0].lane)"] } else { 'BelowNormal' }
+    # 52 (2026-12-28): so does a run holding deploy:* - a prod deploy or rollback, whose children (deploy-clean -Inner, its
+    # release-slot lease and release-* steps) inherit this class.
+    $pc = if ($env:AGENTQ_RUN_PRIORITY) { $env:AGENTQ_RUN_PRIORITY } elseif ($held -like 'land:*' -or $Purpose -match '^land (pre)?gate' -or $held -match '(^|,)(commit|push|deploy):') { 'Normal' } elseif ($pcByLane.ContainsKey("$($tickets[0].lane)")) { $pcByLane["$($tickets[0].lane)"] } else { 'BelowNormal' }
     try { (Get-Process -Id $PID).PriorityClass = [Diagnostics.ProcessPriorityClass]$pc; if ($jobInfo) { $jobInfo.priority = $pc } } catch {}
     try {
       $exe = $cmdArgs[0]; $argv = @($cmdArgs | Select-Object -Skip 1)

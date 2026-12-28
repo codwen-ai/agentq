@@ -67,6 +67,16 @@ $pc = @(Get-Content -LiteralPath $prio -ErrorAction SilentlyContinue)
 Check 'precondition: a child of a BelowNormal parent starts BelowNormal' ($inherit -eq 'BelowNormal') "child=$inherit"
 Check 'a cloud placement from a BelowNormal caller runs its client at Normal' ($rcP -eq 0 -and $pc.Count -ge 1 -and $pc[0] -eq 'Normal') "rc=$rcP classes=$($pc -join ',')"
 Check 'AGENTQ_RUN_PRIORITY still names the cloud client''s class' ($rcP2 -eq 0 -and $pc.Count -ge 2 -and $pc[1] -eq 'BelowNormal') "rc=$rcP2 classes=$($pc -join ',')"
+# 2c (52, 2026-12-28): the raise happens BEFORE placement, not only in the cloud client. WS9's run waited +23.7 min and
+#     TRAIN's land gate 21 min between `agentq run -Where cloud` and the submit - the repo info, the slot-writer census and
+#     placement ran at the caller's BelowNormal. The placement journal event records the class it was decided at.
+$me = Get-Process -Id $PID; $was = $me.PriorityClass
+try {
+  $me.PriorityClass = 'BelowNormal'
+  $rcP3 = Run $repo @('-Where', 'cloud') 'pnpm --filter x typecheck'
+} finally { $me.PriorityClass = $was }
+$plEv = @(Journal | Where-Object { $_.event -eq 'placement' -and $_.where -eq 'cloud' }) | Select-Object -Last 1
+Check 'an explicit cloud run from a BelowNormal caller is placed at Normal (journal: placement.priority)' ($rcP3 -eq 0 -and "$($plEv.priority)" -eq 'Normal') "rc=$rcP3 priority='$($plEv.priority)'"
 
 # 3. -Where cloud for a repo without a workspace is an error (no silent local fallback).
 $n = (Calls).Count
