@@ -254,4 +254,20 @@ Check '(no-reset) an Azure node and a transient state get no op' (($null -eq (Ge
 Check '(no-reset) the config key is read' ($src.Contains("PSObject.Properties['cloudHealNoReset']")) 'key not read'
 Check '(no-reset) the due heal takes its op from Get-CloudHealAction with the switch' ($src.Contains('Get-CloudHealAction -VmState $vst -Provider $Provider -NoReset $HealNoReset')) 'not wired'
 Check '(no-reset) a refused reset is journaled as a skip with its reason' ($src.Contains("reason = 'config cloudHealNoReset'")) 'not journaled'
+
+# ---- 73(a) re-check right before a reset (2026-12-28): the decision's evidence is up to a backoff old, and between two
+# jobs a live runner looks stale for 1-2 s. After a settle pause the client re-reads the heartbeat, the busy marker and
+# its own claim; anything that moved since the decision means the runner is alive, so the reset is abandoned.
+$t0 = [DateTime]::Parse('2026-12-28T17:32:58Z').ToUniversalTime()
+Check '(recheck) nothing moved: the reset goes ahead' ((Get-CloudHealRecheck -HbAtBefore $t0 -HbAtNow $t0 -PeerBusyNow $false -ClaimedNow $false) -eq '') ''
+Check '(recheck) a heartbeat newer than the decision aborts' ((Get-CloudHealRecheck -HbAtBefore $t0 -HbAtNow $t0.AddMinutes(14) -PeerBusyNow $false -ClaimedNow $false) -match 'heartbeat') ''
+Check '(recheck) a first heartbeat after none aborts' ((Get-CloudHealRecheck -HbAtBefore $null -HbAtNow $t0 -PeerBusyNow $false -ClaimedNow $false) -match 'heartbeat') ''
+Check '(recheck) a live busy marker aborts (a job was claimed in the gap)' ((Get-CloudHealRecheck -HbAtBefore $t0 -HbAtNow $t0 -PeerBusyNow $true -ClaimedNow $false) -match 'in flight') ''
+Check '(recheck) our own job claimed meanwhile aborts' ((Get-CloudHealRecheck -HbAtBefore $t0 -HbAtNow $t0 -PeerBusyNow $false -ClaimedNow $true) -match 'claimed') ''
+Check '(recheck) an unreadable heartbeat now is not evidence of life' ((Get-CloudHealRecheck -HbAtBefore $t0 -HbAtNow $null -PeerBusyNow $false -ClaimedNow $false) -eq '') ''
+Check '(recheck) the reset path pauses, then re-checks with the decision''s heartbeat' ($src.Contains('Start-Sleep -Seconds $HealSettleSec') -and $src.Contains('Get-CloudHealRecheck -HbAtBefore $hbAt -HbAtNow $hbAt2')) 'not wired'
+Check '(recheck) the pause comes before the re-read and the re-read before the reset' (($src.IndexOf('Start-Sleep -Seconds $HealSettleSec') -lt $src.IndexOf('Get-CloudHealRecheck -HbAtBefore')) -and ($src.IndexOf('Get-CloudHealRecheck -HbAtBefore') -lt $src.IndexOf('Invoke-VmOp $act'))) 'order'
+Check '(recheck) an abandoned reset is journaled as a skip with its reason' ($src.Contains('reason = "recheck: $recheck"')) 'not journaled'
+Check '(recheck) a re-check reason cancels the op before Invoke-VmOp' ($src -match '(?s)if \(\$recheck\) \{\s*\$act = \$null') 'the reset still runs'
+Check '(recheck) the pause is configurable (cloudHealSettleSec)' ($src.Contains("PSObject.Properties['cloudHealSettleSec']")) ''
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }
