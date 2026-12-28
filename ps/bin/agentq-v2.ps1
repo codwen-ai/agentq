@@ -36,6 +36,8 @@ $script:PregateResult = $null
 $script:LandMergeArgs = @()
 $script:LandMergeJournaled = $false
 $script:MergeDriverNoted = $null
+# Whether this git has the global --attr-source option (git >= 2.42), probed once.
+$script:GitAttrSourceOk = $null
 # B4 (2026-12-24, ADR 0017): the land ticket this process holds (Invoke-GateRun links its gate's own tickets
 # to it, so the stall reaper can see a holder whose gate is queued or running), the New-Lease abort hook (a
 # land whose ticket was broken stops polling for the land slot), and the once-per-process slot-gate note.
@@ -5169,6 +5171,7 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
     Invoke-GitNet @('-C', $main, 'fetch', '-q', 'origin', $Onto) | Out-Null
     $tip = "$(& git -C $main rev-parse "origin/$Onto" 2>$null)".Trim()
     $md = @(Get-LandMergeDriverArgs $repo.Name $main $Onto)   # ADR 0038 L3b: predict the tree the land's picks build
+    if ($md.Count) { $md = @(Get-LandAttrSourceArgs $Onto) + $md }
     $mt = @(& git -C $main @md merge-tree --write-tree --no-messages "origin/$Onto" $topicSha 2>$null | ForEach-Object { "$_" })
     if ($LASTEXITCODE -or -not $mt.Count) { & $skip 'the merge onto the tip needs the land resolver'; return }
     $tree = $mt[0].Trim()
@@ -5360,11 +5363,19 @@ function Get-LandMergeDriverArgs([string]$repoName, [string]$gitDir, [string]$on
           $pr = [Diagnostics.Process]::Start($psi)
           $errTask = $pr.StandardError.ReadToEndAsync()
           $fs = [IO.File]::Create($tmpCopy)
-          try { $pr.StandardOutput.BaseStream.CopyTo($fs) } finally { $fs.Dispose() }
-          $pr.WaitForExit()
+          # Bounded: this runs inside the cap-1 land lock, so a wedged git must not hold it. The copy and the exit each
+          # get a deadline; past one the process tree is killed and the driver is left out (the catch below).
+          try {
+            $copyTask = $pr.StandardOutput.BaseStream.CopyToAsync($fs)
+            if (-not $copyTask.Wait(60000)) { try { $pr.Kill($true) } catch {}; throw "git cat-file blob $blob did not finish writing in 60 s" }
+          } finally { $fs.Dispose() }
+          if (-not $pr.WaitForExit(10000)) { try { $pr.Kill($true) } catch {}; throw "git cat-file blob $blob did not exit in 10 s" }
           if ($pr.ExitCode) { throw "git cat-file blob $blob failed ($($pr.ExitCode)): $($errTask.Result)" }
           Move-Item -LiteralPath $tmpCopy -Destination $copy -Force -ErrorAction Stop
-        } catch { $why = "the copy of $rel could not be written: $($_.Exception.Message)" }
+        } catch {
+          $why = "the copy of $rel could not be written: $($_.Exception.Message)"
+          Remove-Item -LiteralPath "$copy.$PID.tmp" -Force -ErrorAction SilentlyContinue
+        }
         if (-not $why -and "$(& git -C $gitDir hash-object --no-filters -- $copy 2>$null)".Trim() -ne $blob) { $why = "the copy of $rel does not hash to $blob" }
       }
     }
@@ -5381,6 +5392,19 @@ function Get-LandMergeDriverArgs([string]$repoName, [string]$gitDir, [string]$on
     $out.Add('-c'); $out.Add("merge.$name.driver=$($cmd.Replace('{script}', $q))")
   }
   return $out.ToArray()
+}
+# ADR 0038 L3b: a merge-tree that runs in the MAIN clone (the precheck, the pre-gate, the batch absorb, the stale-base
+# auto-merge) reads .gitattributes from that clone's checkout, which can lag origin/<onto>, so it could merge a tracker
+# CSV with git's text merge while the land slot (a checkout of origin/<onto>) uses the driver. With a driver declared
+# those calls read origin/<onto>'s attributes instead (`git --attr-source`, git >= 2.42; an older git keeps the
+# checkout's, as before). The land slot's own picks keep reading their worktree, which IS origin/<onto>.
+function Get-LandAttrSourceArgs([string]$onto) {
+  if ($null -eq $script:GitAttrSourceOk) {
+    $script:GitAttrSourceOk = $false
+    $v = "$(& git --version 2>$null)"
+    if ($v -match '(\d+)\.(\d+)') { $script:GitAttrSourceOk = ([int]$Matches[1] -gt 2) -or ([int]$Matches[1] -eq 2 -and [int]$Matches[2] -ge 42) }
+  }
+  if ($script:GitAttrSourceOk -and $onto) { return "--attr-source=origin/$onto" }
 }
 # Commits of $ref not yet upstream: patch-id dedupe (--cherry-pick) plus `(cherry picked from commit X)`
 # trailers upstream (a pick whose CHANGELOG conflict was resolved has a different patch-id).
@@ -6549,6 +6573,7 @@ function Invoke-Land {
   # drivers, as the land's picks do (Get-LandMergeDriverArgs).
   $script:LandMergeArgs = @(Get-LandMergeDriverArgs $repo.Name $main $Onto)
   $mdPre = @($script:LandMergeArgs | Where-Object { $_ })
+  if ($mdPre.Count) { $mdPre = @(Get-LandAttrSourceArgs $Onto) + $mdPre }
   # -WhatIf (2026-12-16, owner-ticked): the PRECHECK VERDICT, printed, with nothing queued - no ticket, no
   # slot, no gate. Before this the only way to learn "would this land be refused, and on what" was to run a
   # real land and pay its whole setup: the refusing agent of the frontiers defect spent a land attempt (and
