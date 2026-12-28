@@ -1,11 +1,18 @@
 {
-  "exportedAt": "2026-12-28T13:02:02.205Z",
+  "exportedAt": "2026-12-28T13:17:19.412Z",
   "plans": [
     {
       "goal": "kodwen-5: complete curriculum gaps (KB-28 synthetic-stem-sympy + SFT corpus v1), run SFT v1 on TPU, prepare kodwen-5-xxx adapter, land competitor research",
       "next": [],
       "sessionId": "332d6e35-63ea-47a7-a006-4b555bae538d",
       "updatedAt": "2026-12-26T22:22:20.917Z",
+      "version": 1
+    },
+    {
+      "goal": "Coverage tests (8) for assessSuccessionCoverage appended to tests/succession.test.ts; run node --test on succession + digital-twin",
+      "next": [],
+      "sessionId": "91dc7253-72a7-4ee7-9516-0497a3bcea51",
+      "updatedAt": "2026-12-28T13:15:08.184Z",
       "version": 1
     },
     {
