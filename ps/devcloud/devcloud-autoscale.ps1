@@ -366,10 +366,11 @@ function Get-AutoPolicy([string]$ws) {
   }
   if ($CooldownMin -ge 0) { $p.cooldownMin = $CooldownMin }
   if ($MaxNodes -gt 0) { $p.maxNodesPerWs = $MaxNodes }
-  # Per-stem cap (2026-12-24), e.g. { "agentq-win": 1, "brivio": 1 }: a burst is cloned onto the policy's
+  # Per-stem cap (2026-12-24), e.g. { "agentq-win": 1 }: a burst is cloned onto the policy's
   # Linux bootImage, so a Windows lane must never burst (ws-agentq-win-b1/b2 were Linux VMs labelled
-  # os=windows), and a lane whose client clone is shallow (brivio) needs a seeded /work checkout that a
-  # fresh burst does not have. Cap 1 = the primary only: it is still resumed, never cloned.
+  # os=windows), and a lane whose client clone is shallow needs a seeded /work checkout that a fresh burst
+  # does not have (brivio until its clone was unshallowed on 2026-12-28; now capped at 3 by the owner).
+  # Cap 1 = the primary only: it is still resumed, never cloned.
   if ($auto -and $auto.PSObject.Properties['maxNodesPerStem'] -and $auto.maxNodesPerStem -and $auto.maxNodesPerStem.PSObject.Properties[$ws]) { $p.maxNodesPerWs = [int]$auto.maxNodesPerStem.PSObject.Properties[$ws].Value }
   if ($IdleDeleteHours -gt 0) { $p.idleDeleteHours = $IdleDeleteHours }
   $p

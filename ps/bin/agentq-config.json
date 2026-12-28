@@ -485,7 +485,7 @@
     "maxNodesPerWs": 6,
     "maxNodesPerStem": {
       "agentq-win": 1,
-      "brivio": 1
+      "brivio": 3
     },
     "cooldownMin": 4,
     "idleDeleteHours": 72,
@@ -517,6 +517,6 @@
         "serviceAccount": "devcloud-ws@dragos-devcloud.iam.gserviceaccount.com"
       }
     ],
-    "_why": "2026-12-17 cloud lane elasticity (owner): reserve = parked nodes KEPT per group; autoscaler = ps/devcloud/devcloud-autoscale.ps1 + task codai-cloud-autoscale. 2026-12-24 (owner): lanes live in the devcloud project dragos-devcloud, one lane per EU region (codai-b2 west1, codai-b3 north1, brivio west9, agentq-lx west8, agentq-win west12, frontiers west2, watch-faces west3); bursts only in the free dragos-devcloud cells of burstTargets, never in codai-training (training/CI quota). brivio and agentq-win never burst (shallow client clone / Windows). 2026-12-24 (owner): Azure carries ephemeral capacity - the small lanes burst FIRST into an enrolled Azure subscription (8 vCPU per cell, self-deleting node, azure-estate.ps1 / az-provision.ps1); codai keeps the 32-vCPU GCE cells."
+    "_why": "2026-12-17 cloud lane elasticity (owner): reserve = parked nodes KEPT per group; autoscaler = ps/devcloud/devcloud-autoscale.ps1 + task codai-cloud-autoscale. 2026-12-24 (owner): lanes live in the devcloud project dragos-devcloud, one lane per EU region (codai-b2 west1, codai-b3 north1, brivio west9, agentq-lx west8, agentq-win west12, frontiers west2, watch-faces west3); bursts only in the free dragos-devcloud cells of burstTargets, never in codai-training (training/CI quota). agentq-win never bursts (Windows); brivio did not burst while its client clone was shallow - unshallowed 2026-12-28 ~02:35Z, so (owner, 03:02Z) up to 3 brivio nodes, reserve 0. 2026-12-24 (owner): Azure carries ephemeral capacity - the small lanes burst FIRST into an enrolled Azure subscription (8 vCPU per cell, self-deleting node, azure-estate.ps1 / az-provision.ps1); codai keeps the 32-vCPU GCE cells."
   }
 }
