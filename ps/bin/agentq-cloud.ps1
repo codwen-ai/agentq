@@ -162,6 +162,7 @@ if ($Cancel) {
 # zone = region, resourceGroup = its own group): it deletes itself when idle, so the client never calls a
 # lifecycle op on it - its state is its heartbeat (Get-AzureNodeStatus).
 $Registry = @{ codai = @{ project = 'codai-training'; zone = 'europe-west4-a' }; 'vitals-win' = @{ project = 'codai-training'; zone = 'europe-west4-a' } }
+$HealNoResetList = @()
 try {
   $cfgPath = if ($env:AGENTQ_CONFIG) { $env:AGENTQ_CONFIG } else { Join-Path $PSScriptRoot 'agentq-config.json' }
   if (Test-Path -LiteralPath $cfgPath) {
@@ -176,6 +177,8 @@ try {
     if ($aw -and "$($aw.Value)" -match '^\d+$') { $AsyncResumeWaitSec = [int]$aw.Value }
     $wf = $cfgObj.PSObject.Properties['cloudWakeFirstHealMin']
     if ($wf -and "$($wf.Value)" -match '^\d+(\.\d+)?$') { $WakeFirstHealMin = [double]$wf.Value }
+    $hnr = $cfgObj.PSObject.Properties['cloudHealNoReset']
+    if ($hnr -and $hnr.Value) { $HealNoResetList = @($hnr.Value | ForEach-Object { "$_" }) }
   }
 } catch { [Console]::Error.WriteLine("agentq-cloud: cloudRegistry ignored ($($_.Exception.Message))") }
 if (-not $Registry.ContainsKey($Ws) -and -not ($Project -and $Zone)) { [Console]::Error.WriteLine("agentq-cloud: unknown workspace '$Ws' (known: $($Registry.Keys -join ', '); or pass -Project/-Zone)"); exit 2 }
@@ -590,6 +593,28 @@ function Test-CloudPeerBusy {
   if (-not $until) { return $false }   # no readable time at all: not evidence of a peer, so it never blocks a heal
   if (-not $Now) { $Now = [DateTime]::UtcNow }
   return (([DateTime]$Now).ToUniversalTime() -lt $until.AddMinutes([math]::Max($GraceMin, 0)))
+}
+# 73 interim (2026-12-28, coordinator 2b67e1b5): no RESET heal on the workspaces in config `cloudHealNoReset`.
+# On the brivio stems a reset twice killed a job claimed seconds earlier (ws-brivio 17:11Z, b2 17:47Z): between
+# two jobs the shared heartbeat is as old as the previous claim and the busy marker is gone, so a waiting client
+# reads 'stale and idle'. `agentq run` cannot pass -NoHeal, hence a config switch. An entry is a workspace name,
+# or a STEM (the name without its -bN suffix, the queue-janitor's grouping) that covers every member.
+function Test-CloudHealNoReset([string]$Ws, $List) {
+  if (-not $Ws) { return $false }
+  $names = @(@($List) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+  if ($names.Count -eq 0) { return $false }
+  $w = $Ws.ToLowerInvariant()
+  $stem = $w -replace '-b\d+$', ''
+  return (@($names | Where-Object { $_ -eq $w -or $_ -eq $stem }).Count -gt 0)
+}
+# Pure: the lifecycle op a due heal takes. RUNNING -> reset, unless resets are off for the workspace;
+# SUSPENDED -> resume (a suspended VM runs no job, so waking it can kill nothing); an Azure node or any other
+# state -> none.
+function Get-CloudHealAction([string]$VmState, [string]$Provider = 'gce', [bool]$NoReset = $false) {
+  if ($Provider -eq 'azure') { return $null }
+  if ($VmState -eq 'RUNNING') { if ($NoReset) { return $null }; return 'reset' }
+  if ($VmState -eq 'SUSPENDED') { return 'resume' }
+  return $null
 }
 function Get-CloudHealDecision {
   # The ONE place that decides whether this client may reset/resume the workspace while its OWN job is
@@ -1197,6 +1222,8 @@ try {
   $healCount = 0
   $healCursor = $queuedAt
   $skippedPeers = @{}
+  $HealNoReset = Test-CloudHealNoReset -Ws $Ws -List $HealNoResetList
+  $noResetSaid = $false
   # The base of the heal backoff: short only when THIS run woke the VM ($resumeAt is set by a resume/start
   # in this run), because then a heartbeat that predates our own queue is proof of a frozen runner rather
   # than an unknown peer's long job. A VM that was already RUNNING keeps the conservative StaleClaimMin.
@@ -1227,12 +1254,18 @@ try {
           # An Azure node is never reset or resumed. Stale, unclaimed and no peer = it is dead (it deleted itself or
           # its VM died): end the wait now - the spec is marked abandoned below - instead of at the deadline.
           if ($Provider -eq 'azure' -and $vst -notin 'RUNNING', 'PROVISIONING') { $stallReason = "azure node $Vm is $vst and never claimed the job (an Azure node is not healed; the autoscaler replaces it)"; Out-Line ("[agentq-cloud] ABORTING the wait for {0}: {1}" -f $id, $stallReason); break wait }
-          $act = if ($Provider -eq 'azure') { $null } elseif ($vst -eq 'RUNNING') { 'reset' } elseif ($vst -eq 'SUSPENDED') { 'resume' } else { $null }
+          $act = Get-CloudHealAction -VmState $vst -Provider $Provider -NoReset $HealNoReset
           if ($act) {
             Invoke-VmOp $act
             $healCount++
             Out-Line ("[agentq-cloud] unclaimed after {0:N0} min and the heartbeat is {1}s old ($Vm $vst) - heal #{2}/{3}: {4} {5}, waiting" -f $sinceQueue, $hbAge, $healCount, $HealMax, $act, $Vm)
             Write-Journal @{ event = 'cloud-heal'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; attempt = $healCount; maxAttempts = $HealMax; vmState = $vst; heartbeatAgeSec = $hbAge; action = $act }
+          } elseif ($HealNoReset -and $vst -eq 'RUNNING') {
+            if (-not $noResetSaid) {
+              $noResetSaid = $true
+              Out-Line ("[agentq-cloud] unclaimed after {0:N0} min and the heartbeat is {1}s old, but resets are OFF for $Ws (config cloudHealNoReset) - NOT resetting $Vm, waiting" -f $sinceQueue, $hbAge)
+              Write-Journal @{ event = 'cloud-heal-skipped'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; heartbeatAgeSec = $hbAge; reason = 'config cloudHealNoReset' }
+            }
           } else { Out-Line ("[agentq-cloud] unclaimed after {0:N0} min and the heartbeat is {1}s old but $Vm is $vst - leaving it alone" -f $sinceQueue, $hbAge) }
         }
         'skip-peer' {

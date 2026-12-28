@@ -165,4 +165,22 @@ Check '(stall) the message names the silence in minutes' ((Get-CloudStallAbortRe
 Check '(stall) the loop computes it every tick and breaks on it' ($src.Contains('if ($stallAbortSec -gt 0)') -and $src.Contains('$stallReason = $why; Out-Line') -and $src.Contains('break }')) ''
 Check '(stall) the abort is recorded on the cloud-fail row (stalled + reason)' ($src.Contains('stalled = [bool]$stallReason')) ''
 Check '(stall) the threshold is configurable and defaults to 900 s' ($src.Contains('$stallAbortSec = 900') -and $src.Contains('agentqCloudStallAbortSec')) ''
+
+# ---- no RESET heal on listed workspaces (73 interim, 2026-12-28): a reset twice killed a job claimed seconds
+# earlier on the brivio stems (ws-brivio 17:11Z, b2 17:47Z). `agentq run` cannot pass -NoHeal, so the switch is
+# config `cloudHealNoReset`: a workspace name, or a stem covering its -bN members. A SUSPENDED VM is still resumed.
+Check '(no-reset) a listed stem covers its members' ((Test-CloudHealNoReset -Ws 'brivio-b2' -List @('brivio')) -eq $true) ''
+Check '(no-reset) the stem itself is covered' ((Test-CloudHealNoReset -Ws 'brivio' -List @('brivio')) -eq $true) ''
+Check '(no-reset) a member name covers only that member' (((Test-CloudHealNoReset -Ws 'brivio-b1' -List @('brivio-b1')) -eq $true) -and ((Test-CloudHealNoReset -Ws 'brivio-b2' -List @('brivio-b1')) -eq $false)) ''
+Check '(no-reset) another stem keeps its resets' ((Test-CloudHealNoReset -Ws 'codai-b2' -List @('brivio')) -eq $false) ''
+Check '(no-reset) a name prefix is not a stem' (((Test-CloudHealNoReset -Ws 'brivio2' -List @('brivio')) -eq $false) -and ((Test-CloudHealNoReset -Ws 'brivio-x' -List @('brivio')) -eq $false)) ''
+Check '(no-reset) names compare case-insensitively' ((Test-CloudHealNoReset -Ws 'Brivio-B2' -List @('BRIVIO')) -eq $true) ''
+Check '(no-reset) an empty or absent list turns nothing off' (((Test-CloudHealNoReset -Ws 'brivio' -List @()) -eq $false) -and ((Test-CloudHealNoReset -Ws 'brivio' -List $null) -eq $false)) ''
+Check '(no-reset) a RUNNING VM is reset by default' ((Get-CloudHealAction -VmState 'RUNNING') -eq 'reset') ''
+Check '(no-reset) a RUNNING VM is NOT reset when resets are off' ($null -eq (Get-CloudHealAction -VmState 'RUNNING' -NoReset $true)) ''
+Check '(no-reset) a SUSPENDED VM is still resumed when resets are off' ((Get-CloudHealAction -VmState 'SUSPENDED' -NoReset $true) -eq 'resume') ''
+Check '(no-reset) an Azure node and a transient state get no op' (($null -eq (Get-CloudHealAction -VmState 'RUNNING' -Provider 'azure')) -and ($null -eq (Get-CloudHealAction -VmState 'STOPPING'))) ''
+Check '(no-reset) the config key is read' ($src.Contains("PSObject.Properties['cloudHealNoReset']")) 'key not read'
+Check '(no-reset) the due heal takes its op from Get-CloudHealAction with the switch' ($src.Contains('Get-CloudHealAction -VmState $vst -Provider $Provider -NoReset $HealNoReset')) 'not wired'
+Check '(no-reset) a refused reset is journaled as a skip with its reason' ($src.Contains("reason = 'config cloudHealNoReset'")) 'not journaled'
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }
