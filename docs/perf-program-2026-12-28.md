@@ -75,4 +75,10 @@ Each ticket is red-first, measured before/after with the same instrument, and la
 | `git diff` from the Copilot app host         | 42/min                  | report to the app's owner                   | owner            |
 | agentq verb spawn + parse                    | 11.9 s per call         | daemon thin clients (D7)                    | tbd              |
 | in-lock gate wrapper local CPU               | 72 CPU-s p50 per gate   | ticket W                                    | AGENTQ-PERF      |
-| Defender                                     | 2.2 cores avg (max 3.2) | Dev Drive (preferred) or path exclusions    | owner decision   |
+| Defender                                     | 2.2 cores avg (max 3.2) | no change (owner rule, below)               | owner            |
+
+Defender: the owner's standing rule (program brief, HOST LOAD, 2026-12-27 ~00:45Z) is "NO Defender exclusions or other
+host-protection changes to make tests faster." So the default is no change, and host relief comes from the other rows
+of this table. Path exclusions are excluded by the rule and are listed in ADR 0038 D5 only for completeness; a Dev
+Drive with Defender's performance mode is also a host-protection change, so it exists only if the owner reopens the
+rule.
