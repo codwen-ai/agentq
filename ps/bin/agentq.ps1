@@ -217,6 +217,9 @@ $To = $null; $Apply = $false; $WholeTree = $false
 $Lift = $false
 # v3 (devcloud F1): lanes, priority, overrides, watchdog, metrics.
 $Lane = $null; $Priority = 0; $By = 0; $Minutes = 30; $TimeoutGiven = $false
+# ticket A (ADR 0038): `lease -Class p1|high|normal|low` = the waiter's rank in the admission line while the machine
+# is saturated (p1/high need -Reason; journaled, budgeted like bump). Empty = normal.
+$LeaseClass = $null
 # perf (agentq-perf.ps1): the report's own flags. Every one MUST be initialised here - Show-Perf reads
 # them all and Set-StrictMode turns an unset-variable read into a throw (the 2026-11-21 `$script:MmFloors`
 # class, which took down every `agentq run`). `-Top` is ALSO a knob of the `timings` module, so its parse
@@ -353,6 +356,7 @@ while ($i -lt $argv.Count) {
     'also' { $Also = @((& $next) -split ',' | Where-Object { $_ }) }
     'lane' { $Lane = (& $next).ToLowerInvariant() }
     'priority' { $Priority = [int](& $next) }
+    'class' { $LeaseClass = "$(& $next)".Trim().ToLowerInvariant() }
     'by' { $By = [int](& $next) }
     'minutes' { $Minutes = [int](& $next) }
     'where' { $Where = (& $next).ToLowerInvariant() }
@@ -1502,22 +1506,138 @@ function Get-AdmissionLoad([switch]$NoSample) {
   $v
 }
 # Called each time a waiter is held back by load. Journals the hold once and returns $true when the
-# waiter has been held long enough to be admitted anyway.
-function Test-AdmissionOverride([string]$res, [string]$purpose, $load) {
+# waiter has been held long enough to be admitted anyway. $extra adds fields to both journal lines (the
+# admission line's fallback names its error there).
+function Test-AdmissionOverride([string]$res, [string]$purpose, $load, [hashtable]$extra = @{}) {
   if ($script:LoadOverride) { return $true }
   if (-not $script:LoadHoldSince) {
     $script:LoadHoldSince = Now
-    Write-Journal @{ event = 'admission-hold'; resource = $res; purpose = $purpose; probeMs = $load.median; thresholdMs = $load.thresholdMs; reason = "machine saturated: start probe median $($load.median) ms > $($load.thresholdMs) ms" }
+    $j = @{ event = 'admission-hold'; resource = $res; purpose = $purpose; probeMs = $load.median; thresholdMs = $load.thresholdMs; reason = "machine saturated: start probe median $($load.median) ms > $($load.thresholdMs) ms" }
+    foreach ($k in $extra.Keys) { $j[$k] = $extra[$k] }
+    Write-Journal $j
   }
   $max = [double](Get-AdmissionConfig).maxHoldMin
   if (((Now) - $script:LoadHoldSince).TotalMinutes -ge $max) {
     $script:LoadOverride = $true
-    Write-Journal @{ event = 'admission-override'; resource = $res; purpose = $purpose; probeMs = $load.median; thresholdMs = $load.thresholdMs; reason = "held $max min by load; admitted anyway" }
+    $j = @{ event = 'admission-override'; resource = $res; purpose = $purpose; probeMs = $load.median; thresholdMs = $load.thresholdMs; reason = "held $max min by load; admitted anyway" }
+    foreach ($k in $extra.Keys) { $j[$k] = $extra[$k] }
+    Write-Journal $j
     return $true
   }
   $false
 }
 function Get-LoadWaitSec { if ($script:LoadHoldSince) { [int][math]::Round(((Now) - $script:LoadHoldSince).TotalSeconds) } else { 0 } }
+# ---- the admission LINE (ticket A, ADR 0038; AGENTQ r3 OK 2026-12-28) -----------------------------------------------
+# A load-held task-lease waiter polled on its OWN clock: no order held among waiters, and a retry after -MaxMin started a
+# fresh maxHoldMin (brivio's P1 OS-CORE was held 28.5 min on 2026-12-28 with 5 brivio leases waiting). Each waiter now
+# keeps ONE record per (repo, session) in <Root>\admission\<repo>\: {session, purpose, class, reason, firstHold, seen,
+# pid, procStart}. The line is ranked by class (p1, high, normal, low), then firstHold. Only its HEAD may be admitted
+# by the override, and the clock is the LINE's - its oldest firstHold - so a p1 goes first without bypassing the load
+# guard, and a head is never admitted later than its own clock would have admitted it.
+# - A head whose process died, or that stopped polling (seen older than 3 polls: a hung or suspended process), is not
+#   eligible. A record is kept until maxHoldMin after its last poll (at least 1 min), so a retry keeps its place.
+# - An unreadable or unwritable line falls back to the per-process clock (Test-AdmissionOverride) and journals why:
+#   never stricter than before.
+$script:AdmLinePollSec = 5.0
+$script:AdmLineHoldSaid = $false
+function Get-AdmissionClassRank([string]$c) { switch ("$c") { 'p1' { 0 } 'high' { 1 } 'low' { 3 } default { 2 } } }
+function Get-AdmissionLineDir([string]$repoName) { Join-Path (Join-Path $Root 'admission') (Safe $repoName) }
+function Get-AdmissionLineFile([string]$repoName, [string]$session) {
+  $k = [BitConverter]::ToString([Security.Cryptography.SHA1]::HashData([Text.Encoding]::UTF8.GetBytes("$session"))).Replace('-', '').Substring(0, 16).ToLowerInvariant()
+  Join-Path (Get-AdmissionLineDir $repoName) "$k.json"
+}
+# Every kept record of a repo's line, ranked; `eligible` = alive and polling. Throws when the line cannot be read.
+# -NoPrune (status, a read-only verb): expired records are skipped, never deleted.
+function Read-AdmissionLine([string]$repoName, [switch]$NoPrune) {
+  $dir = Get-AdmissionLineDir $repoName
+  if (-not (Test-Path -LiteralPath $dir)) { return @() }
+  if (-not (Test-Path -LiteralPath $dir -PathType Container)) { throw "admission line $dir is not a directory" }
+  $now = Now
+  $keepMin = [math]::Max([double](Get-AdmissionConfig).maxHoldMin, 1.0)
+  $out = @()
+  foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction Stop)) {
+    $r = $null
+    try { $r = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json -DateKind String } catch { continue }   # mid-write: the next poll reads it
+    $seen = ParseUtcOrNull "$(P $r 'seen' '')"; $fh = ParseUtcOrNull "$(P $r 'firstHold' '')"
+    if (-not $seen -or -not $fh) { continue }
+    if (($now - $seen).TotalMinutes -ge $keepMin) { if (-not $NoPrune) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }; continue }
+    $alive = Test-Alive ([pscustomobject]@{ pid = [int](P $r 'pid' 0); procStart = "$(P $r 'procStart' '')" })
+    $silent = ($now - $seen).TotalSeconds -gt (3 * $script:AdmLinePollSec)
+    $out += [pscustomobject]@{
+      file = $f.FullName; session = "$(P $r 'session' '')"; purpose = "$(P $r 'purpose' '')"; class = "$(P $r 'class' 'normal')"; reason = "$(P $r 'reason' '')"
+      firstHold = $fh; seen = $seen; pid = [int](P $r 'pid' 0); eligible = ($alive -and -not $silent); state = $(if (-not $alive) { 'dead' } elseif ($silent) { 'silent' } else { 'waiting' })
+    }
+  }
+  @($out | Sort-Object @{ e = { [int](-not $_.eligible) } }, @{ e = { Get-AdmissionClassRank $_.class } }, @{ e = { $_.firstHold } }, @{ e = { $_.session } })
+}
+# One poll of a load-held task-lease waiter: refresh MY record, read the line, decide. $true = admitted now.
+function Test-AdmissionLineOverride([string]$repoName, [string]$purpose, $load, [string]$class, [string]$classReason) {
+  if ($script:LoadOverride) { return $true }
+  $res = "slot:$repoName"
+  $st = $null
+  try {
+    $now = Now
+    $mine = Get-AdmissionLineFile $repoName $Session
+    $dir = Split-Path -Parent $mine
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { New-Item -ItemType Directory -Force -Path $dir -ErrorAction Stop | Out-Null }
+    $first = $now
+    $keepMin = [math]::Max([double](Get-AdmissionConfig).maxHoldMin, 1.0)
+    if (Test-Path -LiteralPath $mine) {
+      $old = $null; try { $old = [IO.File]::ReadAllText($mine) | ConvertFrom-Json -DateKind String } catch { }
+      $os = if ($old) { ParseUtcOrNull "$(P $old 'seen' '')" } else { $null }
+      $of = if ($old) { ParseUtcOrNull "$(P $old 'firstHold' '')" } else { $null }
+      if ($os -and $of -and ($now - $os).TotalMinutes -lt $keepMin) { $first = $of }
+    }
+    $rec = [ordered]@{ v = 1; session = "$Session"; purpose = "$purpose"; class = $(if ($class) { "$class" } else { 'normal' }); reason = "$classReason"; firstHold = (Iso $first); seen = (Iso $now); pid = $PID; procStart = (Iso (Get-ProcStart $PID)) }
+    $tmp = "$mine.$PID.tmp"
+    [IO.File]::WriteAllText($tmp, ($rec | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+    [IO.File]::Move($tmp, $mine, $true)
+    $line = @(Read-AdmissionLine $repoName)
+    $elig = @($line | Where-Object { $_.eligible })
+    $me = @($elig | Where-Object { $_.file -eq $mine })
+    if (-not $me.Count) { throw 'my own record is not in the line' }
+    $st = @{ first = $first; rank = [array]::IndexOf(@($elig | ForEach-Object file), $mine) + 1; waiters = $elig.Count
+      lineFirst = (@($elig | ForEach-Object firstHold | Sort-Object) | Select-Object -First 1); class = "$($rec.class)" }
+  } catch {
+    return (Test-AdmissionOverride $res $purpose $load @{ lineError = "$($_.Exception.Message)" })
+  }
+  $script:LoadHoldSince = $st.first
+  $info = @{ class = $st.class; rank = $st.rank; ahead = $st.rank - 1; waiters = $st.waiters; firstHold = (Iso $st.first); lineFirstHold = (Iso $st.lineFirst) }
+  if (-not $script:AdmLineHoldSaid) {
+    $script:AdmLineHoldSaid = $true
+    $j = @{ event = 'admission-hold'; resource = $res; purpose = $purpose; probeMs = $load.median; thresholdMs = $load.thresholdMs; reason = "machine saturated: start probe median $($load.median) ms > $($load.thresholdMs) ms; in the admission line at $($st.rank) of $($st.waiters)" }
+    foreach ($k in $info.Keys) { $j[$k] = $info[$k] }
+    Write-Journal $j
+  }
+  $max = [double](Get-AdmissionConfig).maxHoldMin
+  if ($st.rank -eq 1 -and ((Now) - $st.lineFirst).TotalMinutes -ge $max) {
+    $script:LoadOverride = $true
+    $j = @{ event = 'admission-override'; resource = $res; purpose = $purpose; probeMs = $load.median; thresholdMs = $load.thresholdMs; reason = "the head of the admission line, held $max min by load (the line's clock); admitted anyway" }
+    foreach ($k in $info.Keys) { $j[$k] = $info[$k] }
+    Write-Journal $j
+    Clear-AdmissionLineRecord $repoName
+    return $true
+  }
+  $false
+}
+function Clear-AdmissionLineRecord([string]$repoName) {
+  try { $f = Get-AdmissionLineFile $repoName $Session; if (Test-Path -LiteralPath $f -PathType Leaf) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } } catch { }
+}
+# status: one row per repo whose line has records (read-only: -NoPrune). An unreadable line is named, never hidden.
+function Get-AdmissionLineRows {
+  $base = Join-Path $Root 'admission'
+  if (-not (Test-Path -LiteralPath $base -PathType Container)) { return @() }
+  foreach ($d in @(Get-ChildItem -LiteralPath $base -Force -ErrorAction SilentlyContinue)) {
+    $rows = @(); $err = ''
+    try { $rows = @(Read-AdmissionLine $d.Name -NoPrune) } catch { $err = "$($_.Exception.Message)" }
+    if ($err) { [pscustomobject]@{ repo = $d.Name; error = $err; waiters = @(); text = "== ADMISSION LINE $($d.Name): unreadable ($err) - its waiters fall back to their own clocks" }; continue }
+    if (-not $rows.Count) { continue }
+    $now = Now; $n = 0
+    $parts = @(foreach ($r in $rows) { $n++; "{0}. {1} {2}{3} held {4}m{5}" -f $n, $r.session, $r.class, $(if ($r.reason) { " '$($r.reason)'" } else { '' }), [math]::Round(($now - $r.firstHold).TotalMinutes, 1), $(if ($r.state -ne 'waiting') { " ($($r.state))" } else { '' }) })
+    [pscustomobject]@{ repo = $d.Name; error = ''; text = "== ADMISSION LINE $($d.Name): $($parts -join '; ')"
+      waiters = @($rows | ForEach-Object { [ordered]@{ session = $_.session; purpose = $_.purpose; class = $_.class; reason = $_.reason; firstHold = (Iso $_.firstHold); state = $_.state } }) }
+  }
+}
 # ---- cloud land gates (ADR 0021, coordinator ba444d3f 2026-12-25: option (a)) ---------------------------------
 # Config `landGateCloud.<repo>` = { wrapper, listLive, extra, cacheSec, maxAgeMin, timeoutSec } names the repo's
 # CLOUD gate wrapper. A ticket is a cloud gate when its purpose is `land gate`/`land pregate` (only a land produces
@@ -2141,7 +2261,7 @@ function Get-CmdKind([string]$c) {
 function Assert-OverrideBudget([string]$verb) {
   if (-not $Reason -or $Reason.Trim().Length -lt 8) { throw "agentq ${verb}: -Reason '<why, >= 8 chars>' is required (journaled; other agents read it)" }
   $limit = [int](Get-Config).overridesPerHour
-  $mine = @(Read-Journal 400 ((Now).AddHours(-1)) $null | Where-Object { (JProp $_ 'event') -in 'bump', 'burst', 'propose-applied' -and (JProp $_ 'session') -eq $Session })
+  $mine = @(Read-Journal 400 ((Now).AddHours(-1)) $null | Where-Object { (JProp $_ 'event') -in 'bump', 'burst', 'propose-applied', 'admission-class' -and (JProp $_ 'session') -eq $Session })
   if ($limit -gt 0 -and $mine.Count -ge $limit) { [Console]::Error.WriteLine("agentq: override budget spent ($($mine.Count)/$limit per hour for $Session). Ask the user, or wait."); exit 3 }
 }
 function Find-MyTickets {
@@ -3357,6 +3477,7 @@ function Show-Status {
   if ($Json) {
     $o = ConvertTo-V2Json $v2; $o.tickets = $rows; $o.marks = $marks; $o.bursts = $bursts
     $o.load = [ordered]@{ enabled = [bool]$ld.enabled; saturated = [bool]$ld.saturated; probeMs = $ld.last; medianMs = $ld.median; samples = $ld.n; ageSec = $ld.ageSec; thresholdMs = $ld.thresholdMs; src = "$($ld.src)" }
+    $o.admissionLine = @(Get-AdmissionLineRows | ForEach-Object { [ordered]@{ repo = $_.repo; error = $_.error; waiters = @($_.waiters) } })
     $o.agents = [ordered]@{ limit = [int]$agl.limit; base = [int]$agl.base; state = "$($agl.state)"; why = "$($agl.why)"; inputIdleSec = $agl.idleSec; sampleAgeSec = $agl.ageSec; night = [bool]$agl.night; nightWindow = "$($agl.nightWindow)"; leased = [int]$leasedTasks }
     $o.landQuarantine = @($rows | Where-Object { $_.quarantine } | ForEach-Object { [ordered]@{ resource = $_.resource; branch = $_.landBranch; reason = $_.quarantine } })
     # Owner (2026-12-01): the two ACTIONABLE lists, as data - a STALE holder (the queue is provably not
@@ -3387,6 +3508,7 @@ function Show-Status {
       elseif ($ld.n -lt 3) { 'OPEN (fewer than 3 fresh samples)' } else { 'OPEN' }
     Write-Output ("== LOAD start probe {0} ms ({1} s ago, by {2}); median of last {3}: {4} ms; limit {5} ms{6} -> admission {7}" -f $ld.last, $ld.ageSec, $(if ($ld.src) { $ld.src } else { '?' }), $ld.n, $(if ($null -ne $ld.median) { $ld.median } else { '-' }), $ld.thresholdMs, $prTxt, $verdict)
   }
+  foreach ($alr in @(Get-AdmissionLineRows)) { Write-Output $alr.text }
   foreach ($cgr in @(Get-CloudGatePoolRows)) { Write-Output ("== CLOUD GATES {0}: cloud pool cap {1} ({2}); local pool cap {3}" -f $cgr.resource, $cgr.cloudCap, $cgr.source, $cgr.localCap) }
   $nightTxt = if ($agl.nightWindow) { "; night $($agl.nightWindow): $(if ($agl.night) { 'now' } else { 'not now' })" } else { '' }
   Write-Output ("== AGENTS limit {0} of {1} task slots ({2}{3}); {4} leased" -f $agl.limit, $agl.base, $agl.why, $(if ($agl.state -eq 'off') { '' } else { $nightTxt }), $leasedTasks)
@@ -4083,7 +4205,7 @@ $script:AqHelp = [ordered]@{
   'commit' = @{ g = 'Commit'; u = 'commit -Purpose "why" -Message "type(scope): msg" -Paths a,b [-NoPush]'; d = 'add+commit ONLY those paths under commit:<repo>, trailers, fetch+merge+push with retry'; e = 'agentq commit -Purpose "fix the parser" -Message "fix(agentq): accept -help" -Paths ps/bin/agentq.ps1' }
   'mark' = @{ g = 'Marks'; u = 'mark -Resource R -State frozen|blocked|clear -Reason "..."'; d = 'freeze/block a resource: run and acquire refuse it and print the reason'; e = 'agentq mark -Resource deploy:codai:gateway -State frozen -Reason "incident: 500s since 08:12Z"' }
   'break' = @{ g = 'Marks'; u = 'break -Resource R [-Id <ticket>] -Reason "..."'; d = 'remove a stale/stuck/dead ticket (never a live, healthy holder)'; e = 'agentq break -Resource build:codai -Reason "holder pid is dead"' }
-  'lease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease -Purpose "why" [-Slot task-2|scratch-1|release] [-Branch b] [-Ref r] [-Wait [-MaxMin n]] [-Hold [-HoldMin n]] [-Exclusive]'; d = 'take a worktree slot; prints the path (exit 0). -Wait polls, exit 7 = bound expired, 3 = frozen. -Exclusive = own the worktree: never reuse a slot this session holds, never take one whose holder is still alive (deploy-clean)'; e = 'agentq lease -Purpose "long task" -Wait -MaxMin 5' }
+  'lease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease -Purpose "why" [-Slot task-2|scratch-1|release] [-Branch b] [-Ref r] [-Wait [-MaxMin n]] [-Hold [-HoldMin n]] [-Exclusive] [-Class p1|high|normal|low -Reason "..."]'; d = 'take a worktree slot; prints the path (exit 0). -Wait polls, exit 7 = bound expired, 3 = frozen. -Exclusive = own the worktree: never reuse a slot this session holds, never take one whose holder is still alive (deploy-clean). -Class = your place in the admission line while the machine is saturated (p1 goes first, still on the line''s clock; p1/high need -Reason, journaled and budgeted like bump)'; e = 'agentq lease -Purpose "long task" -Wait -MaxMin 5' }
   'claim' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'claim -LeaseId <id> -Claims "apps/x/**,packages/y/**"'; d = 'declare the paths my lease owns (advisory; replaces the list)'; e = 'agentq claim -LeaseId 489096df -Claims "ps/bin/**,ps/tests/**"' }
   'unlease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'unlease -Repo <slot dir> [-Slot <slot>] -LeaseId <id> [-Reason "..."] [-Force -Reason "..."] [-ForceLive -Reason "..."]'; d = 'give the slot back (backs up anything unpushed first); a foreign break of a lease agentq does not judge stale is refused (exit 3) with or without -Force - a dead owner PID is not a dead holder, the holder SESSION is (ADR 0017); -Force is refused while the owner PROCESS is still alive; stealing a live one needs -ForceLive -Reason (journalled as lease-forcelive; a dirty slot is quarantined for its holder)'; e = 'agentq unlease -Repo "E:\gh\.wt\codai\scratch-1" -LeaseId 489096df' }
   'renew' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'renew [-LeaseId <id>] [-Repo <r>]'; d = 'refresh my lease heartbeat (a long job OUTSIDE the slot needs -Hold)'; e = 'agentq renew -LeaseId 489096df' }

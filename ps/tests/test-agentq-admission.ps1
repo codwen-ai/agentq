@@ -295,9 +295,90 @@ try {
   Load 2000
   $p = AQ probe -Json | ConvertFrom-Json
   Check '9e pressure unknown (a latency fake, no pressure fake): the latency-only verdict stands - fail closed' ($p.saturated -eq $true -and -not ($p.pressure -and $p.pressure.known)) ($p | ConvertTo-Json -Compress -Depth 4)
+
+  # 10. ticket A (ADR 0038, 2026-12-28; AGENTQ r3 OK): the admission LINE. Load-held lease waiters polled on their OWN
+  # clocks: no order among them, and a retry after -MaxMin started a fresh maxHoldMin (brivio's P1 OS-CORE was held
+  # 28.5 min on 2026-12-28 with 5 brivio leases waiting). Now one line per repo, ranked by -Class (p1, high, normal,
+  # low) and then by first hold. Only its head is admitted by the override, on the LINE's clock (its oldest hold). A
+  # dead or silent head is skipped; a retry keeps its place; p1 needs -Reason; status shows the line.
+  $h10 = Get-Content $cfg -Raw | ConvertFrom-Json -AsHashtable
+  # 60 s for 10a: the p1 waiter must join the line before the normal waiter's own clock runs out (a pwsh start takes
+  # 10-40 s on a loaded host); 30 s for the rest (set after 10a).
+  $h10.taskSlotsPerRepo = 12; $h10.taskSlotsMachine = 14; $h10.admission.maxHoldMin = 1.0
+  $h10 | ConvertTo-Json -Depth 5 | Set-Content $cfg
+  $env:AGENTQ_NO_AGENT_LIMIT = '1'
+  Load 2000
+  $lineDir = Join-Path $env:AGENTQ_HOME 'admission\repo'
+  $wps = @{}
+  function StartWaiter([string]$sess, [string]$more) {
+    $sf = Join-Path $tmp "w-$sess.ps1"; $of = Join-Path $tmp "w-$sess.out"
+    [IO.File]::WriteAllText($sf, "`$env:AGENTQ_SESSION = '$sess'`nSet-Location '$repo'`n& pwsh -NoProfile -File '$Aq' lease -Purpose 'line $sess' -TimeoutMin 4 -Json $more *> '$of'`nexit `$LASTEXITCODE`n")
+    $script:wps[$sess] = Start-Process pwsh -ArgumentList '-NoProfile', '-File', $sf -WindowStyle Hidden -PassThru
+  }
+  function WaitJournal([string]$ev, [string]$purpose, [int]$sec = 120) {
+    $end = (Get-Date).AddSeconds($sec)
+    while ((Get-Date) -lt $end) { $x = @(Journal $ev | Where-Object { "$($_.purpose)" -eq $purpose }); if ($x.Count) { return $x }; Start-Sleep -Milliseconds 500 }
+    @()
+  }
+  function WaitExit([string]$sess, [int]$sec = 240) { $p = $script:wps[$sess]; if (-not $p.WaitForExit($sec * 1000)) { & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null; return -1 }; $p.ExitCode }
+  function LeaseOrder([string[]]$purposes) { @(Journal 'lease' | Where-Object { "$($_.purpose)" -in $purposes } | ForEach-Object { "$($_.purpose)" }) }
+  # 10a. a p1 that arrives AFTER a normal waiter is admitted BEFORE it - ordered, and not before the line's clock.
+  StartWaiter 'line-n' ''
+  $hn = WaitJournal 'admission-hold' 'line line-n'
+  StartWaiter 'line-p' "-Class p1 -Reason 'coordinator GO: the P1 of the day (test)'"
+  $xn = WaitExit 'line-n'; $xp = WaitExit 'line-p'
+  $ord = LeaseOrder @('line line-n', 'line line-p')
+  Check '10a both waiters are leased in the end (exit 0)' ($hn.Count -ge 1 -and $xn -eq 0 -and $xp -eq 0) "hold=$($hn.Count) n=$xn p=$xp :: $(Get-Content (Join-Path $tmp 'w-line-p.out') -Raw -ErrorAction SilentlyContinue)"
+  Check '10a the p1 that came second is leased FIRST (ordered ahead of the earlier normal waiter)' (($ord -join ',') -eq 'line line-p,line line-n') "lease order: $($ord -join ', ')"
+  $op = @(Journal 'admission-override' | Where-Object { "$($_.purpose)" -eq 'line line-p' })
+  Check '10a ... by the override on the LINE''s clock (its oldest hold), not on its own: not bypassed' ($op.Count -eq 1 -and "$($op[0].class)" -eq 'p1' -and "$($op[0].lineFirstHold)" -eq "$(@(Journal 'admission-hold' | Where-Object { "$($_.purpose)" -eq 'line line-n' })[0].firstHold)") ($op | ConvertTo-Json -Compress)
+  Check '10a the p1 designation is journaled with its reason (admission-class)' (@(Journal 'admission-class' | Where-Object { "$($_.purpose)" -eq 'line line-p' -and "$($_.reason)" -match 'coordinator GO' }).Count -eq 1) ((Journal 'admission-class') | ConvertTo-Json -Compress)
+  $h10.admission.maxHoldMin = 0.5; $h10 | ConvertTo-Json -Depth 5 | Set-Content $cfg
+  # 10b. a retry keeps its place: the bound expires (exit 7), the same session asks again, and its first hold stands.
+  StartWaiter 'line-r' '-Wait -MaxMin 0.1'
+  $xr1 = WaitExit 'line-r'
+  $hr = @(Journal 'admission-hold' | Where-Object { "$($_.purpose)" -eq 'line line-r' })
+  StartWaiter 'line-r' '-Wait -MaxMin 2'
+  $xr2 = WaitExit 'line-r'
+  $orr = @(Journal 'admission-override' | Where-Object { "$($_.purpose)" -eq 'line line-r' })
+  Check '10b the first attempt gave up on its bound (exit 7), the retry was leased (exit 0)' ($xr1 -eq 7 -and $xr2 -eq 0) "first=$xr1 retry=$xr2"
+  Check '10b the retry kept the first attempt''s hold: the override names it (the clock did not restart)' ($hr.Count -ge 1 -and $orr.Count -eq 1 -and "$($orr[0].firstHold)" -eq "$($hr[0].firstHold)" -and "$($hr[0].firstHold)") "hold=$($hr | ConvertTo-Json -Compress) override=$($orr | ConvertTo-Json -Compress)"
+  # 10c. a dead head is skipped at once: the p1 waiter dies, the normal one behind it is still admitted.
+  StartWaiter 'line-d' "-Class p1 -Reason 'coordinator GO: a P1 that then dies (test)'"
+  $null = WaitJournal 'admission-hold' 'line line-d'
+  & taskkill.exe /T /F /PID $wps['line-d'].Id 2>&1 | Out-Null
+  StartWaiter 'line-n2' ''
+  $xn2 = WaitExit 'line-n2'
+  Check '10c a dead p1 head does not block the line: the normal waiter behind it is leased' ($xn2 -eq 0 -and @(LeaseOrder @('line line-n2')).Count -eq 1) "exit=$xn2 :: $(Get-Content (Join-Path $tmp 'w-line-n2.out') -Raw -ErrorAction SilentlyContinue)"
+  # 10d. a LIVE head that stopped polling is skipped too (AGENTQ r3: a hung pwsh, a suspended process). The record is
+  # planted with this test's own live pid and a `seen` 30 s old - stale (> 3 polls) but kept (< maxHoldMin).
+  New-Item -ItemType Directory -Force $lineDir | Out-Null
+  $me = Get-Process -Id $PID
+  $old = (Get-Date).ToUniversalTime().AddSeconds(-30).ToString('o')
+  [IO.File]::WriteAllText((Join-Path $lineDir 'planted-silent.json'), (@{ v = 1; session = 'line-silent'; purpose = 'line line-silent'; class = 'p1'; reason = 'a live waiter that stopped polling (test)'; firstHold = $old; seen = $old; pid = $PID; procStart = $me.StartTime.ToUniversalTime().ToString('o') } | ConvertTo-Json -Compress))
+  StartWaiter 'line-n3' ''
+  $xn3 = WaitExit 'line-n3'
+  Check '10d a live but silent p1 head does not block the line either' ($xn3 -eq 0) "exit=$xn3 :: $(Get-Content (Join-Path $tmp 'w-line-n3.out') -Raw -ErrorAction SilentlyContinue)"
+  # 10e. p1 is not self-service: no -Reason, no p1.
+  $o = AQ lease -Purpose 'line p1 without a reason' -Class p1 -NoWait
+  Check '10e -Class p1 without -Reason is refused and says so' ($code -ne 0 -and $o -match '-Reason' -and $o -match 'p1') "exit=$code :: $o"
+  # 10f. status shows the line, with the class and the reason (a fresh record planted for this test's own live pid).
+  $now = (Get-Date).ToUniversalTime().ToString('o')
+  [IO.File]::WriteAllText((Join-Path $lineDir 'planted-fresh.json'), (@{ v = 1; session = 'line-shown'; purpose = 'line line-shown'; class = 'p1'; reason = 'shown in status (test)'; firstHold = $now; seen = $now; pid = $PID; procStart = $me.StartTime.ToUniversalTime().ToString('o') } | ConvertTo-Json -Compress))
+  $o = AQ status -All
+  Check '10f status prints the admission line with its class and reason' ($o -match '== ADMISSION LINE repo:' -and $o -match 'line-shown' -and $o -match 'p1' -and $o -match 'shown in status \(test\)') $o
+  Remove-Item -LiteralPath (Join-Path $lineDir 'planted-fresh.json'), (Join-Path $lineDir 'planted-silent.json') -Force -ErrorAction SilentlyContinue
+  # 10g. an unreadable line falls back to the per-process clock (never stricter than before), and says so.
+  Remove-Item -LiteralPath $lineDir -Recurse -Force -ErrorAction SilentlyContinue
+  [IO.File]::WriteAllText($lineDir, 'not a directory')
+  StartWaiter 'line-f' ''
+  $xf = WaitExit 'line-f'
+  $hf = @(Journal 'admission-hold' | Where-Object { "$($_.purpose)" -eq 'line line-f' })
+  Check '10g an unreadable line: the waiter is still admitted on its own clock, and the hold names the line error' ($xf -eq 0 -and $hf.Count -ge 1 -and "$($hf[0].lineError)") "exit=$xf hold=$($hf | ConvertTo-Json -Compress)"
+  Remove-Item -LiteralPath $lineDir -Force -ErrorAction SilentlyContinue
 } finally {
   Pop-Location
-  foreach ($pr in $holder, $wHigh) { if ($pr) { & taskkill.exe /T /F /PID $pr.Id 2>&1 | Out-Null } }
+  foreach ($pr in @($holder, $wHigh) + @($wps.Values)) { if ($pr) { & taskkill.exe /T /F /PID $pr.Id 2>&1 | Out-Null } }
   foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_PROBE_FAKE', 'AGENTQ_PRESSURE_FAKE', 'AGENTQ_IDLE_FAKE', 'AGENTQ_FAKE_LOCALTIME', 'AGENTQ_NO_AGENT_LIMIT', 'AGENTQ_NO_SIGNAL', 'AGENTQ_NO_REGISTRY', 'AGENTQ_NO_ENV_COPY', 'AGENTQ_NO_PREP', 'AGENTQ_NO_JOBOBJ', 'AGENTQ_NO_ADMISSION') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

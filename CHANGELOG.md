@@ -6,6 +6,20 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A coordinator-designated P1 lease no longer waits behind the load hold's per-process clocks: one ordered admission
+  line per repo (2026-12-28, ticket A, ADR 0038; filed by AGENTQ r3 at 1eb71492's request).**
+  - Symptom: brivio's P1 (OS-CORE) was held by load from 07:22:44Z to 07:51:16Z (28.5 min, against maxHoldMin 20), with 5
+    brivio leases waiting at once. `agentq bump` covers queue tickets, not leases.
+  - Cause: each load-held task-lease waiter polled on its OWN clock: no order held among waiters, nothing could put a P1
+    first, and a retry after a `-MaxMin` bound started a fresh maxHoldMin, because the clock lived in the process.
+  - Fix: one record per (repo, session) in `<AGENTQ_HOME>\admission\<repo>\`, ranked by `lease -Class` (p1, high,
+    normal, low) and then by first hold. Only the HEAD is admitted by the override, on the LINE's clock (its oldest first
+    hold): a p1 goes first without bypassing the load guard, and no head waits longer than its own clock would have made
+    it. A head that died or stopped polling (3 polls) is skipped; a record outlives its process by maxHoldMin, so a retry
+    keeps its first hold. `-Class p1|high` needs `-Reason`, is journaled (`admission-class`) and budgeted like `bump`.
+    `status` prints `== ADMISSION LINE`. An unreadable line falls back to the per-process clock and journals
+    `lineError`.
+
 - **An agentq install no longer overwrites the Stop-hook files codai owns: one writer per installed file (2026-12-27,
   P0, coordinator 56d6cfca + WS10 95ea3469, ADR 0036).**
   - Symptom: the hotfix install at 13:45:59Z replaced the live `hooks\no-permission-stop.ps1`,
