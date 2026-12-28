@@ -2492,7 +2492,11 @@ function Resolve-WorkspaceForLane($cfg, [string]$repoName, $value, [string]$cmdL
     $pins = $cfg['cloudLaneWorkspaces']
     if ($pins.ContainsKey($repoName)) {
       $pin = $pins[$repoName]
-      if ($pin -and $pin.ContainsKey($lane) -and $pin[$lane]) { return $pin[$lane] }
+      # 52 (2026-12-28, coordinator 2b67e1b5): the pin is honoured only while its member is one of the live candidates
+      # left above (registered, not parked by the cloud-down breaker). A pin to a deregistered or down member used to be
+      # returned anyway, so a lane pinned to one gate member failed CLOSED when that member went away; now it falls
+      # through to the load-aware pick. A stopped member is still a candidate: an explicit -Ws resumes it.
+      if ($pin -and $pin.ContainsKey($lane) -and $pin[$lane] -and @($list | Where-Object { "$_" -eq "$($pin[$lane])" }).Count -gt 0) { return $pin[$lane] }
     }
   }
   # LOAD-AWARE pick (2026-12-17, cloud autoscaler): the autoscaler publishes per-node load at

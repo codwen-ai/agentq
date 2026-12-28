@@ -278,6 +278,22 @@ Check 'a string mapping still picks that one workspace' ("$((Calls) | Select-Obj
 $env:AGENTQ_CONFIG = $cfg3
 $rc = Run $repo @('-Where', 'cloud') 'pnpm typecheck'
 Check 'an unregistered workspace is never picked' ("$((Calls) | Select-Object -Last 1)" -match '-Ws pair-a ') "$((Calls) | Select-Object -Last 1)"
+# 11b/11c (52, 2026-12-28): a lane pin is honoured only while its member is a live candidate. A pin to a DEREGISTERED member
+# (no cloudRegistry entry) or to a DOWN one (cloud-down breaker) used to be returned anyway - a lane pinned to one gate member
+# then failed closed when that member was deleted or parked. Now it falls through to the pick among the live members.
+@{ machineCap = 1; minFreeCommitGB = 0; cloudWorkspaces = @{ repo = @('ghost-ws', 'pair-a', 'pair-b', 'pair-c') }; cloudLaneWorkspaces = @{ repo = @{ rust = 'ghost-ws'; android = 'pair-a' } }
+   cloudRegistry = @{ 'pair-a' = @{ project = 'p'; zone = 'z' }; 'pair-b' = @{ project = 'p'; zone = 'z2' }; 'pair-c' = @{ project = 'p'; zone = 'z3' } } } | ConvertTo-Json -Depth 6 | Set-Content $cfg3
+$env:AGENTQ_CONFIG = $cfg3
+$n0 = (Calls).Count
+$rc = Run $repo @('-Where', 'cloud') 'pwsh -NoProfile -File scripts/verify.ps1 -Lane rust -Where local'
+$last = "$((Calls) | Select-Object -Last 1)"
+Check 'a pin to a DEREGISTERED member falls through to a live member' ($rc -eq 0 -and (Calls).Count -eq $n0 + 1 -and $last -match '-Ws pair-[abc] ' -and $last -notmatch 'ghost-ws') "rc=$rc calls=$((Calls).Count - $n0) $last"
+$dd = Join-Path $env:AGENTQ_HOME 'cloud-down'; New-Item -ItemType Directory -Force $dd | Out-Null
+@{ ws = 'pair-a'; since = [DateTime]::UtcNow.ToString('o'); until = [DateTime]::UtcNow.AddMinutes(10).ToString('o'); reason = 'test' } | ConvertTo-Json | Set-Content (Join-Path $dd 'pair-a.json')
+$n0 = (Calls).Count
+try { $rc = Run $repo @('-Where', 'cloud') 'pwsh -NoProfile -File scripts/verify.ps1 -Lane android -Where local' } finally { Remove-Item (Join-Path $dd 'pair-a.json') -ErrorAction SilentlyContinue }
+$last = "$((Calls) | Select-Object -Last 1)"
+Check 'a pin to a DOWN member falls through to a live one' ($rc -eq 0 -and (Calls).Count -eq $n0 + 1 -and $last -match '-Ws pair-[bc] ') "rc=$rc calls=$((Calls).Count - $n0) $last"
 Remove-Item $cfg3 -ErrorAction SilentlyContinue
 
 # 7. The cloud heartbeat. Waiting for a remote job prints nothing for tens of minutes while the runner on
