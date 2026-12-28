@@ -4688,28 +4688,6 @@ function Test-LandDepsStaleReuse([string]$repoName, [string]$wt, [string]$onto, 
   $r.ok = $true
   $r
 }
-# W1 (ADR 0038 W; AGENTQ r3 OK 2026-12-28). The in-lock gate reached run-build through `agentq run -Resource
-# verify:<repo>`: a second pwsh start, a full script load, placement and a queue wait, all inside the cap-1 land lock
-# (phases C+D, p50 31 + 16 s on codai, 07:23-09:17Z). For the repo's CLOUD-gate wrapper that hop buys a land nothing:
-# - the load hold: a cloud wrapper is already exempt from it (Test-CloudGateWrapper: its work runs on a member);
-# - verify:<repo> capacity: the wrapper's own `agentq run -Where cloud` takes no ticket either (Invoke-CloudRun), so a
-#   repo's one in-lock gate is at most one job past the pool's live + extra;
-# - the stall reaper's shield (a live gate ticket): Invoke-GateRun re-declares the direct gate while it runs instead.
-# So with landGateDirect.<repo> = true (default off; AGENTQ_NO_GATE_DIRECT=1 turns it off for one call) that gate runs
-# run-build directly. Everything else keeps the hop: a pre-gate (no lock), a gate placed anywhere but local, and a gate
-# that is not the repo's configured wrapper (a local gate keeps its verify capacity and its load admission).
-function Get-LandGateDirect([string]$repoName, [string]$purpose, [string]$gateCmd, [string]$where) {
-  $m = P (Get-Config) 'landGateDirect' $null
-  $on = [bool]($repoName -and $m -is [Collections.IDictionary] -and $m.Contains($repoName) -and $m[$repoName] -is [bool] -and $m[$repoName])
-  if (-not $on) { return @{ on = $false; ok = $false; why = 'off' } }
-  if ($env:AGENTQ_NO_GATE_DIRECT -eq '1') { return @{ on = $true; ok = $false; why = 'AGENTQ_NO_GATE_DIRECT=1' } }
-  if ("$where" -ne 'local') { return @{ on = $true; ok = $false; why = "the gate is placed '$where', not local: it keeps the verify:$repoName hop" } }
-  if (-not (Test-CloudGateFor ([pscustomobject]@{ purpose = $purpose; cmd = $gateCmd }) (Get-CloudGateConfigs)[$repoName])) {
-    return @{ on = $true; ok = $false; why = "the gate is not the repo's cloud-gate wrapper (landGateCloud.$repoName.wrapper): only a cloud wrapper is exempt from the machine load hold, so it keeps the verify:$repoName hop and its admission" }
-  }
-  if (-not [Environment]::ProcessPath) { return @{ on = $true; ok = $false; why = 'no pwsh path to start the gate with' } }
-  @{ on = $true; ok = $true; why = '' }
-}
 # Runs the land gate through run-build in $dir. Sets $script:GateExit / $script:GateSec; output flows on.
 # P1 (2026-12-25, ADR 0023): -ExpectTree is the tree agentq means this gate to judge. It is handed to the gate command
 # as AGENTQ_GATE_TREE (a wrapper can refuse to judge any other HEAD), and $script:GateAttest lists the trees this run's
@@ -4960,6 +4938,28 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
   # log signatures above is what makes this change safe: it can never turn a content failure into an infra
   # one. `$DurSec` is kept in the signature so a caller can journal it, not to decide.
   return @{ kind = 'red'; why = "exit $ExitCode after ${DurSec}s with no member named; read the gate log" }
+}
+# W1 (ADR 0038 W; AGENTQ r3 OK 2026-12-28). The in-lock gate reached run-build through `agentq run -Resource
+# verify:<repo>`: a second pwsh start, a full script load, placement and a queue wait, all inside the cap-1 land lock
+# (phases C+D, p50 31 + 16 s on codai, 07:23-09:17Z). For the repo's CLOUD-gate wrapper that hop buys a land nothing:
+# - the load hold: a cloud wrapper is already exempt from it (Test-CloudGateWrapper: its work runs on a member);
+# - verify:<repo> capacity: the wrapper's own `agentq run -Where cloud` takes no ticket either (Invoke-CloudRun), so a
+#   repo's one in-lock gate is at most one job past the pool's live + extra;
+# - the stall reaper's shield (a live gate ticket): Invoke-GateRun re-declares the direct gate while it runs instead.
+# So with landGateDirect.<repo> = true (default off; AGENTQ_NO_GATE_DIRECT=1 turns it off for one call) that gate runs
+# run-build directly. Everything else keeps the hop: a pre-gate (no lock), a gate placed anywhere but local, and a gate
+# that is not the repo's configured wrapper (a local gate keeps its verify capacity and its load admission).
+function Get-LandGateDirect([string]$repoName, [string]$purpose, [string]$gateCmd, [string]$where) {
+  $m = P (Get-Config) 'landGateDirect' $null
+  $on = [bool]($repoName -and $m -is [Collections.IDictionary] -and $m.Contains($repoName) -and $m[$repoName] -is [bool] -and $m[$repoName])
+  if (-not $on) { return @{ on = $false; ok = $false; why = 'off' } }
+  if ($env:AGENTQ_NO_GATE_DIRECT -eq '1') { return @{ on = $true; ok = $false; why = 'AGENTQ_NO_GATE_DIRECT=1' } }
+  if ("$where" -ne 'local') { return @{ on = $true; ok = $false; why = "the gate is placed '$where', not local: it keeps the verify:$repoName hop" } }
+  if (-not (Test-CloudGateFor ([pscustomobject]@{ purpose = $purpose; cmd = $gateCmd }) (Get-CloudGateConfigs)[$repoName])) {
+    return @{ on = $true; ok = $false; why = "the gate is not the repo's cloud-gate wrapper (landGateCloud.$repoName.wrapper): only a cloud wrapper is exempt from the machine load hold, so it keeps the verify:$repoName hop and its admission" }
+  }
+  if (-not [Environment]::ProcessPath) { return @{ on = $true; ok = $false; why = 'no pwsh path to start the gate with' } }
+  @{ on = $true; ok = $true; why = '' }
 }
 # Placement for a GATE wrapper (2026-11-26). `auto` lets Resolve-Placement escalate to a cloud workspace
 # when `build:machine` is saturated - right for a command the pool can run, fatal for the gate wrappers
