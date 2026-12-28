@@ -1615,25 +1615,56 @@ function Update-CloudLive([string]$repoName) {
       } catch { $rec.error = "-ListLive could not run: $($_.Exception.Message)" }
       $rec.ms = [int]$sw.ElapsedMilliseconds
     }
-    if (-not $rec.ok -and $prev -and (P $prev 'ok' $false)) { $rec.lastGood = [ordered]@{ at = "$($prev.at)"; liveCount = $prev.liveCount } }
+    if (-not $rec.ok -and $prev -and (P $prev 'ok' $false)) { $rec.lastGood = [ordered]@{ at = "$($prev.at)"; liveCount = $prev.liveCount; members = @(P $prev 'members' @()) } }
     elseif (-not $rec.ok -and $prev -and (P $prev 'lastGood' $null)) { $rec.lastGood = $prev.lastGood }
+    $lgUse = $null
+    if (-not $rec.ok) { $lgUse = Get-CloudGateLastGood $repoName $rec $cfg; $rec.capPath = $(if ($lgUse) { 'lastGood' } else { 'sticky' }) }
     $f = Get-CloudLiveFile $repoName
     New-Item -ItemType Directory -Force (Split-Path -Parent $f) | Out-Null
     [IO.File]::WriteAllText("$f.$PID.tmp", ($rec | ConvertTo-Json -Depth 4 -Compress), [Text.UTF8Encoding]::new($false))
     [IO.File]::Move("$f.$PID.tmp", $f, $true)
     $prevCount = if ($prev -and (P $prev 'ok' $false)) { "$($prev.liveCount)" } else { '' }
     $nowCount = if ($rec.ok) { "$($rec.liveCount)" } else { '' }
-    if ($prevCount -ne $nowCount -or [bool](P $prev 'ok' $false) -ne $rec.ok) {
-      Write-Journal @{ event = 'cloud-live'; resource = "verify:$repoName"; repo = $repoName; liveCount = $rec.liveCount; prev = $prevCount; ok = $rec.ok; members = @($rec.members); reason = $(if ($rec.ok) { "cloud gate pool: $($rec.liveCount) live + $($cfg.extra)" } else { "$($rec.error); the cloud pool falls back to the sticky capacity" }) }
+    if ($prevCount -ne $nowCount -or [bool](P $prev 'ok' $false) -ne $rec.ok -or "$(P $prev 'capPath' '')" -ne "$(P $rec 'capPath' '')") {
+      $why = if ($rec.ok) { "cloud gate pool: $($rec.liveCount) live + $($cfg.extra)" }
+        elseif ($lgUse) { "$($rec.error); the cloud pool keeps the LAST GOOD count $($lgUse.count) + $($cfg.extra) ($($lgUse.ageSec) s old; $(@($lgUse.members) -join ', ') registered and not parked) for up to $($cfg.maxAgeMin) min" }
+        else { "$($rec.error); the cloud pool falls back to the sticky capacity" }
+      Write-Journal @{ event = 'cloud-live'; resource = "verify:$repoName"; repo = $repoName; liveCount = $rec.liveCount; prev = $prevCount; ok = $rec.ok; members = @($rec.members); path = "$(P $rec 'capPath' 'live')"; reason = $why }
     }
   } finally { try { $m.ReleaseMutex() } catch { }; $m.Dispose() }
 }
-# The cloud pool's capacity from the cache (never refreshes): live + extra, or $null when there is no fresh count.
+# 60 (2026-12-28, coordinator 2b67e1b5 GO to build): a FAILED probe no longer drops the cloud pool to the sticky capacity at
+# once. The last good count (written by Update-CloudLive) keeps it while it is at most maxAgeMin old, counted only over the
+# members it named that are STILL registered (cloudRegistry) and not parked by the cloud-down breaker - never more than
+# that count. Anything else (no last good count, too old, an old record without members, every member gone) is today's
+# fail-closed path. A probe that times out on a loaded machine used to serialise every cloud gate behind one slot while the
+# members idled (codai's landGateCloud timeoutSec was raised live 90 -> 300 s on 12-28 07:18Z for exactly this).
+function Get-CloudGateLastGood([string]$repoName, $rec, $cfg) {
+  $lg = P $rec 'lastGood' $null
+  if (-not $lg -or -not $cfg) { return $null }
+  $age = Get-CloudLiveAgeSec $lg
+  if ($null -eq $age -or $age -lt -60 -or $age -gt ($cfg.maxAgeMin * 60)) { return $null }
+  $mem = @(@(P $lg 'members' @()) | ForEach-Object { "$_" } | Where-Object { $_ })
+  if (-not $mem.Count) { return $null }
+  $c = Get-Config
+  $reg = if ($c -and $c.ContainsKey('cloudRegistry') -and $c['cloudRegistry'] -is [Collections.IDictionary]) { $c['cloudRegistry'] } else { @{} }
+  $up = @($mem | Where-Object { $reg.Contains($_) -and -not (Get-CloudDown $_) })
+  $n = [math]::Min([int](P $lg 'liveCount' 0), $up.Count)
+  if ($n -lt 1) { return $null }
+  @{ count = $n; members = $up; ageSec = [int]$age }
+}
+# The cloud pool's capacity from the cache (never refreshes): live + extra, the last good count + extra while the probe fails
+# (Get-CloudGateLastGood), or $null when there is neither.
 function Get-CloudGateCap([string]$repoName) {
   $cfg = (Get-CloudGateConfigs)[$repoName]
   if (-not $cfg) { return $null }
   $rec = Read-CloudLive $repoName
-  if (-not $rec -or -not (P $rec 'ok' $false)) { return $null }
+  if (-not $rec) { return $null }
+  if (-not (P $rec 'ok' $false)) {
+    $lg = Get-CloudGateLastGood $repoName $rec $cfg
+    if ($lg) { return [int]$lg.count + [int]$cfg.extra }
+    return $null
+  }
   $age = Get-CloudLiveAgeSec $rec
   if ($null -eq $age -or $age -lt -60 -or $age -gt ($cfg.maxAgeMin * 60)) { return $null }
   [int]$rec.liveCount + [int]$cfg.extra
@@ -1657,7 +1688,9 @@ function Get-CloudGatePoolRows {
     $cc = Get-CloudGateCap $cg.repo
     $lc = Get-Capacity "verify:$($cg.repo)"
     $age = Get-CloudLiveAgeSec $rec
-    $src = if ($null -ne $cc) { "live $($rec.liveCount) + $($cg.extra), -ListLive $([int]$age) s ago" }
+    $lg = if ($rec -and -not (P $rec 'ok' $false)) { Get-CloudGateLastGood $cg.repo $rec $cg } else { $null }
+    $src = if ($null -ne $cc -and $lg) { "-ListLive FAILING ($(P $rec 'error' '')); the LAST GOOD count $($lg.count) + $($cg.extra) is kept ($($lg.ageSec) s old, up to $($cg.maxAgeMin) min)" }
+      elseif ($null -ne $cc) { "live $($rec.liveCount) + $($cg.extra), -ListLive $([int]$age) s ago" }
       elseif ($rec -and -not (P $rec 'ok' $false)) { "NO fresh count: $(P $rec 'error' ''); the cloud pool falls back to the local capacity" }
       elseif ($rec) { "the count is older than $($cg.maxAgeMin) min; the cloud pool falls back to the local capacity" }
       else { 'no count yet (the first cloud gate waiter reads it); the cloud pool falls back to the local capacity' }
