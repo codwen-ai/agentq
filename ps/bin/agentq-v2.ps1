@@ -6381,22 +6381,31 @@ function Invoke-LandReleaseSlot($lease, $repoInfo, [string]$branch, $ticket) {
 # the push to main skipped the very pre-push gates that check the exact tree. The switches are removed from THIS
 # process's environment before anything runs (the caller's shell keeps its own) and the removal is journalled:
 # husky's HUSKY=0 and HUSKY_SKIP_HOOKS, SKIP_HOOKS, lefthook's LEFTHOOK=0, and a core.hooksPath injected through
-# GIT_CONFIG_PARAMETERS or GIT_CONFIG_COUNT/KEY_n/VALUE_n. Returns the names removed.
-function Clear-LandHookBypass([string]$repoName) {
-  $gone = @()
-  if ("$env:HUSKY" -eq '0') { Remove-Item Env:\HUSKY -ErrorAction SilentlyContinue; $gone += 'HUSKY=0' }
-  foreach ($n in 'HUSKY_SKIP_HOOKS', 'SKIP_HOOKS') { if ([Environment]::GetEnvironmentVariable($n)) { Remove-Item "Env:\$n" -ErrorAction SilentlyContinue; $gone += $n } }
-  if ("$env:LEFTHOOK" -match '^(0|false|no|off)$') { Remove-Item Env:\LEFTHOOK -ErrorAction SilentlyContinue; $gone += 'LEFTHOOK=0' }
-  if ("$env:GIT_CONFIG_PARAMETERS" -match '(?i)core\.hookspath') { Remove-Item Env:\GIT_CONFIG_PARAMETERS -ErrorAction SilentlyContinue; $gone += 'GIT_CONFIG_PARAMETERS (core.hooksPath)' }
+# GIT_CONFIG_PARAMETERS or GIT_CONFIG_COUNT/KEY_n/VALUE_n.
+# Get-HookBypassEnv only DETECTS them (ticket 63, 2026-12-28): one list of @{ label; names } - the label is what is
+# reported, the names are the environment variables to remove - shared by the land (which removes them from its own
+# process) and by `agentq commit`'s push (which removes them from the push child only: the commit step keeps them).
+function Get-HookBypassEnv {
+  $found = @()
+  if ("$env:HUSKY" -eq '0') { $found += [pscustomobject]@{ label = 'HUSKY=0'; names = @('HUSKY') } }
+  foreach ($n in 'HUSKY_SKIP_HOOKS', 'SKIP_HOOKS') { if ([Environment]::GetEnvironmentVariable($n)) { $found += [pscustomobject]@{ label = $n; names = @($n) } } }
+  if ("$env:LEFTHOOK" -match '^(0|false|no|off)$') { $found += [pscustomobject]@{ label = 'LEFTHOOK=0'; names = @('LEFTHOOK') } }
+  if ("$env:GIT_CONFIG_PARAMETERS" -match '(?i)core\.hookspath') { $found += [pscustomobject]@{ label = 'GIT_CONFIG_PARAMETERS (core.hooksPath)'; names = @('GIT_CONFIG_PARAMETERS') } }
   $cnt = 0
   if ([int]::TryParse("$env:GIT_CONFIG_COUNT", [ref]$cnt) -and $cnt -gt 0) {
     $hp = @(0..($cnt - 1) | Where-Object { "$([Environment]::GetEnvironmentVariable("GIT_CONFIG_KEY_$_"))" -match '(?i)^core\.hookspath$' })
     if ($hp.Count) {
-      foreach ($k in 0..($cnt - 1)) { Remove-Item "Env:\GIT_CONFIG_KEY_$k", "Env:\GIT_CONFIG_VALUE_$k" -ErrorAction SilentlyContinue }
-      Remove-Item Env:\GIT_CONFIG_COUNT -ErrorAction SilentlyContinue
-      $gone += 'GIT_CONFIG_COUNT/KEY/VALUE (core.hooksPath)'
+      $names = @('GIT_CONFIG_COUNT') + @(0..($cnt - 1) | ForEach-Object { "GIT_CONFIG_KEY_$_"; "GIT_CONFIG_VALUE_$_" })
+      $found += [pscustomobject]@{ label = 'GIT_CONFIG_COUNT/KEY/VALUE (core.hooksPath)'; names = $names }
     }
   }
+  $found
+}
+# Removes them from this process (the land's whole run). Returns the labels removed.
+function Clear-LandHookBypass([string]$repoName) {
+  $hits = @(Get-HookBypassEnv)
+  foreach ($h in $hits) { foreach ($n in @($h.names)) { Remove-Item "Env:\$n" -ErrorAction SilentlyContinue } }
+  $gone = @($hits | ForEach-Object { $_.label })
   if ($gone.Count) {
     Write-Journal @{ event = 'land-env-scrubbed'; resource = "land:$repoName"; vars = @($gone); reason = 'a land pushes through the repo''s real hooks; these switches would have skipped them'; repo = $repoName }
   }
@@ -7117,7 +7126,7 @@ function Invoke-GitNet {
   # is killed and $LASTEXITCODE is 124, so every existing `if ($LASTEXITCODE)` / `-eq 1` check keeps its
   # meaning: a wedged fetch is a FAILED fetch, never an unbounded wait. The lines of stdout and stderr
   # are returned merged, so `$out = @(Invoke-GitNet ...)` replaces `@(& git ... 2>&1 | ForEach-Object)`.
-  param([string[]]$GitArgs, [int]$TimeoutSec = 0)
+  param([string[]]$GitArgs, [int]$TimeoutSec = 0, [string[]]$UnsetEnv = @())
   if (-not $TimeoutSec -or $TimeoutSec -le 0) { $TimeoutSec = Get-GitNetTimeoutSec }
   $psi = [Diagnostics.ProcessStartInfo]::new('git')
   # Belt and braces: even inside the bound, make the child itself abandon a stalled transfer (-c guards
@@ -7127,6 +7136,8 @@ function Invoke-GitNet {
   $psi.UseShellExecute = $false
   # There is nobody to answer a credential prompt in a job; it would consume the whole bound.
   $psi.Environment['GIT_TERMINAL_PROMPT'] = '0'
+  # Removed from the CHILD only (ticket 63: a push must not inherit the commit step's hook switches); this process keeps them.
+  foreach ($n in @($UnsetEnv | Where-Object { $_ })) { [void]$psi.Environment.Remove($n) }
   $pr = [Diagnostics.Process]::Start($psi)
   $errTask = $pr.StandardError.ReadToEndAsync()
   $outTask = $pr.StandardOutput.ReadToEndAsync()
