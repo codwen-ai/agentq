@@ -172,6 +172,14 @@ if (Test-Path -LiteralPath $installerRepo) {
   Check 'the installer still reads the registration back' (($insRaw -match '/query\s+/tn\s+codai-stray-reaper') -and ($insRaw -match 'read-back'))
   # The nightly slot the sweeper is documented to run in (04:50) is a default, not incidental.
   Check 'the installer still defaults to 04:50' ($insRaw -match "Time\s*=\s*'04:50'")
+  # 2026-12-28: without --wait, hidden-run.vbs returns at once, so the task's IgnoreNew and its time limit never
+  # reach the reaper - one run walked pnpm junctions for 8.6 h. --wait makes the task own the run; PT2H bounds it.
+  Check 'the installer passes --wait to hidden-run.vbs (IgnoreNew and the limit reach the reaper)' ($insRaw -match 'wscript\.exe "\{0\}" --wait "\{1\}"')
+  Check 'the installer sets a 2-hour execution limit and IgnoreNew' (($insRaw -match "ExecutionTimeLimit\s*=\s*'PT2H'") -and ($insRaw -match "MultipleInstances\s*=\s*'IgnoreNew'"))
+  Check 'the installer reads the limit and --wait back' (($insRaw -match "-ne\s+'PT2H'") -and ($insRaw -match "-notmatch\s+'--wait'"))
+  # The task limit stops wscript, not the reaper it waits on, so the reaper's own run budget must end first.
+  $rb = [regex]::Match($raw, '\[int\]\$RunBudgetMin\s*=\s*(\d+)')
+  Check 'the reaper bounds its own run below the 2-hour task limit (RunBudgetMin < 120)' ($rb.Success -and [int]$rb.Groups[1].Value -gt 0 -and [int]$rb.Groups[1].Value -lt 120) "got: $($rb.Value)"
   if (Test-Path -LiteralPath $installerLive) {
     $hInsRepo = (Get-FileHash -LiteralPath $installerRepo -Algorithm SHA256).Hash
     $hInsLive = (Get-FileHash -LiteralPath $installerLive -Algorithm SHA256).Hash
@@ -196,10 +204,10 @@ Check 'the rotation gate is still two megabytes' (($lines | Where-Object { $_ -m
 # this sweeper. Behavioural, not textual: the real Remove-Junk is lifted out of the AST and run on a
 # hermetic temp tree with Save-AgentWork stubbed, so moving the archive call after Remove-Item,
 # dropping the fail-closed return, or forgetting the KEEP marker each turns a check red.
-$fnNames = @('Remove-Junk', 'Test-Blocked', 'Test-InUse')
+$fnNames = @('Remove-Junk', 'Test-Blocked', 'Test-InUse', 'Measure-TreeBytes')
 $fnText = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $fnNames -contains $n.Name }, $true) |
     ForEach-Object { $_.Extent.Text }) -join "`n"
-Check 'Remove-Junk, Test-Blocked and Test-InUse are all found' (([regex]::Matches($fnText, '(?m)^function ')).Count -eq 3)
+Check 'Remove-Junk, Test-Blocked, Test-InUse and Measure-TreeBytes are all found' (([regex]::Matches($fnText, '(?m)^function ')).Count -eq 4)
 $wa = Join-Path (Split-Path -Parent $Tool) 'work-archive.ps1'
 Check 'work-archive.ps1 sits next to the reaper (it is dot-sourced from $PSScriptRoot)' (Test-Path -LiteralPath $wa)
 Check 'the reaper loads the archive library from its own directory' ($raw -match [regex]::Escape(". (Join-Path `$PSScriptRoot 'work-archive.ps1') -Library"))
@@ -210,7 +218,7 @@ foreach ($loc in @(
 }
 Check 'the _orphans/_bundles pass archives first (-Archive)' (@($lines | Where-Object { $_ -match 'AddDays\(-3\) @\(\) \$_ -Archive' }).Count -eq 2)
 
-if ((([regex]::Matches($fnText, '(?m)^function ')).Count -eq 3) -and (Test-Path -LiteralPath $wa)) {
+if ((([regex]::Matches($fnText, '(?m)^function ')).Count -eq 4) -and (Test-Path -LiteralPath $wa)) {
   $tmpRoot = Join-Path ([IO.Path]::GetTempPath()) ("stray-reaper-arch-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
   New-Item -ItemType Directory -Path $tmpRoot | Out-Null
   try {
@@ -252,6 +260,90 @@ if ((([regex]::Matches($fnText, '(?m)^function ')).Count -eq 3) -and (Test-Path 
     $r = & $probe $fnText $wa (New-OldDir 'report') $true $true $true
     Check 'report mode archives nothing and deletes nothing' ($r.Exists -and $r.Saves -eq 0 -and ($r.Actions -match '^WOULD ARCHIVE\+DEL').Count -eq 1) "exists=$($r.Exists) $($r.Actions -join ' | ')"
   } finally { Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# --- (9) a size walk never follows a reparse point, and past its budget the size is UNKNOWN -------
+# 2026-12-28: the 04:50 run sized a scratch tree with EnumerateFiles('*', AllDirectories), which FOLLOWS pnpm
+# junctions in a Task Scheduler child: 4-5 M directory handles, ~1 core, 8.6 h and no 'done' line, until it was
+# killed. In an app-launched shell the same call throws 'untrusted mount point' at the first junction instead, and
+# the swallowed exception reported the tree as 0 MB. Behavioural, for both: the real Remove-Junk and its helpers run
+# in a CHILD pwsh (a walk that follows the cycle is a FAIL, not a hung suite) on temp trees that hold a junction
+# cycle and a junction into a bigger tree; the size must be exactly the tree's own files.
+Check 'the size walk is its own function (Measure-TreeBytes)' ($fnText -match '(?m)^function Measure-TreeBytes\b')
+$jRoot = Join-Path ([IO.Path]::GetTempPath()) ("stray-reaper-walk-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $jRoot | Out-Null
+$jLinks = New-Object System.Collections.Generic.List[string]
+try {
+  $big = Join-Path $jRoot 'big'
+  New-Item -ItemType Directory -Path $big | Out-Null
+  [IO.File]::WriteAllBytes((Join-Path $big 'h.bin'), [byte[]]::new(5MB))
+  # 3 x 1 MB of the tree's own files, a junction back to the tree's root (a cycle) and one to 5 MB outside it.
+  function New-JunctionTree([string]$name) {
+    $t = Join-Path $jRoot $name
+    New-Item -ItemType Directory -Path (Join-Path $t 'a-dir\sub'), (Join-Path $t 'z-real') -Force | Out-Null
+    foreach ($f in 'top.bin', 'a-dir\sub\f.bin', 'z-real\g.bin') { [IO.File]::WriteAllBytes((Join-Path $t $f), [byte[]]::new(1MB)) }
+    New-Item -ItemType Junction -Path (Join-Path $t 'a-dir\loop') -Target $t -ErrorAction Stop | Out-Null
+    $jLinks.Add((Join-Path $t 'a-dir\loop'))
+    New-Item -ItemType Junction -Path (Join-Path $t 'm-big') -Target $big -ErrorAction Stop | Out-Null
+    $jLinks.Add((Join-Path $t 'm-big'))
+    (Get-Item -LiteralPath $t).LastWriteTime = (Get-Date).AddDays(-10)
+    return $t
+  }
+  $jOk = $true
+  try { $treeReport = New-JunctionTree 'report'; $treeBudget = New-JunctionTree 'budget'; $treeApply = New-JunctionTree 'apply' }
+  catch { $jOk = $false; Write-Host "  note  junctions cannot be created here ($($_.Exception.Message)) - section (9) not run" -ForegroundColor DarkGray }
+  if ($jOk) {
+    $fnFile = Join-Path $jRoot 'fn.ps1'
+    [IO.File]::WriteAllText($fnFile, $fnText)
+    $child = Join-Path $jRoot 'child.ps1'
+    [IO.File]::WriteAllText($child, @'
+param([string]$FnFile, [string]$Tree, [long]$BudgetEntries, [switch]$Apply, [switch]$PastDeadline)
+$ErrorActionPreference = 'Continue'
+$script:actions = New-Object System.Collections.Generic.List[string]
+$script:notes = 0; $script:archived = 0; $script:freed = [long]0; $script:sizeUnknown = 0; $script:pastBudget = 0
+$script:archiveReady = $false; $script:archiveLoadError = 'stub'
+$Report = -not $Apply; $rxLiveCmd = $null; $rxLiveTempCmd = $null; $liveNames = @()
+if ($BudgetEntries -gt 0) { $script:SizeBudgetEntries = $BudgetEntries }
+if ($PastDeadline) { $script:RunDeadline = (Get-Date).AddMinutes(-1) }
+. ([ScriptBlock]::Create([IO.File]::ReadAllText($FnFile)))
+Remove-Junk $Tree (Get-Date).AddDays(-3) @() $null
+[pscustomobject]@{ Actions = @($script:actions); Exists = (Test-Path -LiteralPath $Tree); PastBudget = [int]$script:pastBudget } | ConvertTo-Json -Compress
+'@)
+    # The child's wall time includes a pwsh start (9.5-40 s on this host under load, 2026-11-21), so the only
+    # bound is a hang bound: a walk that follows the cycle never returns at all.
+    function Invoke-WalkChild([string]$tree, [long]$budget, [switch]$Apply, [switch]$PastDeadline) {
+      $tag = [guid]::NewGuid().ToString('N').Substring(0, 6)
+      $out = Join-Path $jRoot "out-$tag.txt"; $err = Join-Path $jRoot "err-$tag.txt"
+      $argv = @('-NoProfile', '-File', $child, '-FnFile', $fnFile, '-Tree', $tree, '-BudgetEntries', "$budget")
+      if ($Apply) { $argv += '-Apply' }
+      if ($PastDeadline) { $argv += '-PastDeadline' }
+      $p = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $argv -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+      if (-not $p.WaitForExit(300000)) {
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        return [pscustomobject]@{ Done = $false; Line = ''; Exists = $true; PastBudget = 0; Err = 'no result in 300 s - the walk did not return' }
+      }
+      $j = $null
+      try { $j = (Get-Content -LiteralPath $out -Raw) | ConvertFrom-Json } catch {}
+      if (-not $j) { return [pscustomobject]@{ Done = $true; Line = ''; Exists = $true; PastBudget = 0; Err = "no JSON: $(Get-Content -LiteralPath $err -Raw)" } }
+      [pscustomobject]@{ Done = $true; Line = (@($j.Actions) -join ' | '); Exists = [bool]$j.Exists; PastBudget = [int]$j.PastBudget; Err = '' }
+    }
+    $r = Invoke-WalkChild $treeReport 0
+    Check 'a size walk over a junction cycle returns' ($r.Done -and -not $r.Err) $r.Err
+    Check 'the size is exactly the tree''s own files: 3.0 MB, not 0 (a walk the junction aborted) nor 8+ (one that followed it)' ($r.Line -match '^WOULD\s+3[.,]0 MB\s') "got: $($r.Line)"
+    $r = Invoke-WalkChild $treeBudget 2
+    Check 'past the walk budget the size is UNKNOWN, never a partial number' (($r.Line -match '^WOULD\s+\? MB\s') -and ($r.Line -match 'size unknown')) "got: $($r.Line) $($r.Err)"
+    $r = Invoke-WalkChild $treeApply 0 -Apply
+    Check 'apply mode deletes the tree and counts its own 3.0 MB' ($r.Done -and -not $r.Exists -and ($r.Line -match '^DEL\s+3[.,]0 MB\s')) "got: $($r.Line) $($r.Err)"
+    Check 'apply mode never deletes through a junction: the 5 MB outside the tree is still there' (Test-Path -LiteralPath (Join-Path $big 'h.bin'))
+    # Task Scheduler's limit stops the process it started (wscript), not the reaper under it, so the reaper bounds
+    # its own run: past its deadline Remove-Junk touches nothing more, and the run counts what it left.
+    $r = Invoke-WalkChild (New-JunctionTree 'late') 0 -Apply -PastDeadline
+    Check 'past the run budget an entry is left untouched and counted' ($r.Done -and $r.Exists -and $r.PastBudget -eq 1 -and -not $r.Line) "got: exists=$($r.Exists) pastBudget=$($r.PastBudget) actions=$($r.Line) $($r.Err)"
+  }
+} finally {
+  # Remove the junctions as LINKS first, so the cleanup below never walks into them.
+  foreach ($jn in $jLinks) { try { if ([IO.Directory]::Exists($jn)) { [IO.Directory]::Delete($jn) } } catch {} }
+  Remove-Item -LiteralPath $jRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "stray-reaper: $script:Pass passed, $script:Fail failed" -ForegroundColor $(if ($script:Fail) { 'Red' } else { 'Green' })
