@@ -1,5 +1,5 @@
 {
-  "exportedAt": "2026-12-28T15:32:02.272Z",
+  "exportedAt": "2026-12-28T15:47:04.812Z",
   "plans": [
     {
       "goal": "kodwen-5: complete curriculum gaps (KB-28 synthetic-stem-sympy + SFT corpus v1), run SFT v1 on TPU, prepare kodwen-5-xxx adapter, land competitor research",
