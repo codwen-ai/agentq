@@ -158,12 +158,16 @@ ticket); agentq provides the verdict path. E: push phase p50 15 s -> < 3 s, max 
    host); hook shell processes 113/min (one node process per hook instead of sh pipelines); pwsh 60/min (agentq verbs
    become thin clients of the daemon, D7). The in-lock gate wrapper's 72 CPU-s p50 per run is its own ticket
    (target < 10 CPU-s: bundle, submit, poll at a long interval, judge on the runner).
-3. **Defender (2.2 cores avg, 3.2 max; owner decision).** (a) Preferred: a Dev Drive (ReFS) for `E:\gh\.wt`,
-   `E:\gh\.scratch` and the pnpm stores, with Defender's performance mode (asynchronous scanning; files are still
-   scanned). (b) Path exclusions for `E:\gh\.wt`, `E:\gh\.scratch`, `%USERPROFILE%\.codai`, `E:\.pnpm-store`,
-   `%LOCALAPPDATA%\pnpm\store`: no on-access scan in those trees, so anything written there is caught only by a
-   scheduled scan. (c) Process exclusions for git, node and pwsh: rejected, too broad. The 2.2 cores are the service's
-   own CPU; the synchronous scan time inside each process's file opens is extra and needs an admin
+3. **Defender (2.2 cores avg, 3.2 max): no change.** The owner's standing rule (program brief, HOST LOAD,
+   2026-12-27 ~00:45Z): "NO Defender exclusions or other host-protection changes to make tests faster." The default
+   is therefore no change to host protection; the host relief comes from this section's other levers (Normal priority
+   on the critical path with ordered admission, and the process churn). Listed for completeness only: (a) a Dev Drive
+   (ReFS) for `E:\gh\.wt`, `E:\gh\.scratch` and the pnpm stores with Defender's performance mode (asynchronous
+   scanning; files are still scanned) is also a host-protection change, so it exists only if the owner reopens the
+   rule; (b) path exclusions for `E:\gh\.wt`, `E:\gh\.scratch`, `%USERPROFILE%\.codai`, `E:\.pnpm-store`,
+   `%LOCALAPPDATA%\pnpm\store` (no on-access scan in those trees) are excluded by the rule; (c) process exclusions for
+   git, node and pwsh are excluded by the rule and too broad in any case. The 2.2 cores are the service's own CPU;
+   the synchronous scan time inside each process's file opens is extra and would need an admin
    `New-MpPerformanceRecording` to attribute.
 4. **Off the host vs. on it.** Off: every gate (codai land gates and pre-commit hooks already are), the verdict
    judgement (the runner), the predictor's gates. On, by necessity: git object and ref work for the merge and the
