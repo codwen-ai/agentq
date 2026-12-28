@@ -162,6 +162,33 @@ try {
   Check '3e a scalar the checkout made an array takes the checkout value (shape change propagates)' ($code -eq 0 -and ($gv -join ',') -eq ($sv -join ',') -and $o -match 'changed cloudWorkspaces\.vitals') "got=$($gv -join ',') || $o"
   Check '3e the shape change is in sync afterwards (a re-install changes nothing)' ((Install $Src @('-Check')) -match 'in sync')
 
+  # 3e2. the REVERSE shape (2026-12-28): the devcloud autoscaler's Add-ConfigMember appends each new pool member to the
+  # LIVE `cloudWorkspaces.<ws>`, so the live value became an ARRAY holding the checkout's scalar (["brivio","brivio-b1",
+  # "brivio-b2"] vs "brivio"). The shape branch took the checkout's scalar - dropping the members from placement - and the
+  # config-union guard (3g) therefore refused EVERY install. That live array is growth (as in 3c) and is kept; a live
+  # array WITHOUT the checkout's scalar is still a real change and still refused. Mutation: drop $liveGrew in
+  # Merge-ConfigMap and 3e2-a/3e2-b go red.
+  $ws2 = @($srcCfg['cloudWorkspaces'].Keys | Where-Object { $srcCfg['cloudWorkspaces'][$_] -is [string] }) | Select-Object -First 1
+  Check '3e2 the fixture: the checkout has a scalar cloudWorkspaces entry' ([bool]$ws2) "keys=$(@($srcCfg['cloudWorkspaces'].Keys) -join ',')"
+  $one = "$($srcCfg['cloudWorkspaces'][$ws2])"
+  $cw = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
+  $cw['cloudWorkspaces'][$ws2] = @($one, "$one-b1", "$one-b2")
+  [IO.File]::WriteAllText($cfgDst, ($cw | ConvertTo-Json -Depth 8))
+  $o = Install $Src @('-Check')
+  Check '3e2-a -Check: a live array the autoscaler grew from the checkout scalar is in sync (no CONFIG change)' ($code -eq 0 -and $o -match 'in sync' -and $o -notmatch 'CONFIG:') $o
+  $o = Install $Src @('-SkipTests')
+  $cw2 = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
+  Check '3e2-b an install with no accept is not refused and keeps the live members' ($code -eq 0 -and (@($cw2['cloudWorkspaces'][$ws2]) -join ',') -eq "$one,$one-b1,$one-b2") "got=$(@($cw2['cloudWorkspaces'][$ws2]) -join ',') || $o"
+  $cw2['cloudWorkspaces'][$ws2] = @('other-ws', 'other-ws-2')
+  [IO.File]::WriteAllText($cfgDst, ($cw2 | ConvertTo-Json -Depth 8))
+  $ctlSha = Sha $cfgDst
+  $o = Install $Src @('-SkipTests')
+  Check '3e2-c control: a live array WITHOUT the checkout scalar is still refused (exit 4), the live config untouched' ($code -eq 4 -and $o -match "cloudWorkspaces\.$([regex]::Escape($ws2))" -and (Sha $cfgDst) -eq $ctlSha) $o
+  $cw3 = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
+  $cw3['cloudWorkspaces'][$ws2] = $one
+  [IO.File]::WriteAllText($cfgDst, ($cw3 | ConvertTo-Json -Depth 8))
+  Check '3e2 the fixture is back in sync for the cases below' ((Install $Src @('-Check')) -match 'in sync')
+
   # 3f. an array of OBJECTS (2026-12-24): `cloudAutoscale.burstTargets` = [{project, zone, ...}] was the
   # first one, and the union compared its items by reference - a parsed map is a new instance on every read,
   # so every install re-appended all of them (3 -> 6 -> 9) and the config was never in sync. Items compare
