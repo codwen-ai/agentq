@@ -12,6 +12,10 @@ $bin = $PSScriptRoot
 $ensure = Join-Path $bin 'ensure-console-flash-catcher.ps1'
 $vbs = Join-Path $bin 'hidden-run.vbs'
 $pwsh = Join-Path $PSHOME 'pwsh.exe'
+# Under Windows PowerShell $PSHOME holds no pwsh.exe; a task registered with a path that does not exist
+# fails at every fire (hidden-run.vbs: 'The system cannot find the file specified', 2026-12-16..19).
+if (-not (Test-Path -LiteralPath $pwsh)) { $pwsh = "$((Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source)" }
+if (-not $pwsh -or -not (Test-Path -LiteralPath $pwsh)) { throw "pwsh.exe not found (PSHOME=$PSHOME) - refusing to register a task that could never start" }
 if (-not (Test-Path $ensure)) { throw "missing $ensure" }
 if (-not (Test-Path $vbs)) { throw "missing $vbs (the hidden runner, mapped by install.ps1)" }
 if ($EveryMinutes -lt 1 -or $EveryMinutes -gt 1439) { throw 'EveryMinutes must be 1..1439 (schtasks /SC MINUTE cap)' }

@@ -55,6 +55,22 @@
 # desktop whose heap is SharedSection=1024,20480,768 (20 MB default), and every console app's
 # USER32 init draws from it. A cluster of these events at console counts far above baseline is
 # the desktop-heap signature; flat counts point at the fixed-base msys runtime instead.
+# v8 (2026-12-29): DEAD CONSOLES, not desktop heap. Measured through the read-only heap view every GUI
+# process maps (DesktopHeap below): the interactive heap (SharedSection raised to 65536 on 12-28) held 1.5 MB
+# committed with ~530 processes, and 40 extra hidden consoles added 20 KB (~0.5 KB each) - the v7 signature
+# and that raise chased the wrong resource (the 12-28 afternoon still logged 51 popups on the bigger heap).
+# What the logs show instead is a console HOST dying under live clients: a land gate (12-16 19:10) and a
+# pre-push gate (12-17 00:40) logged `"No process is on the other end of the pipe." 0xE9 ... console window
+# title`, every later suite on that console exited -1073741502 in 0-1 s, and agentq lease records carry
+# `Program 'git.exe' failed to run: ... 0xE9`. A child that inherits a dead console fails kernelbase's
+# console connect -> STATUS_DLL_INIT_FAILED (cmd.exe, a top failer, loads no user32 at all). The parents that
+# kept failing were ORPHANS (gcloud python 70696: `cmd /c ver` x3 in 30 s; a ProxyCommand sh.exe; the mutagen
+# daemon). Whether a failure shows the box follows the parent's error mode, which children inherit: a
+# node-spawned agent pwsh runs 0x8003 and its children fail SILENTLY (the gate suites above), while
+# wscript/hidden-run task trees, Go daemons and the app's own git run the default mode and get the dialog.
+# So each sample records deskKB/heapKB (real heap use) and deadCon, every console client found on a dead or
+# recycled host is logged ONCE as kind=DEADCONSOLE (command line + parent chain), and APPERROR candidates
+# carry host/hostOk (and pHost/pHostOk for the parent).
 param(
     [int]$PollSec = 2,
     [int]$SweepSec = 1,
@@ -178,6 +194,69 @@ public static class FlashCatcher {
         }, IntPtr.Zero);
         return f;
     }
+    // v8 (2026-12-29): the console host of a process (ProcessConsoleHostProcess = 49; the low two bits are
+    // flags). 0 = no console (DETACHED_PROCESS), -1 = not readable. The kernel never clears it, so a host
+    // that died leaves its clients pointing at a dead (or recycled) pid - the dead-console state.
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int cls, out IntPtr val, int len, out int ret);
+    public static long ConsoleHostPid(int pid) {
+        IntPtr h = OpenProcess(0x1000, false, pid);
+        if (h == IntPtr.Zero) return -1;
+        try { IntPtr v; int r; if (NtQueryInformationProcess(h, 49, out v, IntPtr.Size, out r) != 0) return -1; return v.ToInt64() & ~3L; }
+        finally { CloseHandle(h); }
+    }
+    // Console clients whose host is gone: { pid, hostPid } per process. Only the named console programs are
+    // judged - for a GUI process the same field holds its creator's pid, which proves nothing. A recycled
+    // host pid is caught by start time: a live host never starts long after a client that uses it.
+    public static List<long[]> DeadConsoles(string[] names) {
+        var want = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+        var procs = System.Diagnostics.Process.GetProcesses();
+        var byId = new Dictionary<int, System.Diagnostics.Process>();
+        foreach (var p in procs) byId[p.Id] = p;
+        var res = new List<long[]>();
+        foreach (var p in procs) {
+            string n; try { n = p.ProcessName + ".exe"; } catch { continue; }
+            if (!want.Contains(n)) continue;
+            long host = ConsoleHostPid(p.Id);
+            if (host <= 0) continue;
+            bool ok = false;
+            System.Diagnostics.Process hp;
+            if (byId.TryGetValue((int)host, out hp)) {
+                string hn = ""; try { hn = hp.ProcessName.ToLowerInvariant(); } catch { }
+                if (hn == "conhost" || hn == "openconsole" || hn == "windowsterminal") {
+                    try { ok = hp.StartTime <= p.StartTime.AddSeconds(120); } catch { ok = true; }
+                }
+            }
+            if (!ok) { bool alive = false; try { alive = !p.HasExited; } catch { alive = true; } if (alive) res.Add(new long[] { p.Id, host }); }
+        }
+        return res;
+    }
+    // Committed KB of this process's view of its desktop heap ({ committedKB, heapKB }; committedKB -1 when the
+    // view is not found). Every GUI-connected process maps the WHOLE heap read-only and the commit state is the
+    // section's, so this reads the interactive desktop's real usage with no kernel debugger.
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MBI { public IntPtr BaseAddress; public IntPtr AllocationBase; public uint AllocationProtect; public ushort PartitionId; public IntPtr RegionSize; public uint State; public uint Protect; public uint Type; }
+    [DllImport("kernel32.dll")] static extern IntPtr VirtualQuery(IntPtr addr, out MBI mbi, IntPtr len);
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint tid);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll", SetLastError=true)] static extern bool GetUserObjectInformationW(IntPtr h, int idx, out uint val, uint len, out uint need);
+    public static long[] DesktopHeap() {
+        uint heapKB = 0, need;
+        if (!GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), 5, out heapKB, 4, out need) || heapKB == 0) return new long[] { -1, 0 };
+        long lo = (long)heapKB * 1024, hi = lo + 65536;
+        var groups = new Dictionary<long, long[]>();
+        long a = 0; MBI m;
+        while (VirtualQuery(new IntPtr(a), out m, (IntPtr)Marshal.SizeOf(typeof(MBI))) != IntPtr.Zero) {
+            long sz = m.RegionSize.ToInt64(); if (sz <= 0) break;
+            if (m.Type == 0x40000 && m.AllocationProtect == 0x02) {
+                long b = m.AllocationBase.ToInt64(); long[] e;
+                if (!groups.TryGetValue(b, out e)) { e = new long[2]; groups[b] = e; }
+                e[0] += sz; if (m.State == 0x1000) e[1] += sz;
+            }
+            a = m.BaseAddress.ToInt64() + sz;
+        }
+        foreach (var e in groups.Values) if (e[0] >= lo && e[0] <= hi) return new long[] { e[1] / 1024, heapKB };
+        return new long[] { -1, heapKB };
+    }
 }
 '@
 if (-not ('FlashCatcher' -as [type])) { Add-Type -TypeDefinition $cs -Language CSharp | Out-Null }
@@ -195,6 +274,35 @@ function Test-AppErrorTitle([string]$t) { return ($t -match ' - (Application|Sys
 
 $consoleNames = 'pwsh.exe','powershell.exe','cmd.exe','node.exe','conhost.exe','OpenConsole.exe','WindowsTerminal.exe','wscript.exe','cscript.exe','python.exe','pythonw.exe','python3.exe','py.exe','git.exe','bash.exe','wsl.exe','WerFault.exe'
 $hosts = 'WindowsTerminal.exe','OpenConsole.exe','conhost.exe'
+# v8: console programs judged by the dead-console probe (GUI programs are excluded - see DeadConsoles)
+$deadConNames = [string[]]@('pwsh.exe','powershell.exe','cmd.exe','node.exe','python.exe','python3.exe','py.exe','git.exe','ssh.exe','sh.exe','bash.exe','mutagen.exe','turbo.exe','pnpm.exe','cargo.exe','go.exe','plink.exe','uv.exe','deno.exe','bun.exe')
+$script:deadSeen = @{}
+function Get-ChainText($map, [int]$x) {
+    $o = @()
+    for ($i = 0; $i -lt 8 -and $x -gt 0 -and $map.ContainsKey($x); $i++) {
+        $q = $map[$x]
+        $c = "$($q.CommandLine)"; if ($c.Length -gt 140) { $c = $c.Substring(0, 140) }
+        $o += ("$($q.Name):$($q.ProcessId)[" + $c + "]")
+        $x = [int]$q.ParentProcessId
+    }
+    return ($o -join ' <- ')
+}
+# v8: every console client whose host is dead/recycled is logged ONCE (one CIM snapshot, only when there is a
+# new one) - these are the processes whose next child fails with 0xc0000142.
+function Write-DeadConsoles($dead) {
+    if ($script:deadSeen.Count -gt 5000) { $script:deadSeen.Clear() }
+    $new = @($dead | Where-Object { -not $script:deadSeen.ContainsKey("$($_[0])|$($_[1])") } | Select-Object -First 20)
+    if ($new.Count -eq 0) { return }
+    $map = @{}
+    try { foreach ($p in (Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) { $map[[int]$p.ProcessId] = $p } } catch { }
+    foreach ($d in $new) {
+        $script:deadSeen["$($d[0])|$($d[1])"] = $true
+        $q = $map[[int]$d[0]]
+        $c = if ($q) { "$($q.CommandLine)" } else { '' }; if ($c.Length -gt 220) { $c = $c.Substring(0, 220) }
+        J ([ordered]@{ ts=(Get-Date -Format o); kind='DEADCONSOLE'; pid=[int]$d[0]; name=$(if ($q) { "$($q.Name)" } else { '' }); host=[int]$d[1]
+            created=$(if ($q -and $q.CreationDate) { $q.CreationDate.ToString('o') } else { '' }); cmd=$c; chain=(Get-ChainText $map ([int]$d[0])) })
+    }
+}
 $pausePath = Join-Path $PSScriptRoot 'console-hide.pause'
 
 $ring = New-Object System.Collections.Generic.List[object]
@@ -207,7 +315,7 @@ $script:lastRes = $null
 $lastSample = (Get-Date)
 
 [FlashCatcher]::Install() | Out-Null
-J ([ordered]@{ ts=(Get-Date -Format o); kind='start'; ver=7; pid=$PID; pollSec=$PollSec; sweepSec=$SweepSec; nearSec=$NearSec; hide=$(if ($NoHide) { 'off' } elseif (Test-Path $pausePath) { 'paused' } else { 'on' }) })
+J ([ordered]@{ ts=(Get-Date -Format o); kind='start'; ver=8; pid=$PID; pollSec=$PollSec; sweepSec=$SweepSec; nearSec=$NearSec; hide=$(if ($NoHide) { 'off' } elseif (Test-Path $pausePath) { 'paused' } else { 'on' }) })
 
 # Heartbeat: the ensure script (scheduled every 15 min) decides on THIS file's freshness instead of
 # scanning process command lines - a scan cannot tell this script from its own ensure/job wrappers,
@@ -306,11 +414,24 @@ function Invoke-FlashBatch($items) {
                 }
                 if ($exe) {
                     $cutC = (Get-Date).AddSeconds(-15)
+                    # v8: each candidate and its parent carry their console host and whether it is alive -
+                    # a child that inherited a dead console is what fails in kernelbase with 0xc0000142.
+                    $hostState = {
+                        param([int]$x)
+                        # only console programs are judged: for a GUI process the field holds its creator's pid
+                        if (-not $map.ContainsKey($x) -or ("$($map[$x].Name)" -notin $deadConNames)) { return @($null, $null) }
+                        $hp = [long]-1
+                        try { $hp = [FlashCatcher]::ConsoleHostPid($x) } catch { }
+                        $ok = ($hp -eq 0) -or ($hp -gt 0 -and $map.ContainsKey([int]$hp) -and ("$($map[[int]$hp].Name)" -in 'conhost.exe','OpenConsole.exe','WindowsTerminal.exe'))
+                        return @($hp, $ok)
+                    }
                     $cands = @(foreach ($p in $map.Values) {
                         if ("$($p.Name)" -ne $exe) { continue }
                         if ($p.CreationDate -lt $cutC) { continue }
                         $cmd = "$($p.CommandLine)"; if ($cmd.Length -gt 220) { $cmd = $cmd.Substring(0, 220) }
-                        [ordered]@{ pid = $p.ProcessId; ppid = $p.ParentProcessId; cmd = $cmd; chain = (& $chainOf ([int]$p.ProcessId)) }
+                        $hs = & $hostState ([int]$p.ProcessId)
+                        $phs = & $hostState ([int]$p.ParentProcessId)
+                        [ordered]@{ pid = $p.ProcessId; ppid = $p.ParentProcessId; cmd = $cmd; chain = (& $chainOf ([int]$p.ProcessId)); host = $hs[0]; hostOk = $hs[1]; pHost = $phs[0]; pHostOk = $phs[1] }
                     })
                 }
                 $cutR = (Get-Date).AddSeconds(-3)
@@ -512,8 +633,12 @@ try {
                 $threads = 0; $handles = 0
                 foreach ($p in $procs) { $threads += $p.Threads.Count; $handles += $p.Handles }
                 $so = [FlashCatcher]::SessionObjects()
-                $script:lastRes = [ordered]@{ ts = (Get-Date -Format o); procs = $procs.Count; threads = $threads; handles = $handles; user = $so[0]; gdi = $so[1]; inaccessible = ($procs.Count - $so[2]) }
-                J ([ordered]@{ kind='sample'; procs=$script:lastRes.procs; threads=$script:lastRes.threads; handles=$script:lastRes.handles; user=$script:lastRes.user; gdi=$script:lastRes.gdi })
+                # v8: the desktop heap's REAL use and the dead-console count (see header)
+                $dh = @(-1, 0); try { $dh = [FlashCatcher]::DesktopHeap() } catch { }
+                $dead = @(); try { $dead = @([FlashCatcher]::DeadConsoles($deadConNames)) } catch { }
+                $script:lastRes = [ordered]@{ ts = (Get-Date -Format o); procs = $procs.Count; threads = $threads; handles = $handles; user = $so[0]; gdi = $so[1]; inaccessible = ($procs.Count - $so[2]); deskKB = $dh[0]; heapKB = $dh[1]; deadCon = $dead.Count }
+                J ([ordered]@{ kind='sample'; procs=$script:lastRes.procs; threads=$script:lastRes.threads; handles=$script:lastRes.handles; user=$script:lastRes.user; gdi=$script:lastRes.gdi; deskKB=$dh[0]; heapKB=$dh[1]; deadCon=$dead.Count })
+                if ($dead.Count -gt 0) { Write-DeadConsoles $dead }
             } catch { }
         }
         [System.Threading.Monitor]::Enter([FlashCatcher]::L)

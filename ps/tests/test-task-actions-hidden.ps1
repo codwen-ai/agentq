@@ -83,4 +83,35 @@ foreach ($rel in 'ps\bin\track-tasks-mirror.ps1', 'ps\bin\agentq-sync.ps1') {
   }
 }
 
+# --- the launcher itself: a launch failure is an exit code + a log line, never the modal WSH dialog ----------
+# 2026-12-16..19: tasks registered with a mangled pwsh path made wscript pop "The system cannot find the file
+# specified" (hidden-run.vbs line 30) and stay alive under it, so the --wait task read as running and IgnoreNew
+# skipped every later tick. Run a COPY (the log lands beside the script) under cscript //B, which can never
+# block even if the handling regresses.
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
+if (-not $isWinHost) { Write-Host 'SKIP launcher behaviour: not Windows (no Windows Script Host)' }
+else {
+  $tmp = Join-Path ([IO.Path]::GetTempPath()) ('aq-hidden-run-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+  New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+  try {
+    $vbs = Join-Path $tmp 'hidden-run.vbs'
+    Copy-Item -LiteralPath (Join-Path $repo 'ps\bin\hidden-run.vbs') -Destination $vbs
+    function Invoke-Launcher([string[]]$launcherArgs) {
+      $p = Start-Process -FilePath 'cscript.exe' -ArgumentList (@('//B', '//NoLogo', "`"$vbs`"") + $launcherArgs) -NoNewWindow -PassThru
+      if (-not $p.WaitForExit(30000)) { try { $p.Kill() } catch { }; return 'timeout' }
+      $p.ExitCode
+    }
+    $missing = '"' + (Join-Path $tmp 'no such dir\missing.exe') + '"'
+    $rcWait = Invoke-Launcher @('--wait', $missing, '-x')
+    Check 'launcher: a missing exe under --wait exits 0x80070002 (no dialog)' ($rcWait -eq -2147024894) "rc=$rcWait"
+    $rcNoWait = Invoke-Launcher @($missing)
+    Check 'launcher: a missing exe without --wait exits 0x80070002 too' ($rcNoWait -eq -2147024894) "rc=$rcNoWait"
+    $log = Join-Path $tmp 'hidden-run.log'
+    $logText = if (Test-Path -LiteralPath $log) { [IO.File]::ReadAllText($log) } else { '' }
+    Check 'launcher: the failure is logged beside the script with the command line' (($logText -match 'launch-failed 0x80070002') -and ($logText -match [regex]::Escape('missing.exe'))) $logText
+    $rcChild = Invoke-Launcher @('--wait', 'cmd.exe', '/c', 'exit', '7')
+    Check 'launcher: --wait still returns the child exit code' ($rcChild -eq 7) "rc=$rcChild"
+  } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 if ($fails) { Write-Host "$fails FAILED"; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

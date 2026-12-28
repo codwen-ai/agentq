@@ -86,4 +86,42 @@ Check 'the catcher never dismisses a dialog (no Dismiss call)' ($catSrc -notmatc
 Check 'the catcher samples session resources (SessionObjects)' ($catSrc -match 'SessionObjects') ''
 Check 'the catcher counts console windows at each event (CountConsoles)' ($catSrc -match 'CountConsoles') ''
 
+# 6. v8 dead-console probe, BEHAVIOURAL (2026-12-29): the catcher's own C# is compiled under another name and run
+# against a console host this suite creates and kills - never a host another process owns. A client survives its
+# host's death (measured), and DeadConsoles must name it; a live client must not be named.
+Check 'dead-console records are written (kind=DEADCONSOLE)' ($catSrc -match "kind='DEADCONSOLE'") ''
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
+if (-not $isWinHost) { Write-Host 'SKIP dead-console probe: not Windows' }
+else {
+  $csSrc = [regex]::Match($catSrc, "(?s)\`$cs = @'\r?\n(.*?)\r?\n'@").Groups[1].Value
+  $probeType = 'FlashCatcherT' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+  Add-Type -TypeDefinition $csSrc.Replace('public static class FlashCatcher', "public static class $probeType") -Language CSharp
+  $F = $probeType -as [type]
+  $dh = $F::DesktopHeap()
+  if ($dh[1] -le 0) { Write-Host 'SKIP desktop heap: this process has no desktop' }
+  else { Check 'DesktopHeap reads a committed size inside the configured heap' ($dh[0] -gt 0 -and $dh[0] -le $dh[1]) "committed=$($dh[0]) heap=$($dh[1])" }
+  $names = [string[]]@('pwsh.exe')
+  Check 'a live console client is not reported dead' (@($F::DeadConsoles($names) | Where-Object { $_[0] -eq $PID }).Count -eq 0) ''
+  $victim = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 60' -WindowStyle Hidden -PassThru
+  try {
+    $vh = 0; $vhp = $null
+    for ($i = 0; $i -lt 20 -and -not $vhp; $i++) {
+      Start-Sleep -Milliseconds 500
+      $vh = $F::ConsoleHostPid($victim.Id)
+      if ($vh -gt 0) { $vhp = Get-CimInstance Win32_Process -Filter "ProcessId=$vh" -ErrorAction SilentlyContinue }
+    }
+    # only a host created FOR the victim (its child) is ever killed
+    if (-not $vhp -or $vhp.Name -notin 'conhost.exe', 'OpenConsole.exe' -or [int]$vhp.ParentProcessId -ne $victim.Id) {
+      Write-Host "SKIP dead-console probe: the victim's console host is not its own (host=$vh $($vhp.Name))"
+    } else {
+      Check 'the victim is not dead before its host is killed' (@($F::DeadConsoles($names) | Where-Object { $_[0] -eq $victim.Id }).Count -eq 0) ''
+      Stop-Process -Id $vh -Force
+      $hit = $false
+      for ($i = 0; $i -lt 10 -and -not $hit; $i++) { Start-Sleep -Milliseconds 300; $hit = @($F::DeadConsoles($names) | Where-Object { $_[0] -eq $victim.Id -and $_[1] -eq $vh }).Count -eq 1 }
+      Check 'a client whose console host was killed stays alive' (-not $victim.HasExited) ''
+      Check 'DeadConsoles names that client and its dead host' $hit "victim=$($victim.Id) host=$vh"
+    }
+  } finally { Stop-Process -Id $victim.Id -Force -ErrorAction SilentlyContinue }
+}
+
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

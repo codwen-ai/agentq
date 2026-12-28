@@ -13,6 +13,10 @@ $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $vbs = Join-Path $bin 'hidden-run.vbs'
 $pwsh = Join-Path $PSHOME 'pwsh.exe'
+# Under Windows PowerShell $PSHOME holds no pwsh.exe; a task registered with a path that does not exist
+# fails at every fire (hidden-run.vbs: 'The system cannot find the file specified', 2026-12-16..19).
+if (-not (Test-Path -LiteralPath $pwsh)) { $pwsh = "$((Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source)" }
+if (-not $pwsh -or -not (Test-Path -LiteralPath $pwsh)) { throw "pwsh.exe not found (PSHOME=$PSHOME) - refusing to register a task that could never start" }
 if (-not (Test-Path -LiteralPath $vbs)) { throw "missing $vbs (the hidden runner, mapped by install.ps1)" }
 
 function Register-Hidden([string]$Name, [string]$Schedule, [string]$Script, [string[]]$Extra) {

@@ -6,6 +6,29 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **The modal dialogs agents raised on the owner's screen: `hidden-run.vbs`'s WSH error, `gcloud ssh`'s PuTTY error,
+  and the evidence for the `0xc0000142` boxes (2026-12-29).**
+  - Symptom: `Windows Script Host ... hidden-run.vbs Line 30 ... The system cannot find the file specified`,
+    `PuTTY Command Line Error: unknown option '-oExitOnForwardFailure=yes'`, and
+    `git.exe`/`ssh.exe`/`cmd.exe`/`python.exe - Application Error (0xc0000142)` (237 in 4 days), each modal and
+    each holding its process until someone clicks OK.
+  - Cause: (1) task actions registered with a pwsh path that does not exist (`...\7\..\pwsh.exe`,
+    `" ...\pwsh.exe "`, 12-16..19) made `WshShell.Run` raise; wscript showed it modally and stayed alive, so a
+    `--wait` task read as running and IgnoreNew skipped every later tick. (2) On Windows `gcloud compute ssh` and
+    `gcloud compute tpus tpu-vm ssh` always run the SDK's bundled PuTTY (PATH is never consulted), which rejects
+    OpenSSH `-o` flags and, with no `--command`, is the GUI putty.exe. (3) `0xc0000142` is not desktop heap: the
+    heap view every GUI process maps shows 1.5 MB of 64 MB committed and ~0.5 KB per console. Gate logs instead
+    show a console host dying under live clients (`0xE9 ... No process is on the other end of the pipe`), after
+    which every child spawned onto that console fails in kernelbase; the repeat failers were orphans.
+  - Fix: `hidden-run.vbs` turns a launch failure into a `hidden-run.log` line plus the error as its exit code
+    (`0x80070002`), never a dialog. The three pwsh-task registrars refuse a pwsh path that does not exist. The
+    guard hard-blocks, on Windows, a gcloud ssh with an OpenSSH `-o` flag or a `-N` tunnel without `--command`,
+    also inside a `-File` script it is asked to run, and names `start-iap-tunnel` + Windows OpenSSH instead. The
+    console-flash catcher (v8) samples the real heap use (`deskKB`) and dead-console clients (`deadCon`), logs each
+    such client once as `DEADCONSOLE` with its parent chain, and its APPERROR candidates carry console-host
+    liveness. Suites: `task actions hidden` (launcher behaviour), `guard` (7 cases + a mutation),
+    `console flash catcher` (a dead-console probe against a host it kills itself).
+
 - **An agentq install no longer overwrites the Stop-hook files codai owns: one writer per installed file (2026-12-27,
   P0, coordinator 56d6cfca + WS10 95ea3469, ADR 0036).**
   - Symptom: the hotfix install at 13:45:59Z replaced the live `hooks\no-permission-stop.ps1`,

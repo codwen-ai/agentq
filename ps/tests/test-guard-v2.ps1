@@ -87,6 +87,24 @@ $cases = [ordered]@{
   'encoded command hidden allowed'     = @{ cmd = ('pwsh -NoProfile -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Start-Process pwsh x -WindowStyle Hidden'))); block = $false; rule = '' }
   'encoded command bad base64 allowed' = @{ cmd = 'pwsh -NoProfile -EncodedCommand not-base64-at-all'; block = $false; rule = '' }
 }
+# gcloud ssh on Windows is the SDK's PuTTY (2026-12-29): OpenSSH -o flags or a -N tunnel pop a modal PuTTY dialog.
+# Windows only - elsewhere gcloud runs OpenSSH and those flags are valid. The command word is built by
+# concatenation so this file never holds a matchable call (the rule also reads a `-File <script>` it is asked to run).
+$isWinT = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
+if ($isWinT) {
+  $gc = 'g' + 'cloud'
+  $tunPs1 = Join-Path $fx 'tun.ps1'
+  Set-Content -LiteralPath $tunPs1 -Value ("'y' | & $gc compute tpus tpu-vm ssh n --zone z --quiet ``" + "`n" + "    '--ssh-flag=-N' '--ssh-flag=-oExitOnForwardFailure=yes'")
+  $docPs1 = Join-Path $fx 'doc.ps1'
+  Set-Content -LiteralPath $docPs1 -Value ("# never: $gc compute ssh vm --ssh-flag=-oX=y`n& $gc compute start-iap-tunnel vm 22 --local-host-port=localhost:2222")
+  $cases['gcloud ssh with an OpenSSH -o flag blocked'] = @{ cmd = "$gc compute ssh vm --zone z --tunnel-through-iap --ssh-flag=-N --ssh-flag=-oExitOnForwardFailure=yes"; block = $true; rule = 'gcloud-ssh-putty' }
+  $cases['gcloud ssh -N tunnel (GUI putty) blocked'] = @{ cmd = "$gc compute ssh vm --ssh-flag=-N --ssh-flag=`"-L 8080:localhost:8080`""; block = $true; rule = 'gcloud-ssh-putty' }
+  $cases['gcloud tpu-vm ssh inside a -File script blocked'] = @{ cmd = "pwsh -NoProfile -File `"$tunPs1`""; block = $true; rule = 'gcloud-ssh-putty' }
+  $cases['gcloud ssh --command allowed'] = @{ cmd = "$gc compute ssh vm --zone z --command `"uname -a`""; block = $false; rule = '' }
+  $cases['gcloud start-iap-tunnel allowed'] = @{ cmd = "$gc compute start-iap-tunnel vm 22 --local-host-port=localhost:2222 --zone z"; block = $false; rule = '' }
+  $cases['OpenSSH with -o allowed'] = @{ cmd = '& "C:\Windows\System32\OpenSSH\ssh.exe" -N -o ExitOnForwardFailure=yes -L 1:localhost:2 u@127.0.0.1'; block = $false; rule = '' }
+  $cases['a -File script that only documents the pattern allowed'] = @{ cmd = "pwsh -NoProfile -File `"$docPs1`""; block = $false; rule = '' }
+}
 foreach ($k in $cases.Keys) {
   $c = $cases[$k]
   if ($c.flag) { Check "guard: $k (warning, allowed)" (Flags $Guard $c.cmd) $c.cmd }
@@ -249,6 +267,7 @@ $mutations = [ordered]@{
   'wmic-hide'      = @('if ($wmicM.Success) {', 'if ($false) {')
   'nested-hide'    = @('if ($ncM.Success) {', 'if ($false) {')
 }
+if ($isWinT) { $mutations['gcloud-ssh-putty'] = @('if (Test-GcloudSshPutty $gsBody) {', 'if ($false) {') }
 foreach ($m in $mutations.Keys) {
   $from, $to = $mutations[$m]
   $n = ([regex]::Matches($src, [regex]::Escape($from))).Count

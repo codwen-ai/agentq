@@ -1336,6 +1336,50 @@ if ($cmd -and $env:CONSOLE_WINDOW_ALLOW -ne '1') {
   }
 }
 
+# ---- gcloud ssh on Windows ALWAYS runs the Cloud SDK's bundled PuTTY (2026-12-29, owner screenshots) -----------
+# googlecloudsdk/command_lib/util/ssh/ssh.py Environment.Current(): on Windows the suite is PUTTY and the binaries
+# come from the SDK's own bin\sdk folder - PATH is never consulted, so prepending OpenSSH to PATH changes nothing
+# (the incident script believed it did). PuTTY rejects every OpenSSH `-o` option, and with no --command gcloud
+# starts the GUI putty.exe, which reports it as a MODAL "PuTTY Command Line Error: unknown option
+# '-oExitOnForwardFailure=yes'" (caught 2026-12-29 00:14-00:18, three tries of one tunnel script) and asks host
+# keys in GUI prompts; a `-N` tunnel with no --command is that same GUI window. plink (the --command form)
+# crashed 115 times in 30 days (WER). The `-File <script>.ps1` a command runs is read too: the incident was a
+# script started with `cmd /c start ... pwsh -File tun8091.ps1`.
+function Test-GcloudSshPutty([string]$text) {
+  # Statement position only: a `gcloud` right after a quote or `=` is a string (a test case, a message), not a call.
+  foreach ($gm in [regex]::Matches($text, '(?im)(?<![\w''"=.`-])gcloud(?:\.cmd)?["'']?\s+(?:(?:alpha|beta)\s+)?(?:compute\s+(?:tpus\s+(?:tpu-vm\s+)?)?ssh|cloud-shell\s+ssh)\b[^\r\n]{0,2000}')) {
+    $seg = $gm.Value
+    if ($seg -match '(?i)--ssh-flag(?:=|\s+)["'']?\s*-o') { return $true }
+    if (($seg -match '(?i)--ssh-flag(?:=|\s+)["'']?\s*-N\b') -and ($seg -notmatch '(?i)--command\b')) { return $true }
+  }
+  $false
+}
+$isWinGuard = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
+if ($cmd -and $isWinGuard -and $cmd -match '(?i)gcloud|-File\s') {
+  $gsText = ($cmd -replace '`\s*[\r\n]+', ' ')
+  $gsBodies = @($gsText)
+  foreach ($fm in @([regex]::Matches($gsText, '(?i)-File\s+(?:"([^"]+\.ps1)"|''([^'']+\.ps1)''|(\S+\.ps1))') | Select-Object -First 3)) {
+    $gsPath = "$($fm.Groups[1].Value)$($fm.Groups[2].Value)$($fm.Groups[3].Value)"
+    try {
+      if ((Test-Path -LiteralPath $gsPath -PathType Leaf) -and (Get-Item -LiteralPath $gsPath).Length -le 262144) {
+        # comment lines out first (a script may DOCUMENT the anti-pattern), then join backtick continuations
+        $gsBodies += ((([IO.File]::ReadAllText($gsPath) -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n") -replace '`\s*[\r\n]+', ' '
+      }
+    } catch { }
+  }
+  foreach ($gsBody in $gsBodies) {
+    if (Test-GcloudSshPutty $gsBody) {
+      [Console]::Error.WriteLine('BLOCKED by guard-command hook: on Windows `gcloud compute ssh` / `gcloud compute tpus tpu-vm ssh` ALWAYS runs the Cloud SDK''s bundled PuTTY (from its own bin\sdk folder - PATH is never consulted). PuTTY rejects OpenSSH -o options, and without --command gcloud opens the GUI putty.exe, which pops a MODAL "PuTTY Command Line Error" (or a GUI host-key prompt) over every app.')
+      [Console]::Error.WriteLine('Tunnel: IAP forwarder + Windows OpenSSH (E:\gh\vmui\infra\devcloud\mac\mac-gce.ps1 does exactly this):')
+      [Console]::Error.WriteLine('  gcloud compute start-iap-tunnel <vm> 22 --local-host-port=localhost:<p> --zone <z> --project <proj>    (hidden: job-start.ps1)')
+      [Console]::Error.WriteLine('  & "$env:WINDIR\System32\OpenSSH\ssh.exe" -N -p <p> -i "$HOME\.ssh\google_compute_engine" -o ExitOnForwardFailure=yes -L <l>:localhost:<r> <user>@127.0.0.1')
+      [Console]::Error.WriteLine('A VM port with no ssh at all: gcloud compute start-iap-tunnel <vm> <remotePort> --local-host-port=localhost:<localPort>. A TPU VM: OpenSSH straight to its IP with the same -i key. Host keys: gcloud''s own --strict-host-key-checking flag, never --ssh-flag=-o...')
+      Signal-Blocked 'gcloud ssh runs PuTTY on Windows'
+      Deny-Exit -HardBlock -HardBlockNote 'gcloud ssh on Windows is PuTTY: OpenSSH -o flags / a -N tunnel pop a modal PuTTY dialog - use start-iap-tunnel + OpenSSH'
+    }
+  }
+}
+
 # pattern -> why it is blocked. Every git rule starts with $script:GitPreG (ADR 0020 D1: git's global options).
 $blocked = [ordered]@{
   # Shared clone: sweeps other agents' uncommitted work into your commit.

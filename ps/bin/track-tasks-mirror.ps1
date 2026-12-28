@@ -72,9 +72,13 @@ if ($Register -or $Unregister) {
     # shared-clone-janitor use. -WorkingDirectory pins the repo root so `agentq commit` resolves
     # `.agentq/state.json` against THIS checkout, not the task's default CWD (%SystemRoot%\System32).
     $hidden = @((Join-Path $PSScriptRoot 'hidden-run.vbs'), 'E:\gh\vmui\scripts\hidden-run.vbs') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    # Under Windows PowerShell $PSHOME holds no pwsh.exe: refuse a path that could never start.
+    $pwshExe = Join-Path $PSHOME 'pwsh.exe'
+    if (-not (Test-Path -LiteralPath $pwshExe)) { $pwshExe = "$((Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source)" }
+    if (-not $pwshExe -or -not (Test-Path -LiteralPath $pwshExe)) { throw "pwsh.exe not found (PSHOME=$PSHOME) - refusing to register a task that could never start" }
     if (Test-Path -LiteralPath $hidden) {
         $action = New-ScheduledTaskAction -Execute 'wscript.exe' `
-            -Argument ('"{0}" "{1}" -NoProfile -ExecutionPolicy Bypass -File "{2}"' -f $hidden, (Join-Path $PSHOME 'pwsh.exe'), $self) `
+            -Argument ('"{0}" "{1}" -NoProfile -ExecutionPolicy Bypass -File "{2}"' -f $hidden, $pwshExe, $self) `
             -WorkingDirectory $repoRoot
     } else {
         $action = New-ScheduledTaskAction -Execute 'pwsh.exe' `
