@@ -82,6 +82,55 @@ Check 'the script compares two baselines through Compare-ProfileBaseline' ($txt 
 Check 'the script exits 1 on a regression' ($txt -match '(?s)-Check.*?exit 1') 'no exit 1 path in the -Check block'
 Check 'the script sets a nonzero exit for the gate' ($txt -match '\$CheckP90Min') 'the floor override is not wired'
 
+# ---- the LAND ETA line: both readers must parse the line `agentq status` really prints ----------------
+# 2026-12-28 (ticket 0, ADR 0038 D9): agentq.ps1's Show-Status prints "hold p50 5.5m / p90 12.9m (n=40, 3d)",
+# but the profiler and the doctor's land-wait check both expected "p50 5.5 / p90" (no unit). Neither ever
+# matched: the profiler read a land queue of 11 as depth 0, its -Check p90 floor could not fire, and the
+# doctor always reported "0 repo(s) report a land queue". Both guards failed OPEN. So the line is rendered
+# HERE by the producer's own code (the loop over $landEta.Keys, extracted by AST), and each reader's parser
+# must return the same answers from it.
+$binDir = Split-Path -Parent $Source
+$aqSrc = Join-Path $binDir 'agentq.ps1'
+$docSrc = Join-Path $binDir 'agentq-doctor.ps1'
+$aqAst = [System.Management.Automation.Language.Parser]::ParseFile($aqSrc, [ref]$tok, [ref]$errs)
+$producer = @($aqAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.ForEachStatementAst] -and $n.Condition.Extent.Text -match '\$landEta\.Keys' }, $true))
+Check 'agentq.ps1 has exactly one LAND ETA producer loop' ($producer.Count -eq 1) "found $($producer.Count) in $aqSrc"
+function Get-LandEtaLine($Hist, [int]$Waiting) {
+  if ($producer.Count -ne 1) { return '' }
+  # the producer loop's free variables: $landEta, $rows and the Now helper
+  $sb = [scriptblock]::Create("param(`$landEta, `$rows)`nfunction Now { [DateTime]::UtcNow }`n" + $producer[0].Extent.Text)
+  $qrows = @(@(if ($Waiting -gt 0) { 1..$Waiting | ForEach-Object { [pscustomobject]@{ resource = 'land:codai'; role = "wait#$_" } } }) + @([pscustomobject]@{ resource = 'land:codai'; role = 'HOLD' }))
+  (@(& $sb @{ 'land:codai' = $Hist } $qrows) | Where-Object { "$_" -match 'LAND ETA' } | Select-Object -First 1) -as [string]
+}
+$fixtures = @(
+  @{ name = 'history + holder'; line = (Get-LandEtaLine ([pscustomobject]@{ p50 = 330; p90 = 774; n = 40; lastAcq = [DateTime]::UtcNow.AddMinutes(-3) }) 11)
+    want = [pscustomobject]@{ repo = 'codai'; depth = 12; waiting = 11; holderMin = 3; p50Min = 5.5; p90Min = 12.9 } }
+  @{ name = 'no history'; line = (Get-LandEtaLine $null 2)
+    want = [pscustomobject]@{ repo = 'codai'; depth = 3; waiting = 2; holderMin = $null; p50Min = $null; p90Min = $null } }
+  @{ name = 'history, no grant time'; line = (Get-LandEtaLine ([pscustomobject]@{ p50 = 90; p90 = 3600; n = 5; lastAcq = $null }) 0)
+    want = [pscustomobject]@{ repo = 'codai'; depth = 1; waiting = 0; holderMin = $null; p50Min = 1.5; p90Min = 60 } }
+)
+foreach ($fx in $fixtures) { Check "the producer renders a LAND ETA line ($($fx.name))" ([bool]$fx.line) 'no line rendered' }
+function Format-Eta($e) { if ($null -eq $e) { return '<null>' }; 'repo={0} depth={1} waiting={2} holder={3} p50={4} p90={5}' -f $e.repo, $e.depth, $e.waiting, $e.holderMin, $e.p50Min, $e.p90Min }
+foreach ($reader in @(@{ name = 'agentq-profile'; src = $Source }, @{ name = 'agentq-doctor'; src = $docSrc })) {
+  $rAst = [System.Management.Automation.Language.Parser]::ParseFile($reader.src, [ref]$tok, [ref]$errs)
+  # the bug itself, independent of how a fix is shaped: the reader's LAND ETA regex vs the real line
+  $lits = @($rAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $n.Value -match 'LAND ETA land:' }, $true))
+  Check "$($reader.name) has exactly one LAND ETA pattern" ($lits.Count -eq 1) "found $($lits.Count)"
+  foreach ($lit in $lits) { Check "$($reader.name)'s LAND ETA pattern matches the line agentq prints" ([regex]::IsMatch("$($fixtures[0].line)", $lit.Value)) "pattern $($lit.Value) vs '$($fixtures[0].line)'" }
+  $pf = @($rAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'ConvertFrom-LandEtaLine' }, $true))
+  Check "$($reader.name) defines ConvertFrom-LandEtaLine once" ($pf.Count -eq 1) "found $($pf.Count)"
+  if ($pf.Count -ne 1) { continue }
+  Check "$($reader.name)'s LAND ETA pattern lives in its parser" ($lits.Count -eq 1 -and $lits[0].Extent.StartOffset -gt $pf[0].Extent.StartOffset -and $lits[0].Extent.EndOffset -lt $pf[0].Extent.EndOffset) 'a pattern outside ConvertFrom-LandEtaLine can drift on its own'
+  $parse = [scriptblock]::Create($pf[0].Extent.Text + "`nConvertFrom-LandEtaLine `$args[0]")
+  foreach ($fx in $fixtures) {
+    $got = & $parse $fx.line
+    Check "$($reader.name) reads the $($fx.name) line" ((Format-Eta $got) -eq (Format-Eta $fx.want)) "got $(Format-Eta $got), want $(Format-Eta $fx.want) from '$($fx.line)'"
+  }
+  Check "$($reader.name) returns nothing for a line that is not a LAND ETA line" ($null -eq (& $parse '== QUEUES: idle')) 'a non-ETA line must not read as a queue'
+  Check "$($reader.name) reads the status lines through ConvertFrom-LandEtaLine" ([IO.File]::ReadAllText($reader.src) -match 'ConvertFrom-LandEtaLine \$l\b') 'the status loop does not call the pinned parser'
+}
+
 if ($fail) { Write-Host "$fail FAILED"; exit 1 }
 Write-Host 'ALL PASS'
 exit 0

@@ -947,12 +947,27 @@ function Test-DoctorDaemons {
   }
 
   # ---- 4e. land-wait: a shared workspace is only a COST when a second job actually waits ------------
-  # `agentq status` prints one "== LAND ETA land:<repo>: depth N (M waiting); holder Xm in; hold p50 A /
-  # p90 B (n, days)" line PER REPO THAT HAS A QUEUE. This is the only place the difference between
+  # `agentq status` prints one "== LAND ETA land:<repo>: depth N (M waiting); holder Xm in; hold p50 Am /
+  # p90 Bm (n=.., 3d)" line PER REPO THAT HAS A QUEUE. This is the only place the difference between
   # "shared" and "contended" is measured, and it matters: on 2026-12-15 all 15 frontier repos shared one
   # workspace with depth 0 / p90 0m, so splitting them onto 15 VMs would have cost ~4.5 TB of disk and
   # bought nothing, while `brivio` showed depth 2 / p90 13.8m and was worth chasing. Warn only on
   # evidence: depth > 0 (someone is queued right now) or p90 at/over the floor (it keeps happening).
+
+  # One LAND ETA line -> its numbers, or $null for any other line. The SAME parser as agentq-profile.ps1's:
+  # ps\tests\test-agentq-profile.ps1 renders the line with agentq.ps1's own code and pins both copies to the
+  # same answers. 2026-12-28: the old pattern expected "hold p50 A / p90 B", but status prints "p50 Am / p90
+  # Bm", so this check never matched and always reported "0 repo(s) report a land queue" (it failed open).
+  function ConvertFrom-LandEtaLine([string]$Line) {
+    $m = [regex]::Match("$Line", 'LAND ETA land:(?<repo>\S+?):\s+depth\s+(?<depth>\d+)\s*\((?<waiting>\d+) waiting\);\s*holder\s+(?:(?<holder>[\d.]+)|\?)m in;\s*hold\s+(?:p50\s+(?<p50>[\d.]+)m?\s*/\s*p90\s+(?<p90>[\d.]+)m?|no history)')
+    if (-not $m.Success) { return $null }
+    [pscustomobject]@{
+      repo = $m.Groups['repo'].Value; depth = [int]$m.Groups['depth'].Value; waiting = [int]$m.Groups['waiting'].Value
+      holderMin = $(if ($m.Groups['holder'].Success) { [double]$m.Groups['holder'].Value } else { $null })
+      p50Min = $(if ($m.Groups['p50'].Success) { [double]$m.Groups['p50'].Value } else { $null })
+      p90Min = $(if ($m.Groups['p90'].Success) { [double]$m.Groups['p90'].Value } else { $null })
+    }
+  }
   function Test-DoctorLandWait {
     if ($env:AGENTQ_DOCTOR_NO_QUEUE -eq '1') { Add-DoctorSummary 'land-wait' 'skipped (AGENTQ_DOCTOR_NO_QUEUE=1)'; return }
     $cfg = Get-Config
@@ -963,10 +978,10 @@ function Test-DoctorDaemons {
     try { $lines = @(& $tool status -All 2>&1 | ForEach-Object { "$_" }) } catch { Add-DoctorSummary 'land-wait' "skipped: agentq status failed ($($_.Exception.Message))"; return }
     $rows = 0; $over = 0
     foreach ($l in $lines) {
-      $m = [regex]::Match($l, 'LAND ETA land:(\S+?):\s+depth\s+(\d+)\s*\((\d+) waiting\);\s*holder\s+[\d.]+m in;\s*hold p50\s+([\d.]+) / p90\s+([\d.]+)')
-      if (-not $m.Success) { continue }
+      $e = ConvertFrom-LandEtaLine $l
+      if (-not $e) { continue }
       $rows++
-      $repo = $m.Groups[1].Value; $depth = [int]$m.Groups[2].Value; $waiting = [int]$m.Groups[3].Value; $p90 = [double]$m.Groups[5].Value
+      $repo = $e.repo; $depth = $e.depth; $waiting = $e.waiting; $p90 = if ($null -ne $e.p90Min) { [double]$e.p90Min } else { 0 }
       if ($depth -le 0 -and $p90 -lt $floor) { continue }
       $over++
       Add-DoctorRow 'land-wait' 'warn' "land:$repo" "depth $depth ($waiting waiting), hold p90 $p90 m (floor $floor m) - a job is queued behind the $repo land" "start from agentq-profile (it prints per-repo sharing + hold); give $repo its own pregate slot (config pregateSlots) or workspace, or raise landBatchMax"

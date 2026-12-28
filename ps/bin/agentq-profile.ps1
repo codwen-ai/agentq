@@ -58,15 +58,29 @@ function Compare-ProfileBaseline($prev, $new, [double]$floor = 5.0) {
   $findings
 }
 
-# land queue per repo:  "== LAND ETA land:<repo>: depth N (M waiting); holder Xm in; hold p50 A / p90 B"
+# One LAND ETA line of `agentq status` -> its numbers, or $null for any other line. agentq.ps1's Show-Status
+# prints "== LAND ETA land:<repo>: depth N (M waiting); holder Xm in; hold p50 Am / p90 Bm (n=.., 3d); ...",
+# with "holder ?m in" when the grant time is unknown and "hold no history - ETA unknown" without history.
+# 2026-12-28: this pattern expected "p50 A / p90 B" (no unit) and never matched, so every land queue read as
+# depth 0 and the -Check p90 floor could not fire. ps\tests\test-agentq-profile.ps1 renders the line with
+# the producer's own code and pins this parser AND the doctor's copy to the same answers.
+function ConvertFrom-LandEtaLine([string]$Line) {
+  $m = [regex]::Match("$Line", 'LAND ETA land:(?<repo>\S+?):\s+depth\s+(?<depth>\d+)\s*\((?<waiting>\d+) waiting\);\s*holder\s+(?:(?<holder>[\d.]+)|\?)m in;\s*hold\s+(?:p50\s+(?<p50>[\d.]+)m?\s*/\s*p90\s+(?<p90>[\d.]+)m?|no history)')
+  if (-not $m.Success) { return $null }
+  [pscustomobject]@{
+    repo = $m.Groups['repo'].Value; depth = [int]$m.Groups['depth'].Value; waiting = [int]$m.Groups['waiting'].Value
+    holderMin = $(if ($m.Groups['holder'].Success) { [double]$m.Groups['holder'].Value } else { $null })
+    p50Min = $(if ($m.Groups['p50'].Success) { [double]$m.Groups['p50'].Value } else { $null })
+    p90Min = $(if ($m.Groups['p90'].Success) { [double]$m.Groups['p90'].Value } else { $null })
+  }
+}
+
+# land queue per repo (holder/p50/p90 are $null when status has no number for them)
 $land = @{}
 foreach ($l in $statusRaw) {
-  $m = [regex]::Match($l, 'LAND ETA land:(\S+?):\s+depth\s+(\d+)\s*\((\d+) waiting\);\s*holder\s+([\d.]+)m in;\s*hold p50\s+([\d.]+) / p90\s+([\d.]+)')
-  if ($m.Success) {
-    $land[$m.Groups[1].Value] = [pscustomobject]@{
-      depth = [int]$m.Groups[2].Value; waiting = [int]$m.Groups[3].Value
-      holderMin = [double]$m.Groups[4].Value; p50 = [double]$m.Groups[5].Value; p90 = [double]$m.Groups[6].Value
-    }
+  $e = ConvertFrom-LandEtaLine $l
+  if ($e) {
+    $land[$e.repo] = [pscustomobject]@{ depth = $e.depth; waiting = $e.waiting; holderMin = $e.holderMin; p50 = $e.p50Min; p90 = $e.p90Min }
   }
 }
 
