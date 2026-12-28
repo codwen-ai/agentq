@@ -31,6 +31,11 @@ $script:GateLog = $null
 $script:GateAttest = @()
 $script:GateReuse = ''
 $script:PregateResult = $null
+# ADR 0038 L3b: the repo's merge drivers as `git -c` arguments for this land (Get-LandMergeDriverArgs), whether the
+# land journaled them, and the once-per-process notes of a driver left out.
+$script:LandMergeArgs = @()
+$script:LandMergeJournaled = $false
+$script:MergeDriverNoted = $null
 # B4 (2026-12-24, ADR 0017): the land ticket this process holds (Invoke-GateRun links its gate's own tickets
 # to it, so the stall reaper can see a holder whose gate is queued or running), the New-Lease abort hook (a
 # land whose ticket was broken stops polling for the land slot), and the once-per-process slot-gate note.
@@ -5315,7 +5320,8 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
   for ($round = 1; $round -le $rounds; $round++) {
     Invoke-GitNet @('-C', $main, 'fetch', '-q', 'origin', $Onto) | Out-Null
     $tip = "$(& git -C $main rev-parse "origin/$Onto" 2>$null)".Trim()
-    $mt = @(& git -C $main merge-tree --write-tree --no-messages "origin/$Onto" $topicSha 2>$null | ForEach-Object { "$_" })
+    $md = @(Get-LandMergeDriverArgs $repo.Name $main $Onto)   # ADR 0038 L3b: predict the tree the land's picks build
+    $mt = @(& git -C $main @md merge-tree --write-tree --no-messages "origin/$Onto" $topicSha 2>$null | ForEach-Object { "$_" })
     if ($LASTEXITCODE -or -not $mt.Count) { & $skip 'the merge onto the tip needs the land resolver'; return }
     $tree = $mt[0].Trim()
     if ($tree -eq "$(& git -C $main rev-parse "$tip^{tree}" 2>$null)".Trim()) { $script:PregateResult = 'ok'; return }   # nothing to land
@@ -5461,6 +5467,73 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
     if ($round -lt $rounds) { Write-Output "land: origin/$Onto moved while the pre-gate ran - checking the new tip" }
   }
 }
+# ADR 0038 L3b (2026-12-28): the merge drivers a repo declares (config landMergeDrivers.<repo>, e.g. codai's row-keyed
+# CSV driver behind its `.gitattributes` `plan/**/*.csv merge=csvrow`), as `git -c` arguments for ONE land: the picks,
+# the -RebaseOnConflict rebase and every merge-tree check use them, and no clone's git config is ever written.
+# - The driver script is read from origin/<onto>, NEVER from the topic, into a content-addressed copy under
+#   AGENTQ_HOME\merge-drivers\<repo>\<blob><ext> (verified by its blob id), so a topic cannot change the driver
+#   that merges it. A declared driver whose script is not a blob on origin/<onto> is left out (journaled once) and
+#   git does its normal text merge, as without this key.
+# - Both `-c merge.<n>.name` and `-c merge.<n>.driver`, or neither: git refuses a merge.<n> section with a name and
+#   no driver (exit 128). AGENTQ_NO_MERGE_DRIVERS=1 turns it off for one process.
+function Get-LandMergeDriverArgs([string]$repoName, [string]$gitDir, [string]$onto) {
+  # The result is returned FLAT (no unary comma): callers wrap it in @(), and `, $array` inside @() nests it - a
+  # one-element array whose Count is 1 even when it holds no driver.
+  $out = New-Object System.Collections.Generic.List[string]
+  if ($env:AGENTQ_NO_MERGE_DRIVERS -eq '1' -or -not $repoName -or -not $gitDir -or -not $onto) { return }
+  $c = Get-Config
+  $m = if ($c -and $c.ContainsKey('landMergeDrivers')) { $c['landMergeDrivers'] } else { $null }
+  if (-not ($m -is [Collections.IDictionary]) -or -not $m.Contains($repoName)) { return }
+  $defs = $m[$repoName]
+  if (-not ($defs -is [Collections.IDictionary])) { return }
+  if (-not $script:MergeDriverNoted) { $script:MergeDriverNoted = @{} }
+  foreach ($name in @($defs.Keys | Where-Object { "$_" -match '^[A-Za-z0-9][A-Za-z0-9_-]*$' })) {
+    $d = $defs[$name]
+    if (-not ($d -is [Collections.IDictionary])) { continue }
+    $rel = "$($d['script'])".Trim().Replace('\', '/')
+    $cmd = "$($d['command'])".Trim()
+    $label = "$($d['name'])".Trim(); if (-not $label) { $label = "$name" }
+    if (-not $rel -or -not $cmd.Contains('{script}')) { continue }
+    $why = ''
+    $blob = "$(& git -C $gitDir rev-parse --verify -q "origin/${onto}:$rel" 2>$null)".Trim()
+    if ($blob -notmatch '^[0-9a-f]{40,64}$' -or "$(& git -C $gitDir cat-file -t $blob 2>$null)".Trim() -ne 'blob') { $why = "$rel is not a blob on origin/$onto" }
+    $copy = ''
+    if (-not $why) {
+      $dir = Join-Path (Join-Path $Root 'merge-drivers') (Safe $repoName)
+      $copy = Join-Path $dir ($blob + [IO.Path]::GetExtension($rel))
+      if (-not (Test-Path -LiteralPath $copy -PathType Leaf) -or "$(& git -C $gitDir hash-object --no-filters -- $copy 2>$null)".Trim() -ne $blob) {
+        try {
+          New-Item -ItemType Directory -Force -Path $dir -ErrorAction Stop | Out-Null
+          $tmpCopy = "$copy.$PID.tmp"
+          # The blob, byte for byte (PowerShell's pipeline would re-encode it and rewrite its line ends).
+          $psi = [Diagnostics.ProcessStartInfo]::new('git')
+          foreach ($a in '-C', $gitDir, 'cat-file', 'blob', $blob) { $psi.ArgumentList.Add($a) }
+          $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+          $pr = [Diagnostics.Process]::Start($psi)
+          $errTask = $pr.StandardError.ReadToEndAsync()
+          $fs = [IO.File]::Create($tmpCopy)
+          try { $pr.StandardOutput.BaseStream.CopyTo($fs) } finally { $fs.Dispose() }
+          $pr.WaitForExit()
+          if ($pr.ExitCode) { throw "git cat-file blob $blob failed ($($pr.ExitCode)): $($errTask.Result)" }
+          Move-Item -LiteralPath $tmpCopy -Destination $copy -Force -ErrorAction Stop
+        } catch { $why = "the copy of $rel could not be written: $($_.Exception.Message)" }
+        if (-not $why -and "$(& git -C $gitDir hash-object --no-filters -- $copy 2>$null)".Trim() -ne $blob) { $why = "the copy of $rel does not hash to $blob" }
+      }
+    }
+    if ($why) {
+      $key = "$repoName|$name|$onto|$why"
+      if (-not $script:MergeDriverNoted.ContainsKey($key)) {
+        $script:MergeDriverNoted[$key] = $true
+        Write-Journal @{ event = 'land-merge-driver-missing'; resource = "land:$repoName"; branch = $onto; driver = "$name"; reason = "$why - the driver is left out and git does its normal text merge"; repo = $repoName }
+      }
+      continue
+    }
+    $q = '"' + ($copy -replace '\\', '/') + '"'
+    $out.Add('-c'); $out.Add("merge.$name.name=$label")
+    $out.Add('-c'); $out.Add("merge.$name.driver=$($cmd.Replace('{script}', $q))")
+  }
+  return $out.ToArray()
+}
 # Commits of $ref not yet upstream: patch-id dedupe (--cherry-pick) plus `(cherry picked from commit X)`
 # trailers upstream (a pick whose CHANGELOG conflict was resolved has a different patch-id).
 function Get-LandPicks([string]$wt, [string]$ref) {
@@ -5474,8 +5547,9 @@ function Get-LandPicks([string]$wt, [string]$ref) {
 # @{ sha; paths } on an unresolvable conflict (pick aborted), else $null. Emits resolver output.
 function Add-LandPicks([string]$wt, [string[]]$picks) {
   $script:PickBad = $null
+  $md = @($script:LandMergeArgs | Where-Object { $_ })
   foreach ($c in $picks) {
-    & git -C $wt cherry-pick -x --allow-empty $c 2>&1 | Out-Null
+    & git -C $wt @md cherry-pick -x --allow-empty $c 2>&1 | Out-Null
     if (-not $LASTEXITCODE) { continue }
     $conf = @(& git -C $wt diff --name-only --diff-filter=U 2>$null | Where-Object { $_ })
     if (-not $conf.Count) { & git -C $wt cherry-pick --skip 2>$null | Out-Null; continue }   # became empty
@@ -5634,7 +5708,8 @@ function Write-LandConflictNote([hashtable]$bad, [string]$branch, [string]$onto,
 function Invoke-LandRebaseOnConflict([string]$wt, [string]$ref, [string]$onto, [string]$tmp) {
   & git -C $wt checkout -q -B $tmp $ref 2>&1 | Out-Null
   if ($LASTEXITCODE) { [Console]::Error.WriteLine("land: -RebaseOnConflict: cannot check out $ref in the land slot"); return 'failed' }
-  & git -C $wt -c core.editor=true rebase "origin/$onto" 2>&1 | ForEach-Object { Write-Output "  rebase: $_" }
+  $md = @($script:LandMergeArgs | Where-Object { $_ })
+  & git -C $wt @md -c core.editor=true rebase "origin/$onto" 2>&1 | ForEach-Object { Write-Output "  rebase: $_" }
   if ($LASTEXITCODE) {
     & git -C $wt rebase --abort 2>$null | Out-Null
     Write-Journal @{ event = 'land-rebase-conflict'; resource = $res; ref = $ref; branch = $onto; reason = "rebasing onto origin/$onto conflicts as well - aborted, land slot clean"; repo = $repo.Name }
@@ -5812,6 +5887,13 @@ function Invoke-LandSet([object[]]$set) {
     if (Test-Path -LiteralPath $wt) { [void](Backup-Slot $wt $repo.Name 'land' 'leftover in land slot') }
     Initialize-Slot $main $wt "origin/$Onto" '' $true
     $baseRev = "$(& git -C $wt rev-parse HEAD)".Trim()
+    # ADR 0038 L3b: the repo's merge drivers, read from THIS round's origin/<onto> (see Get-LandMergeDriverArgs).
+    $script:LandMergeArgs = @(Get-LandMergeDriverArgs $repo.Name $wt $Onto)
+    if ($script:LandMergeArgs.Count -and -not $script:LandMergeJournaled) {
+      $script:LandMergeJournaled = $true
+      $drv = @($script:LandMergeArgs | Where-Object { "$_" -like 'merge.*.driver=*' })
+      Write-Journal @{ event = 'land-merge-drivers'; resource = $res; branch = $Onto; drivers = $drv; reason = "the land merges with the repo's declared driver(s), read from origin/$Onto"; repo = $repo.Name }
+    }
     $picked = @()
     foreach ($tp in @($active)) {
       $picks = @(Get-LandPicks $wt $tp.ref)
@@ -5873,7 +5955,8 @@ function Invoke-LandSet([object[]]$set) {
           # WS8 2026-12-24 07:53Z read "conflict" on a tip that merged clean. Still exit 5 (the replay really
           # conflicts), but classified `replay` and given the one recipe that works.
           $ckind = 'conflict'
-          & git -C $wt merge-tree --write-tree --no-messages "origin/$Onto" $tp.ref *> $null
+          $md = @($script:LandMergeArgs | Where-Object { $_ })
+          & git -C $wt @md merge-tree --write-tree --no-messages "origin/$Onto" $tp.ref *> $null
           if ($LASTEXITCODE -eq 0) { $ckind = 'replay' }
           Write-Journal @{ event = 'land-conflict'; resource = $res; sha = $bad.sha; paths = @($bad.paths); kind = $ckind; reason = "conflict picking $(Short $bad.sha) onto origin/$Onto$(if ($ckind -eq 'replay') { ' (the tip merges clean; the commit-by-commit replay conflicts)' })"; repo = $repo.Name }
           Write-LandConflictNote $bad $tp.branch $Onto $rebaseNote
@@ -6640,6 +6723,10 @@ function Invoke-Land {
   # a variable that only exists on one path is how the two copies of this rule drifted apart in the first
   # place (2026-12-16, see Get-LandResolverPatterns).
   $resolvePats = Get-LandResolverPatterns $repo.Name
+  # ADR 0038 L3b: the precheck, the stale-base auto-merge and the batch absorb merge with the repo's declared
+  # drivers, as the land's picks do (Get-LandMergeDriverArgs).
+  $script:LandMergeArgs = @(Get-LandMergeDriverArgs $repo.Name $main $Onto)
+  $mdPre = @($script:LandMergeArgs | Where-Object { $_ })
   # -WhatIf (2026-12-16, owner-ticked): the PRECHECK VERDICT, printed, with nothing queued - no ticket, no
   # slot, no gate. Before this the only way to learn "would this land be refused, and on what" was to run a
   # real land and pay its whole setup: the refusing agent of the frontiers defect spent a land attempt (and
@@ -6647,7 +6734,7 @@ function Invoke-Land {
   # asking is the point - the env var silences the REFUSAL, not the answer.
   if ($preRef -and ((-not $env:AGENTQ_LAND_NO_PRECHECK) -or $WhatIf)) {
     $preWhere = if ($preRef -like 'refs/heads/*') { 'local tip' } else { 'pushed tip' }
-    $mt = @(& git -C $main merge-tree --write-tree --name-only --no-messages "origin/$Onto" $preRef 2>$null | ForEach-Object { "$_" })
+    $mt = @(& git -C $main @mdPre merge-tree --write-tree --name-only --no-messages "origin/$Onto" $preRef 2>$null | ForEach-Object { "$_" })
     if ($WhatIf) {
       $mtCode = $LASTEXITCODE
       $confPaths = @($mt | Select-Object -Skip 1 | Where-Object { $_ })
@@ -6702,7 +6789,7 @@ function Invoke-Land {
         $onMain = @(); foreach ($q in $par) { & git -C $main merge-base --is-ancestor $q "origin/$Onto" 2>$null; if ($LASTEXITCODE -eq 0) { $onMain += $q } }
         if ($onMain.Count -ge 1) {
           $baseSha = @(& git -C $main merge-base "origin/$Onto" $preRef 2>$null | ForEach-Object { "$_" } | Select-Object -First 1)
-          $cleanTree = @(& git -C $main merge-tree --write-tree --no-messages $par[0] $par[1] 2>$null | ForEach-Object { "$_" } | Select-Object -First 1)
+          $cleanTree = @(& git -C $main @mdPre merge-tree --write-tree --no-messages $par[0] $par[1] 2>$null | ForEach-Object { "$_" } | Select-Object -First 1)
           $offend = @()
           foreach ($ln in @(& git -C $main diff-tree -r --name-status "origin/$Onto" $mt[0] 2>$null | ForEach-Object { "$_" })) {
             $f = $ln -split "`t"
@@ -7005,7 +7092,7 @@ function Invoke-Land {
         if ("$(P $w 'landRef' '')") { continue }
         $wr = Resolve-LandRef $main $wb
         if (-not $wr) { continue }
-        & git -C $main merge-tree --write-tree --name-only --no-messages "origin/$Onto" $wr 2>$null | Out-Null
+        & git -C $main @mdPre merge-tree --write-tree --name-only --no-messages "origin/$Onto" $wr 2>$null | Out-Null
         if ($LASTEXITCODE) { continue }
         # B5 (2026-12-24): a holder whose process cannot run the repo's pre-push toolchain (a restricted token,
         # os error 448) does not absorb a topic whose push makes the hook run it - that push would fail with an
