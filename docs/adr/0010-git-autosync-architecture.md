@@ -35,7 +35,11 @@ The tool may move a branch **only** when all of these hold, and it enforces them
 
 1. **No operation in flight.** `index.lock`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
    `BISECT_LOG`, `rebase-merge`, `rebase-apply` present → skip. Detached HEAD, no upstream → skip.
-   An `agentq commit:<repo>` ticket held → skip.
+   An `agentq commit:<repo>` ticket held → skip - but only when that commit can race the move (amended 2026-12-28,
+   backlog 47): its worktree IS the clone, or has the clone's branch checked out, or the ticket cannot be read or
+   names no worktree (fail closed). A commit in a slot (another worktree) writes its own index and its own branch,
+   so it never holds the clone back: skipping on ANY ticket left `E:\gh\codai` 20 commits behind for over an hour
+   while `commit:codai` churned with slot commits.
 2. **No real unpushed commit is ever dropped silently.** `git cherry up HEAD` '+' entries are unpushed
    work. They are either (a) replayed onto upstream in the object store and landed via `agentq land`
    (only for `ReplayRepos`), or (b) in `LocalCommitRepos` (vitals policy) held, or (c) otherwise refused
