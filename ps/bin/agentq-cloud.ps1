@@ -163,6 +163,7 @@ if ($Cancel) {
 # lifecycle op on it - its state is its heartbeat (Get-AzureNodeStatus).
 $Registry = @{ codai = @{ project = 'codai-training'; zone = 'europe-west4-a' }; 'vitals-win' = @{ project = 'codai-training'; zone = 'europe-west4-a' } }
 $HealNoResetList = @()
+$HealSettleSec = 30
 try {
   $cfgPath = if ($env:AGENTQ_CONFIG) { $env:AGENTQ_CONFIG } else { Join-Path $PSScriptRoot 'agentq-config.json' }
   if (Test-Path -LiteralPath $cfgPath) {
@@ -179,6 +180,8 @@ try {
     if ($wf -and "$($wf.Value)" -match '^\d+(\.\d+)?$') { $WakeFirstHealMin = [double]$wf.Value }
     $hnr = $cfgObj.PSObject.Properties['cloudHealNoReset']
     if ($hnr -and $hnr.Value) { $HealNoResetList = @($hnr.Value | ForEach-Object { "$_" }) }
+    $hss = $cfgObj.PSObject.Properties['cloudHealSettleSec']
+    if ($hss -and "$($hss.Value)" -match '^\d+$') { $HealSettleSec = [int]$hss.Value }
   }
 } catch { [Console]::Error.WriteLine("agentq-cloud: cloudRegistry ignored ($($_.Exception.Message))") }
 if (-not $Registry.ContainsKey($Ws) -and -not ($Project -and $Zone)) { [Console]::Error.WriteLine("agentq-cloud: unknown workspace '$Ws' (known: $($Registry.Keys -join ', '); or pass -Project/-Zone)"); exit 2 }
@@ -615,6 +618,23 @@ function Get-CloudHealAction([string]$VmState, [string]$Provider = 'gce', [bool]
   if ($VmState -eq 'RUNNING') { if ($NoReset) { return $null }; return 'reset' }
   if ($VmState -eq 'SUSPENDED') { return 'resume' }
   return $null
+}
+# 73(a) (2026-12-28): the re-check right before a reset. The decision's evidence can be a whole backoff old, and a live
+# runner looks stale for the 1-2 s between two jobs (the heartbeat is as old as the previous claim, the busy marker is
+# gone). After a settle pause (cloudHealSettleSec, default 30 s: the idle runner's heartbeat cadence, and long enough for
+# the 17:11Z ws-brivio claim that came 22 s after its reset decision) the caller re-reads; ANY sign of life since the
+# decision abandons the reset. Pure: returns '' to go ahead, else the reason. An unreadable heartbeat now is not
+# evidence of life.
+function Get-CloudHealRecheck([object]$HbAtBefore, [object]$HbAtNow, [bool]$PeerBusyNow = $false, [bool]$ClaimedNow = $false) {
+  if ($ClaimedNow) { return 'the job was claimed meanwhile' }
+  if ($PeerBusyNow) { return 'a job is now in flight (busy marker)' }
+  if ($null -ne $HbAtNow -and "$HbAtNow" -ne '') {
+    $now = ([DateTime]$HbAtNow).ToUniversalTime()
+    if ($null -eq $HbAtBefore -or "$HbAtBefore" -eq '') { return ('the heartbeat appeared ({0:HH:mm:ss}Z)' -f $now) }
+    $before = ([DateTime]$HbAtBefore).ToUniversalTime()
+    if ($now -gt $before) { return ('the heartbeat moved ({0:HH:mm:ss}Z -> {1:HH:mm:ss}Z)' -f $before, $now) }
+  }
+  return ''
 }
 function Get-CloudHealDecision {
   # The ONE place that decides whether this client may reset/resume the workspace while its OWN job is
@@ -1255,6 +1275,22 @@ try {
           # its VM died): end the wait now - the spec is marked abandoned below - instead of at the deadline.
           if ($Provider -eq 'azure' -and $vst -notin 'RUNNING', 'PROVISIONING') { $stallReason = "azure node $Vm is $vst and never claimed the job (an Azure node is not healed; the autoscaler replaces it)"; Out-Line ("[agentq-cloud] ABORTING the wait for {0}: {1}" -f $id, $stallReason); break wait }
           $act = Get-CloudHealAction -VmState $vst -Provider $Provider -NoReset $HealNoReset
+          $recheck = ''
+          if ($act -eq 'reset') {
+            Start-Sleep -Seconds $HealSettleSec
+            $hbAt2 = $null
+            try { $hb2 = (Read-Gcs "$Bucket/ws/$Ws/heartbeat") | ConvertFrom-Json; if ($hb2.PSObject.Properties['at']) { $hbAt2 = ([DateTime]$hb2.at).ToUniversalTime() } } catch { $hbAt2 = $null }
+            $busy2 = $null
+            try { $busy2 = Read-Gcs "$Bucket/ws/$Ws/busy" } catch { $busy2 = $null }
+            $claimed2 = [bool](Read-Gcs "$Bucket/jobs/$id/claimed")
+            $recheck = Get-CloudHealRecheck -HbAtBefore $hbAt -HbAtNow $hbAt2 -PeerBusyNow (Test-CloudPeerBusy -Marker $busy2 -SelfJobId $id -Now ([DateTime]::UtcNow)) -ClaimedNow $claimed2
+            if ($recheck) {
+              $act = $null
+              Out-Line ("[agentq-cloud] a reset of $Vm was due, but after {0}s {1} - NOT resetting, waiting" -f $HealSettleSec, $recheck)
+              Write-Journal @{ event = 'cloud-heal-skipped'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; heartbeatAgeSec = $hbAge; reason = "recheck: $recheck" }
+              if ($claimed2) { $claimedAt = [DateTime]::UtcNow }
+            }
+          }
           if ($act) {
             Invoke-VmOp $act
             $healCount++
@@ -1266,7 +1302,7 @@ try {
               Out-Line ("[agentq-cloud] unclaimed after {0:N0} min and the heartbeat is {1}s old, but resets are OFF for $Ws (config cloudHealNoReset) - NOT resetting $Vm, waiting" -f $sinceQueue, $hbAge)
               Write-Journal @{ event = 'cloud-heal-skipped'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; heartbeatAgeSec = $hbAge; reason = 'config cloudHealNoReset' }
             }
-          } else { Out-Line ("[agentq-cloud] unclaimed after {0:N0} min and the heartbeat is {1}s old but $Vm is $vst - leaving it alone" -f $sinceQueue, $hbAge) }
+          } elseif (-not $recheck) { Out-Line ("[agentq-cloud] unclaimed after {0:N0} min and the heartbeat is {1}s old but $Vm is $vst - leaving it alone" -f $sinceQueue, $hbAge) }
         }
         'skip-peer' {
           # NEVER reset a workspace a peer is running on. Journal once per peer job and keep waiting; the

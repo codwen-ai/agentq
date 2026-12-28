@@ -6,6 +6,14 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A heal reset re-checks the workspace right before it fires (2026-12-28, ticket 73(a), coordinator 2b67e1b5).**
+  - Symptom: a reset decided on evidence up to a backoff old landed 0.5 s after a live runner claimed the next job
+    (ws-brivio-b2 17:47:27Z, 883212) or 22 s before a recovering runner claimed (ws-brivio 17:11Z, 1d866f).
+  - Fix: a due RESET first pauses `cloudHealSettleSec` (default 30 s, the idle runner's heartbeat cadence), then
+    re-reads the heartbeat, the busy marker and the job's own claim. A heartbeat newer than the decision's, a live
+    busy marker or the claim abandons the reset (`cloud-heal-skipped`, reason `recheck: ...`). The pure
+    `Get-CloudHealRecheck` is pinned by the `cloud heal` suite. A resume of a SUSPENDED VM is not re-checked.
+
 - **A client heal no longer resets a RUNNING brivio workspace: config `cloudHealNoReset` (2026-12-28, interim for
   ticket 73, coordinator 2b67e1b5).**
   - Symptom: two heal resets in 40 min each killed a job claimed seconds earlier (ws-brivio 17:11Z, 1d866f;
