@@ -276,6 +276,7 @@
       "cloud autoscale",
       "cloud status",
       "cloud azure",
+      "queue janitor",
       "azure estate",
       "worktree app guard",
       "gate cache",
@@ -490,6 +491,8 @@
   "_why_cloudRequireAttribution": "2026-12-21 DSC-0093 (owner): strict for every workspace - a cloud result that carries no sha (a runner older than spec v2) decides nothing and exits 65. Turned on after the attesting runner (runner-agent f3b3716aed9e4355) was rolled out; a suspended VM that is resumed without a stop + start still runs its old agent and is rejected until restarted.",
   "cloudHealNoReset": ["brivio"],
   "_why_cloudHealNoReset": "2026-12-28 (coordinator 2b67e1b5, interim until ticket 73): no client heal RESETS a RUNNING workspace of these stems (a name, or a stem covering its -bN members); a SUSPENDED one is still resumed. Between two jobs the shared heartbeat is as old as the previous claim and the busy marker is gone, so a waiting client read 'stale and idle' and its reset killed a job claimed seconds earlier (ws-brivio 17:11Z, ws-brivio-b2 17:47Z). A manual heal needs busy, heartbeat AND the newest claimed all older than the stall.",
+  "cloudJanitorSkip": ["brivio-b1"],
+  "_why_cloudJanitorSkip": "2026-12-28 ticket 73(f) (coordinators 2b67e1b5 + 1eb71492): members the queue janitor never drains and never fills (a name, or a stem covering its -bN members). brivio-b1 runs land gates only: at 17:46:20Z the janitor moved 0f53bf there from brivio-b2 and it died at checkout (exit 128).",
   "cloudEligibleResources": ["build", "verify"],
   "cloudPreferKinds": ["typecheck", "test", "lint", "build", "next-build", "gate-script"],
   "cloudAutoscale": {
