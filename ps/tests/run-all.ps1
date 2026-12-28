@@ -130,6 +130,9 @@ $suites = [ordered]@{
   # rebooting a workspace out from under another agent's run (ws-codai, 2026-11-26: a peer build killed
   # mid-run). Pure helpers, extracted from bin\agentq-cloud.ps1 by AST, so no new file travels to install.
   'cloud heal'     = @('-File', (Join-Path $PSScriptRoot 'test-agentq-cloud-heal.ps1'))
+  # 73(f), 2026-12-28: the queue janitor judges a member alive by its heartbeat OR a live busy marker, and never drains
+  # or fills a member in cloudJanitorSkip (0f53bf moved mid-job from brivio-b2 onto the land-only brivio-b1).
+  'queue janitor'  = @('-File', (Join-Path $PSScriptRoot 'test-queue-janitor.ps1'))
   # 2026-11-25: `-Status -Json`, the read-only document Vitals' Projects tab reads (vitals ADR 0050).
   # The suite runs offline - a `gcloud` shim on PATH answers the reads - so it pins the shape and the
   # "a number that cannot be measured is null, never 0" rule without a network or a real workspace.
