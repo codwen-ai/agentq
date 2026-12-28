@@ -143,6 +143,10 @@ try {
   # The defect: the wrapper calls the (case-insensitive) bare `git`, i.e. itself. Every real invocation in
   # the live script is `& git.exe`, so this replacement is exactly the bug.
   [IO.File]::WriteAllText($mutD1, ($snapText -replace '& git\.exe ', '& git '), [Text.UTF8Encoding]::new($false))
+  # The tool dot-sources its sibling secret filter (ADR 0039): without it beside the copy, the copy fails to LOAD and the
+  # assertion below would pass for that reason instead of the shadowing - a vacuous control.
+  $sib = Join-Path (Split-Path $snapScript -Parent) 'agentq-secret-filter.ps1'
+  if (Test-Path -LiteralPath $sib) { Copy-Item -LiteralPath $sib -Destination $mutRoot -Force }
   $mutD1Text = [IO.File]::ReadAllText($mutD1)
   Check 'D1 mutation: the introduced copy DOES contain a bare `& git ` invocation' ($mutD1Text -match '&\s*git\s+') 'no bare invocation was introduced'
   $mutRepo = Join-Path $mutRoot 'demo-clone'
