@@ -1143,7 +1143,14 @@ function Backup-Slot([string]$path, [string]$repoName, [string]$slot, [string]$w
   if ($LASTEXITCODE) { throw "backup: update-ref $ref failed" }
   $hasOrigin = [bool](@(& git -C $path remote 2>$null) -contains 'origin')
   $pushError = ''; $bundle = ''
-  if ($hasOrigin) {
+  # SECURITY INTERIM HOTFIX (2026-12-28; emergency pre-authorization of brivio coordinator 1eb71492 while the GO authority
+  # 2b67e1b5 was unreachable; superseded by the P0 secret filter, ADR 0039): a backup is NOT pushed. Its snapshot can carry an
+  # untracked secret (refs/backup/wt/codai/task-5 carried a copy of a live .env.local). The local ref plus a verified THIN
+  # bundle (only what origin does not have) keep the work on this machine - nothing is lost, nothing leaves.
+  $noPush = $true
+  if ($hasOrigin -and $noPush) {
+    $pushError = 'not pushed - SECURITY interim no-push hotfix (a backup can carry an untracked secret); kept on this machine'
+  } elseif ($hasOrigin) {
     # --no-verify: a backup ref is not a release; pre-push gates (minutes) would make expiry unusable.
     # Output is CAPTURED (it used to go to $null): a refused push (GitHub GH001 on a >100 MB blob,
     # 2026-10-15) then surfaced only as "could not be verified (got '')" and wedged every later land.
@@ -1163,7 +1170,7 @@ function Backup-Slot([string]$path, [string]$repoName, [string]$slot, [string]$w
   }
   # Origin unreachable (network, wrong URL) = fail closed, the caller keeps the lease. Only an origin
   # that answered and REFUSED the ref (GH001 size limit, a hook) gets the local-bundle fallback.
-  if ($pushError -and $pushError -notmatch 'remote rejected|pre-receive hook declined|GH001|rejected') {
+  if ($pushError -and -not $noPush -and $pushError -notmatch 'remote rejected|pre-receive hook declined|GH001|rejected') {
     throw "backup: push of $ref to origin failed ($pushError); local ref kept"
   }
   if (-not $hasOrigin -or $pushError) {
@@ -1176,7 +1183,8 @@ function Backup-Slot([string]$path, [string]$repoName, [string]$slot, [string]$w
     if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $bundle)) { throw "backup: bundle $bundle failed (local ref $ref kept)$(if ($pushError) { "; origin refused the push: $pushError" })" }
     & git -C $path bundle verify -q $bundle 2>$null | Out-Null
     if ($LASTEXITCODE) { throw "backup: bundle $bundle does not verify (local ref $ref kept)$(if ($pushError) { "; origin refused the push: $pushError" })" }
-    if ($pushError) { [Console]::Error.WriteLine("agentq: backup push of $ref refused by origin ($pushError); kept as verified bundle $bundle") }
+    if ($pushError -and $noPush) { [Console]::Error.WriteLine("agentq: backup $ref NOT pushed (SECURITY interim no-push hotfix) - kept on this machine as the local ref and the verified bundle $bundle") }
+    elseif ($pushError) { [Console]::Error.WriteLine("agentq: backup push of $ref refused by origin ($pushError); kept as verified bundle $bundle") }
   }
   $j = @{ event = 'backup'; resource = "slot:${repoName}:$slot"; sha = $commit; ref = $ref; reason = $why; repo = $repoName }
   if ($pushError) { $j.pushError = $pushError }
