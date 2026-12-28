@@ -254,8 +254,15 @@ function Invoke-Prune {
   if ([IO.Directory]::Exists($bDir)) {
     # a subfolder goes only when no land wrote into it for batchesDays (its time BEFORE this pass) and it is
     # empty afterwards: a land holder creating its result file there right now is never tripped up
-    $idleDirs = @([IO.Directory]::EnumerateDirectories($bDir, '*', 'AllDirectories') | Where-Object { (Get-PruneLastWrite $_) -lt $cutBatches } | Sort-Object { $_.Length } -Descending)
-    foreach ($f in @([IO.Directory]::EnumerateFiles($bDir, '*', 'AllDirectories') | Where-Object { $_.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase) })) {
+    # The walk never enters a reparse point (2026-12-28): 'AllDirectories' FOLLOWS a junction in a Task Scheduler
+    # child, which would delete old .json files OUTSIDE the coord root through it, and in an app-launched shell it
+    # throws 'untrusted mount point' instead, which failed the whole prune.
+    $walk = [IO.EnumerationOptions]::new()
+    $walk.RecurseSubdirectories = $true
+    $walk.AttributesToSkip = [IO.FileAttributes]::ReparsePoint
+    $walk.IgnoreInaccessible = $true
+    $idleDirs = @([IO.Directory]::EnumerateDirectories($bDir, '*', $walk) | Where-Object { (Get-PruneLastWrite $_) -lt $cutBatches } | Sort-Object { $_.Length } -Descending)
+    foreach ($f in @([IO.Directory]::EnumerateFiles($bDir, '*', $walk) | Where-Object { $_.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase) })) {
       if ((Get-PruneLastWrite $f) -lt $cutBatches) { Remove-PruneItem $st 'batches' $f $false } else { Add-PruneKept $st 'batches' }
     }
     if (-not $dry) {

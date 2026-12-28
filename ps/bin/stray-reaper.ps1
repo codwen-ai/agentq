@@ -61,6 +61,11 @@
 .PARAMETER TempDays
   Age floor for the generic %TEMP% catch-all, in days. Default 2. 0 disables the catch-all.
 
+.PARAMETER RunBudgetMin
+  The run's own time budget, in minutes. Default 100, below the task's 2-hour limit: that limit stops the process
+  the task started (wscript), not this reaper under it. Past the budget no further entry is touched, and the
+  summary says how many were left for the next run.
+
 .EXAMPLE
   pwsh -NoProfile -File "$env:USERPROFILE\.copilot\bin\stray-reaper.ps1" -Report
 #>
@@ -70,6 +75,7 @@ param(
   [int]$MinAgeHours = 24,
   [int]$FastAgeHours = 12,
   [int]$TempDays = 2,
+  [int]$RunBudgetMin = 100,
   [string]$Log = (Join-Path $env:USERPROFILE '.codai\coord\stray-reaper.log')
 )
 
@@ -82,6 +88,12 @@ $cutTemp = $now.AddDays(-$TempDays)
 # E:\gh\uvocash\.copilot-tmp for three days and no rule looked at FILES at all. 48 h, not 12: a
 # verification suite can legitimately write one of these for hours while it runs.
 $cutBigLog = $now.AddHours(-48)
+
+# A size walk is BOUNDED (2026-12-28): the 04:50 run sized one scratch tree through its pnpm junctions for 8.6 h
+# (4-5 M directory handles, ~1 core) and never logged 'done'. Past either budget a size is unknown, never a guess.
+$script:SizeBudgetEntries = 2000000
+$script:SizeBudgetSeconds = 60
+$script:RunDeadline = if ($RunBudgetMin -gt 0) { $now.AddMinutes($RunBudgetMin) } else { $null }
 
 # The pnpm store is PER DRIVE. E:\.pnpm-store\v11 is the live one (`pnpm store path`); a store left
 # on another drive root is orphaned only while no project lives there, so it is allowed but age-gated.
@@ -157,6 +169,10 @@ $script:actions = New-Object System.Collections.Generic.List[string]
 # Counted apart from the actions: a note is a sighting, not something this run did.
 $script:notes = 0
 $script:archived = 0
+# Entries whose size walk hit its budget: reported as '?' and left out of the freed total.
+$script:sizeUnknown = 0
+# Entries left untouched because the run budget had passed.
+$script:pastBudget = 0
 
 # The work archive is loaded from the script's own directory (install.ps1 deploys both side by side).
 # If it cannot be loaded, every -Archive location is kept this run instead of deleted.
@@ -167,6 +183,35 @@ try {
   if (-not (Get-Command Save-AgentWork -ErrorAction SilentlyContinue)) { throw 'Save-AgentWork not defined' }
   $script:archiveReady = $true
 } catch { $script:archiveLoadError = $_.Exception.Message }
+
+# The size of a directory tree that never enters a reparse point. EnumerateFiles('*', AllDirectories) FOLLOWS
+# junctions in a Task Scheduler child: on 2026-12-28 the 04:50 run walked one scratch tree's pnpm node_modules for
+# 8.6 h (4-5 M directory handles, ~1 core) until it was killed. In an app-launched shell the same call throws
+# 'untrusted mount point' at the first junction instead, which read as a size of 0. AttributesToSkip=ReparsePoint
+# never enters a junction or a symlink in either. Directories count toward the entry budget too, so a tree of empty
+# folders is bounded as well. Past a budget, or on an error, Bytes is $null: the size is unknown, never partial.
+function Measure-TreeBytes([string]$Path) {
+  $maxEntries = if ($script:SizeBudgetEntries -gt 0) { [long]$script:SizeBudgetEntries } else { [long]2000000 }
+  $maxSeconds = if ($script:SizeBudgetSeconds -gt 0) { [double]$script:SizeBudgetSeconds } else { [double]60 }
+  $opt = [System.IO.EnumerationOptions]::new()
+  $opt.RecurseSubdirectories = $true
+  $opt.AttributesToSkip = [System.IO.FileAttributes]::ReparsePoint
+  $opt.IgnoreInaccessible = $true
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $bytes = [long]0
+  $entries = [long]0
+  try {
+    foreach ($e in [System.IO.DirectoryInfo]::new($Path).EnumerateFileSystemInfos('*', $opt)) {
+      if ($e -is [System.IO.FileInfo]) { $bytes += $e.Length }
+      $entries++
+      if ($entries -ge $maxEntries) { return [pscustomobject]@{ Bytes = $null; Entries = $entries; Why = "walk budget of $maxEntries entries" } }
+      if (($entries % 1024) -eq 0 -and $sw.Elapsed.TotalSeconds -ge $maxSeconds) {
+        return [pscustomobject]@{ Bytes = $null; Entries = $entries; Why = "walk budget of $maxSeconds s" }
+      }
+    }
+  } catch { return [pscustomobject]@{ Bytes = $null; Entries = $entries; Why = $_.Exception.Message } }
+  [pscustomobject]@{ Bytes = $bytes; Entries = $entries; Why = '' }
+}
 
 # $Item is the FileSystemInfo the caller ALREADY has from its Get-ChildItem. Passing it avoids a
 # second Get-Item syscall per entry, which on 86 821 entries is another ~90 s of the run.
@@ -181,6 +226,7 @@ try {
 #   - it is snapshotted into the work archive (work-archive.ps1) BEFORE deletion, and a failed or
 #     unavailable archive means it is NOT deleted (fail closed).
 function Remove-Junk([string]$path, [datetime]$cutoff, [string[]]$blockedBy, $Item, [switch]$Archive) {
+  if ($script:RunDeadline -and (Get-Date) -gt $script:RunDeadline) { $script:pastBudget++; return }
   $item = $Item
   if (-not $item) {
     if (-not (Test-Path -LiteralPath $path)) { return }
@@ -207,19 +253,20 @@ function Remove-Junk([string]$path, [datetime]$cutoff, [string[]]$blockedBy, $It
   }
   # Size with the .NET enumerator, not `Get-ChildItem -Recurse | Measure-Object`. %TEMP% holds 86 821
   # entries on this machine and the cmdlet pipeline costs ~3 ms per call, i.e. ~8 minutes of CPU per
-  # run for numbers nobody reads twice (measured 2026-11-26). EnumerateFiles hands back FileInfo
+  # run for numbers nobody reads twice (measured 2026-11-26). The enumerator hands back FileInfo
   # objects whose Length is already filled in from the directory entry, so no per-file stat happens.
-  $sz = 0
+  # Measure-TreeBytes bounds the walk and never enters a reparse point; a $null size is unknown.
+  $sz = [long]0
+  $sizeNote = ''
   if ($item.PSIsContainer) {
-    try {
-      $di = [System.IO.DirectoryInfo]::new($item.FullName)
-      foreach ($f in $di.EnumerateFiles('*', [System.IO.SearchOption]::AllDirectories)) { $sz += $f.Length }
-    } catch {}
-  } else { $sz = $item.Length }
-  if ($null -eq $sz) { $sz = 0 }
+    $m = Measure-TreeBytes $item.FullName
+    $sz = $m.Bytes
+    if ($null -eq $sz) { $script:sizeUnknown++; $sizeNote = "  (size unknown: $($m.Why))" }
+  } else { $sz = [long]$item.Length }
+  $mb = if ($null -eq $sz) { '{0,10}' -f '?' } else { '{0,10:N1}' -f ($sz / 1MB) }
   if ($Report) {
     $verb = if ($Archive) { 'WOULD ARCHIVE+DEL' } else { 'WOULD' }
-    $script:actions.Add(("{0}  {1,10:N1} MB  {2}" -f $verb, ($sz / 1MB), $path))
+    $script:actions.Add(("{0}  {1} MB  {2}{3}" -f $verb, $mb, $path, $sizeNote))
   }
   else {
     if ($Archive) {
@@ -235,8 +282,8 @@ function Remove-Junk([string]$path, [datetime]$cutoff, [string[]]$blockedBy, $It
       Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop
       # $script: is required: a bare $freed here would be a function-local copy and the summary
       # would always report 0 MB freed (observed on the first live run, 381 actions, "0,0 MB").
-      $script:freed += $sz
-      $script:actions.Add(("DEL    {0,10:N1} MB  {1}" -f ($sz / 1MB), $path))
+      $script:freed += $(if ($null -ne $sz) { $sz } else { 0 })
+      $script:actions.Add(("DEL    {0} MB  {1}{2}" -f $mb, $path, $sizeNote))
     } catch { $script:actions.Add("FAIL              $path  :: $($_.Exception.Message)") }
   }
 }
@@ -488,5 +535,7 @@ if (-not $Report -and $script:archived -gt 0) {
 $script:actions | ForEach-Object { Add-Content -LiteralPath $Log -Value $_ }
 $summary = "=== $stamp done: {0} action(s), {1:N1} MB freed, {4} archived first ({2} temp entries considered); {3} note(s)" -f `
   ($script:actions.Count - $script:notes), ($script:freed / 1MB), $covered.Count, $script:notes, $script:archived
+if ($script:sizeUnknown) { $summary += "; $($script:sizeUnknown) size(s) unknown (the '?' lines; not in the freed total)" }
+if ($script:pastBudget) { $summary += "; STOPPED at the run budget of $RunBudgetMin min: $($script:pastBudget) entr(ies) left for the next run" }
 Add-Content -LiteralPath $Log -Value $summary
 if ($Report) { $script:actions + $summary } else { $summary }
