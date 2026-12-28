@@ -6,6 +6,18 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **The queue janitor no longer drains a member that is running a job, and never touches a reserved member
+  (2026-12-28, ticket 73(f), coordinators 2b67e1b5 + 1eb71492).**
+  - Symptom: at 17:46:20Z it moved 0f53bf from ws-brivio-b2 (mid-job) onto ws-brivio-b1, which runs land gates only;
+    b1 claimed it and it died at checkout (exit 128).
+  - Cause: liveness was the shared heartbeat alone, which the runner does not refresh during a job, so a member
+    running a job longer than `AliveWithinMin` (10) with jobs queued behind it read as dead. The janitor had no
+    notion of a reserved member.
+  - Fix: a member is alive with a fresh heartbeat OR a live `ws/<name>/busy` marker (read only for a stale
+    heartbeat). Config `cloudJanitorSkip` (shipped `["brivio-b1"]`; a name or a stem) lists members that are never
+    drained and never filled; it is read from the installed config and from the clone the task runs the script from.
+    New suite `queue janitor` (pure rules extracted by AST, wiring pins, mutation-checked), in `gateSuites.agentq`.
+
 - **A heal reset re-checks the workspace right before it fires (2026-12-28, ticket 73(a), coordinator 2b67e1b5).**
   - Symptom: a reset decided on evidence up to a backoff old landed 0.5 s after a live runner claimed the next job
     (ws-brivio-b2 17:47:27Z, 883212) or 22 s before a recovering runner claimed (ws-brivio 17:11Z, 1d866f).
