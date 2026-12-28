@@ -91,6 +91,37 @@ try {
   $o = AQ status
   Check '6 status lists the loss' ($o -match 'LEASES LOST') $o
 
+  # 6b (52, 2026-12-28): `agentq run` asks only "who holds MY slot" (the slot-writer check, the cwd heartbeat), so it reads
+  #     only that slot's lease. A repo-wide read judges every lease and runs Test-SlotHasWork (git rev-parse + status +
+  #     for-each-ref --contains) on each stale one - a census every run and commit paid (GIT_TRACE2 12-28: one lease read =
+  #     8-9 git processes, 9-12 s, x10 at BelowNormal). GIT_TRACE2_EVENT records every git process of the call.
+  $cfgKeep = Get-Content $cfg -Raw
+  $c6 = $cfgKeep | ConvertFrom-Json; $c6 | Add-Member leaseIdleMin 1 -Force; $c6 | Add-Member leaseMaxIdleMin 360 -Force
+  $c6 | ConvertTo-Json -Depth 5 | Set-Content $cfg
+  try {
+    $env:AGENTQ_SESSION = 'census-other'
+    $o = AQ lease -Purpose 'census other' -Json; $lo = ($o -split "`n" | Where-Object { $_ -match '^\{.*leaseId' } | Select-Object -Last 1) | ConvertFrom-Json
+    [IO.File]::WriteAllText((Join-Path $lo.path 'wip.txt'), "unsaved`n")
+    Age (Join-Path $env:AGENTQ_HOME "leases\repo\$($lo.slot).json") 3
+    $env:AGENTQ_SESSION = 'census-me'
+    $o = AQ lease -Purpose 'census me' -Json; $lm = ($o -split "`n" | Where-Object { $_ -match '^\{.*leaseId' } | Select-Object -Last 1) | ConvertFrom-Json
+    $tag = "$(Split-Path $tmp -Leaf)/wt/repo/$($lo.slot)"
+    function TraceHits([string]$file) { if (-not (Test-Path -LiteralPath $file)) { return 0 }; $t = ([IO.File]::ReadAllText($file) -replace '\\\\', '/'); [regex]::Matches($t, "(?i)$([regex]::Escape($tag))(?![\w-])").Count }
+    # control: a repo-wide read (status) DOES look into the other, stale and dirty slot - else the check below proves nothing
+    $trC = Join-Path $tmp 'census-control.trace'; $env:GIT_TRACE2_EVENT = $trC
+    try { $null = AQ status -Json } finally { Remove-Item Env:GIT_TRACE2_EVENT -ErrorAction SilentlyContinue }
+    $trR = Join-Path $tmp 'census-run.trace'
+    Push-Location $lm.path
+    $env:GIT_TRACE2_EVENT = $trR
+    try { $null = AQ run -Resource install -Purpose 'census probe' -MinFreeGB 0 '--' pwsh -NoProfile -Command 'exit 0'; $rcR = $script:code } finally { Remove-Item Env:GIT_TRACE2_EVENT -ErrorAction SilentlyContinue; Pop-Location }
+    Check '6b control: a repo-wide lease read runs git in the other (stale, dirty) slot' ((TraceHits $trC) -gt 0) "hits=$(TraceHits $trC) tag=$tag"
+    Check '6b agentq run from my slot runs NO git in the other slot (no lease census)' ($rcR -eq 0 -and (TraceHits $trR) -eq 0) "rc=$rcR hits=$(TraceHits $trR)"
+    $null = AQ unlease -Repo $lm.path -LeaseId $lm.leaseId
+    $env:AGENTQ_SESSION = 'census-other'
+    Remove-Item -LiteralPath (Join-Path $lo.path 'wip.txt') -ErrorAction SilentlyContinue
+    $null = AQ unlease -Repo $lo.path -LeaseId $lo.leaseId
+  } finally { [IO.File]::WriteAllText($cfg, $cfgKeep) }
+
   # 7 slot prep: repo hook scripts/slot-prep.ps1 runs on lease; result in .agentq-prep.json
   [IO.Directory]::CreateDirectory("$repo\scripts") | Out-Null
   [IO.File]::WriteAllText("$repo\scripts\slot-prep.ps1", 'param($Worktree, $Main) [IO.File]::WriteAllText((Join-Path $Worktree "prepped.txt"), $Main); exit 0')
