@@ -3949,6 +3949,9 @@ function Invoke-Release {
 }
 
 . (Join-Path $PSScriptRoot 'agentq-v2.ps1')
+# SECURITY P0 (2026-12-28): the one secret filter every untracked-inclusive snapshot applies before anything leaves the
+# machine (Backup-Slot here; agentq-cloud, git-autosync, the wip snapshots and worktree.ps1 load the same file).
+. (Join-Path $PSScriptRoot 'agentq-secret-filter.ps1')
 # Directed agent-to-agent messages (ask/reply/inbox + the inbox notice below). Loaded unconditionally so the
 # notice can run on any working verb, not only on the three message verbs.
 . (Join-Path $PSScriptRoot 'agentq-msgs.ps1')

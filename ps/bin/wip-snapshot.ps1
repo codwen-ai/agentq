@@ -53,6 +53,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
+# SECURITY P0 (2026-12-28): secret-shaped untracked files never enter a snapshot, and gitleaks must pass a snapshot
+# before -Push sends it anywhere (agentq-secret-filter.ps1, shared by every untracked-inclusive writer).
+. (Join-Path $PSScriptRoot 'agentq-secret-filter.ps1')
 
 if (-not $IndexRoot) { $IndexRoot = Join-Path $HOME '.codai\snapshot-index' }
 if (-not $Jsonl) { $Jsonl = Join-Path $HOME '.codai\coord\snapshots.jsonl' }
@@ -118,7 +121,7 @@ function Snapshot-One([string]$dir, [string]$role) {
     status = 'ok'; ref = $null; sha = $null; paths = 0; pushed = $false; pruned = 0; ms = 0
     # Declared up front: Set-StrictMode 3 throws on a property that only appears on the error path, and the
     # reporting loop reads $rec.error for every record.
-    error = $null; pushError = $null
+    error = $null; pushError = $null; secretLeftOut = 0; secretNames = @()
   }
   $step = [Diagnostics.Stopwatch]::StartNew()
   $top = GitOne $dir @('rev-parse', '--show-toplevel')
@@ -150,6 +153,11 @@ function Snapshot-One([string]$dir, [string]$role) {
     # The cause is the LAST stderr line (warnings come first): quoting the first two lines once hid a
     # real 'paths are ignored' error behind two CRLF warnings.
     if ($ad.Rc -ne 0) { throw ('add -A failed (rc ' + $ad.Rc + '): ' + ((@($ad.Out | Where-Object { $_ }) | Select-Object -Last 3) -join ' | ')) }
+    # The working tree is never touched here, so a secret-shaped file left out simply stays where it is. Nothing is
+    # printed in this function (its pipeline output IS the record): the names are reported with the record below.
+    $secret = @(Remove-AqSecretShapedFromIndex $top 'HEAD')
+    $rec.secretLeftOut = $secret.Count
+    $rec.secretNames = @($secret | Select-Object -First 5)
     $tree = GitOne $top @('write-tree')
     if (-not $tree) { throw 'write-tree returned nothing' }
   } catch {
@@ -191,9 +199,16 @@ function Snapshot-One([string]$dir, [string]$role) {
     # Off-clone copy, one rolling ref per repo so the backup repository does not accumulate refs. Never
     # interactive: a credential prompt inside a scheduled task is a hang, so fail fast instead.
     $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
-    $pr = Git $top @('push', '-q', '--no-verify', '--force', $BackupUrl, "$($sha):refs/heads/backup/snapshot/$name/latest")
-    $rec.pushed = ($pr.Rc -eq 0)
-    if (-not $rec.pushed) { $rec.pushError = (($pr.Out | Select-Object -First 2) -join ' | ') }
+    # SECURITY P0: gitleaks must pass what this push sends; a finding, or gitleaks unable to run, keeps it local.
+    $scan = Invoke-AqGitleaks -RepoPath $top -LogOpts "$sha --not --remotes"
+    if (-not $scan.ok) {
+      $rec.pushError = "SECURITY: not pushed - $($scan.why)"
+      Write-AqSecretJournal @{ event = 'backup-push-blocked'; session = 'wip-snapshot'; resource = "repo:$name"; repo = $name; sha = $sha; ref = $ref; findings = $scan.findings; rules = @($scan.rules); reason = "$($scan.why); wip-snapshot kept local (SECURITY P0, alert: coordinator)" }
+    } else {
+      $pr = Git $top @('push', '-q', '--no-verify', '--force', $BackupUrl, "$($sha):refs/heads/backup/snapshot/$name/latest")
+      $rec.pushed = ($pr.Rc -eq 0)
+      if (-not $rec.pushed) { $rec.pushError = (($pr.Out | Select-Object -First 2) -join ' | ') }
+    }
   }
   $rec.ms = [int]$step.ElapsedMilliseconds
   return $rec
@@ -254,6 +269,8 @@ foreach ($rec in $rather) {
   Say ("SNAPSHOT {0} [{1}] {2}  ({3} path(s), {4} ms{5})" -f $rec.repo, $rec.role, $what, $rec.paths, $rec.ms, $(if ($rec.error) { ', ' + $rec.error } else { '' }))
   # A restore command with an empty ref (`show :<path>`) is worse than none: say only what is true.
   if ($rec.ref) { Say ("  restore: git -C ""{0}"" show {1}:<path>" -f $rec.dir, $rec.ref) }
+  if ($rec.secretLeftOut) { Say ("  left out {0} secret-shaped untracked file(s), still in the working tree: {1}" -f $rec.secretLeftOut, (@($rec.secretNames) -join ', ')) }
+  if ("$($rec.pushError)" -like 'SECURITY:*') { Say ("  {0}" -f $rec.pushError) }
 }
 $runLine = [ordered]@{
   ts = [DateTime]::UtcNow.ToString('o'); kind = 'run'; ms = [int]$sw.ElapsedMilliseconds

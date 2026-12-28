@@ -101,6 +101,9 @@ param(
   [double]$MaxMin
 )
 $ErrorActionPreference = 'Stop'
+# SECURITY P0 (2026-12-28): Save-ParkedSlot leaves secret-shaped untracked files out of its backup commit and holds a
+# verified copy of each before the slot is removed (agentq-secret-filter.ps1).
+. (Join-Path $PSScriptRoot 'agentq-secret-filter.ps1')
 $WtRoot = if ($env:CODAI_WT_ROOT) { $env:CODAI_WT_ROOT } else { 'E:\gh\.wt' }
   $AgentQ = Join-Path $PSScriptRoot 'agentq.ps1'
   $CoordRoot = if ($env:AGENTQ_HOME) { $env:AGENTQ_HOME } else { Join-Path $HOME '.codai\coord' }
@@ -343,6 +346,7 @@ function Save-ParkedSlot([string]$wtPath, [string]$repoName, [string]$slot) {
   if (Test-Path -LiteralPath $realIdx) { Copy-Item -LiteralPath $realIdx $tmpIdx -Force }
   $prevIdx = $env:GIT_INDEX_FILE
   $tree = ''
+  $secret = @()
   try {
     $env:GIT_INDEX_FILE = $tmpIdx
     if (-not (Test-Path -LiteralPath $tmpIdx)) { & git -C $wtPath read-tree HEAD 2>$null | Out-Null }
@@ -352,6 +356,8 @@ function Save-ParkedSlot([string]$wtPath, [string]$repoName, [string]$slot) {
     # the verify below, so an incomplete backup is REFUSED rather than accepted.
     $big = @(& git -C $wtPath diff --cached --name-only --diff-filter=A HEAD 2>$null | Where-Object { $_ } | Where-Object { $f = Join-Path $wtPath $_; (Test-Path -LiteralPath $f -PathType Leaf) -and (Get-Item -LiteralPath $f).Length -gt 50MB })
     foreach ($b in $big) { & git -C $wtPath rm -q --cached -- $b 2>$null | Out-Null }
+    # SECURITY P0: secret-shaped untracked files never enter the commit; the verify below accepts their held copies.
+    try { $secret = @(Remove-AqSecretShapedFromIndex $wtPath $head) } catch { $res.Why = "$($_.Exception.Message)"; return [pscustomobject]$res }
     $tree = & git -C $wtPath write-tree 2>$null
     $treeCode = $LASTEXITCODE
     $tree = "$tree".Trim()
@@ -359,6 +365,13 @@ function Save-ParkedSlot([string]$wtPath, [string]$repoName, [string]$slot) {
   } finally {
     if ($prevIdx) { $env:GIT_INDEX_FILE = $prevIdx } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath $tmpIdx -Force -ErrorAction SilentlyContinue
+  }
+  # The slot is removed after this backup, so each file left out is copied to the held dir first (hash-verified; a
+  # copy that cannot be verified refuses the backup and the slot is KEPT).
+  if ($secret.Count) {
+    try { [void](Copy-AqHeldSecrets $wtPath $repoName $slot $secret) } catch { $res.Why = "$($_.Exception.Message)"; return [pscustomobject]$res }
+    Write-Host ("held    {0} secret-shaped untracked file(s) of {1}/{2} under {3}: {4}" -f $secret.Count, $repoName, $slot, (Get-AqHeldSecretsRoot), (@($secret | Select-Object -First 5) -join ', '))
+    Write-AqSecretJournal @{ event = 'backup-secret-held'; session = 'worktree-prune'; resource = "slot:${repoName}:$slot"; repo = $repoName; slot = $slot; paths = @($secret); heldRoot = (Get-AqHeldSecretsRoot); reason = 'left out of the worktree park backup (secret-shaped untracked file names); copied to the held dir before the slot is removed' }
   }
   $ts = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
   $msgFile = [IO.Path]::GetTempFileName()
@@ -379,6 +392,8 @@ function Save-ParkedSlot([string]$wtPath, [string]$repoName, [string]$slot) {
   foreach ($p in $paths) {
     $f = Join-Path $wtPath $p
     if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { continue }
+    # Left out on purpose and already proven by its hash-verified held copy (Copy-AqHeldSecrets above).
+    if ($secret -contains $p) { continue }
     $want = & git -C $wtPath hash-object "--path=$p" -- $f 2>$null
     $want = "$want".Trim()
     $got = & git -C $wtPath rev-parse --verify -q "${ref}:$p" 2>$null

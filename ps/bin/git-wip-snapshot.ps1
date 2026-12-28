@@ -23,6 +23,9 @@ param(
   [string]$Log = (Join-Path $HOME '.codai/logs/wip-snapshot.log')
 )
 $ErrorActionPreference = 'Stop'
+# SECURITY P0 (2026-12-28): plaintext secret-shaped untracked files never enter the snapshot (the sops-encrypted copies
+# under .wip-secrets/ still do), and gitleaks must pass the snapshot before the push (agentq-secret-filter.ps1).
+. (Join-Path $PSScriptRoot 'agentq-secret-filter.ps1')
 if (-not $Repo -and -not $All) { throw 'git-wip-snapshot: -Repo <path> or -All' }
 
 if ($All) {
@@ -36,8 +39,8 @@ if ($All) {
   $repos = @($repos | Select-Object -Unique)
   foreach ($r in $repos) {
     $out = & pwsh -NoProfile -File $PSCommandPath -Repo $r -IncludeSlots -BackupUrl $BackupUrl -HostName $HostName -WtRoot $WtRoot -AgeKeyFile $AgeKeyFile 2>&1 | Out-String
-    $pushed = ([regex]::Matches($out, '\bpushed\b')).Count; $failed = ([regex]::Matches($out, 'PUSH-FAILED')).Count
-    Add-Content $Log ('{0:o} {1} pushed={2} failed={3}' -f (Get-Date), $r, $pushed, $failed)
+    $pushed = ([regex]::Matches($out, '\bpushed\b')).Count; $failed = ([regex]::Matches($out, 'PUSH-FAILED')).Count; $blocked = ([regex]::Matches($out, 'PUSH-BLOCKED')).Count
+    Add-Content $Log ('{0:o} {1} pushed={2} failed={3} blocked={4}' -f (Get-Date), $r, $pushed, $failed, $blocked)
   }
   Add-Content $Log ('{0:o} done repos={1} sec={2}' -f (Get-Date), $repos.Count, [int]((Get-Date) - $t0).TotalSeconds)
   "done repos=$($repos.Count)"
@@ -62,10 +65,13 @@ $results = foreach ($d in $dirs) {
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ('wip-idx-' + [guid]::NewGuid().ToString('n'))
   $encDir = Join-Path ([IO.Path]::GetTempPath()) ('wip-enc-' + [guid]::NewGuid().ToString('n'))
   $sec = @()
+  $left = @()
   $env:GIT_INDEX_FILE = $tmp
   try {
     git -C $d read-tree HEAD
     git -C $d add -A -- . ':(exclude).copilot-tmp' 2>$null
+    # Plaintext secret-shaped untracked files out of the snapshot (throws, so nothing is snapshotted, if it cannot).
+    $left = @(Remove-AqSecretShapedFromIndex $d 'HEAD')
     # secrets: encrypted into the snapshot tree only (never written into the worktree); skipped without a key.
     # rg is resolved once to a binary that RUNS here (2026-12-25, ADR 0024 section 3): the bare `rg` was the WinGet
     # link a restricted process cannot execute (os error 448). An rg that cannot run throws, as before.
@@ -89,8 +95,20 @@ $results = foreach ($d in $dirs) {
   $c = (git -C $d commit-tree $tree @parents -m "wip($HostName/$slot): $dirty changed paths on $(git -C $d branch --show-current) $(Get-Date -Format o)").Trim()
   git -C $d update-ref $ref $c
   if ($private) { $dest = 'origin'; $rref = $ref } else { $dest = $BackupUrl; $rref = "refs/wip/$name/$HostName/$slot/latest" }
+  # SECURITY P0: gitleaks scans exactly what the push can send - this snapshot chain minus what any remote-tracking ref or
+  # the destination's current tip already holds (the chain of earlier snapshots is otherwise re-scanned every night).
+  # A finding, or gitleaks unable to run, keeps the snapshot local (PUSH-BLOCKED) and journals it.
+  $have = "$(@(git -C $d -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 ls-remote $dest $rref 2>$null) | Select-Object -First 1)".Split("`t")[0].Trim()
+  $not = '--not --remotes'
+  if ($have -match '^[0-9a-f]{40}$') { git -C $d cat-file -e "$have^{commit}" 2>$null; if (-not $LASTEXITCODE) { $not += " $have" } }
+  $scan = Invoke-AqGitleaks -RepoPath $d -LogOpts "$c $not"
+  if (-not $scan.ok) {
+    Write-AqSecretJournal @{ event = 'backup-push-blocked'; session = 'git-wip-snapshot'; resource = "repo:$name"; repo = $name; slot = $slot; sha = $c; ref = $ref; findings = $scan.findings; rules = @($scan.rules); reason = "$($scan.why); git-wip-snapshot kept local (SECURITY P0, alert: coordinator)" }
+    [pscustomobject]@{ slot = $slot; status = 'PUSH-BLOCKED'; dirty = $dirty; secrets = $sec.Count; dest = $(if ($private) { 'origin' } else { 'backup' }); ref = $ref; why = $scan.why }
+    continue
+  }
   # 2026-11-28: bound the network verb - a stalled backup push must not hold the nightly snapshot run.
   git -C $d -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 push -q --force --no-verify $dest "${c}:$rref" 2>&1 | Out-Null
-  [pscustomobject]@{ slot = $slot; status = $(if ($LASTEXITCODE -eq 0) { 'pushed' } else { 'PUSH-FAILED' }); dirty = $dirty; secrets = $sec.Count; dest = $(if ($private) { 'origin' } else { 'backup' }); ref = $rref }
+  [pscustomobject]@{ slot = $slot; status = $(if ($LASTEXITCODE -eq 0) { 'pushed' } else { 'PUSH-FAILED' }); dirty = $dirty; secrets = $sec.Count; left = $left.Count; dest = $(if ($private) { 'origin' } else { 'backup' }); ref = $rref }
 }
 $results | Format-Table -AutoSize | Out-String -Width 200

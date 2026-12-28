@@ -267,7 +267,8 @@
       "cloud azure",
       "azure estate",
       "worktree app guard",
-      "gate cache"
+      "gate cache",
+      "secret filter"
     ]
   },
   "agentqCloudStallAbortSec": 2400,
