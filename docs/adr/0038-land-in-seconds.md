@@ -6,11 +6,21 @@ program `docs/perf-program-2026-12-28.md`; every number below is from `docs/perf
 
 Amends ADR 0014 (scheduler), ADR 0019 (gate cache), ADR 0021 (cloud gate pool), ADR 0028/0029 (land hold).
 Keeps ADR 0023 unchanged: a verdict is credited only to the tree its evidence attests, and the landed tree is the
-gated tree.
+gated tree. The one exception stays the one that already exists: a docs-class land credited on a cloud verdict for
+its OWN tree (ADR 0030; codai's wrapper reuse). L3a moves that credit into the holder and adds no new exception.
 
 Coordinator decisions already taken on these numbers (2026-12-28): keep the NO_PREGATE protocol as it is (D2 below
 replaces it, it does not lift it); L1 Normal in-lock path is live (AGENTQ r3's holder-raise watcher, ~07:23Z); L3 fast
 lane and CSV row merge: build; L2 predicted pre-gate: design here, build behind a flag, shadow first, after ticket 57.
+
+Amendment 1 (2026-12-28, docs only; the status stays proposed):
+
+- D4 L3a is the verdict-only own-tree lane as built (coordinator decision: option 2), with L3a-2 and the W design
+  note (D4b).
+- D4 L3b has landed in codai.
+- D5 records L1's before and after, the stray-reaper runaway under the day's host load, and the owner's Defender
+  reversal with its measurements.
+- The Order table and Rejected follow.
 
 ## Context
 
@@ -116,18 +126,68 @@ ticket); agentq provides the verdict path. E: push phase p50 15 s -> < 3 s, max 
 
 ### D4. Fast lanes (L3)
 
-- **Docs/tracker lane (L3a):** a land whose diff onto `origin/<onto>` touches only the repo's fast-lane paths
-  (`landFastLane.<repo>`; codai: `docs/**`, `plan/**`, root `*.md|*.csv|*.txt`) skips the full gate: no verify
-  ticket, no gate wrapper, no turbo. It is NOT ungated: the repo's own validators for those paths still judge the exact
-  merged tree, because they read exactly these files. V (codai `scripts/ci/prepush-cheap-gates.mjs`): ~25 cheap node
-  gates, among them `check-tracker-claims`, `-evidence`, `-row-loss`, `check-mojibake`, `check-glossary`,
-  `check-brand`, `check-research-refs`, plus `gate-land.mjs`'s prettier check on changed files ("13 of those 29 were
-  .md"); for a docs-only land `gate-land.mjs` already skips the turbo step (`resolveScope`). The paths-only gate is
-  therefore: the path check, then the repo's declared fast-lane check command (`landFastLaneGate.<repo>`; none
-  declared = lane off, fail closed), run on the exact tree; journaled `land-gate-fastlane` with the paths, the tree,
-  the command and its duration. Where it runs (in the holder at Normal, or the cloud via a thin in-process client
-  when the slot's deps are stale, ADR 0030) is decided with the coordinator. V: 18 docs-only holds/day still ran the
-  full wrapper (no cloud job), hold p50 155 s, p90 1,091 s. E: < 60 s each.
+- **Docs lane (L3a), as built: verdict-only (option 2; coordinator 2b67e1b5, 2026-12-28).** The first design (the
+  path check plus the repo's own validators, run in the holder) is dropped. codai's docs-only gate is 24 cheap gates,
+  prettier on the changed files and `gate:platform` (187 `gate:chain` members): ~75-100 node processes. That would
+  take minutes per land at Normal under today's load, slower than now.
+
+  Instead, config `landOwnTreeLane.<repo>` (JSON true) lets the HOLDER credit a land without starting the gate
+  wrapper when ALL of these hold:
+
+  - (a) Every changed path is exempt under `landExactTree`. One shared classifier, `Test-LandExactTreeExempt`, is
+    pinned by a test to `cloud-land-gate.ps1`'s own rule on a 30-path fixture: `^(docs|plan)/` or `^[^/]+\.md$`,
+    case-insensitive. Root `*.csv` / `*.txt` stay out because that rule keeps them out. `*` now matches one or more
+    characters, so a root file named just `.md` is out too, as in that rule.
+  - (b) The land deletes nothing. An own tree cannot hold a deletion; with `--no-renames`, a rename is a deletion.
+  - (c) The land slot's tracked files are exactly HEAD.
+  - (d) The green ledger holds a fresh verdict for the land's OWN tree, under the land gate's command, recorded by a
+    cloud run (`where = cloud-land-gate`) or verified `attest`. The own tree is `Get-LandOwnTree`, a port of codai
+    `scripts/ci/green-ledger.mjs landOwnTree`. V: it computes the same tree on a fixture with spaces, non-ASCII, a
+    nested add and a deletion, and on a real codai commit.
+
+  That is the verdict the wrapper itself would find and reuse (`cloud-land-gate.ps1` l.395-443), with ADR 0030's
+  cloud-origin condition on top: no new verdict source. The lane is evaluated only when there is no exact-tree green.
+  Anything else gates exactly as before. `AGENTQ_NO_OWNTREE_LANE=1`, or `false` in the config, turns it off. Journal:
+
+  - `land-gate-owntree-credit`: one line per credited land (verdict key, own tree, `at`, `where`, the sha the push
+    sends);
+  - `land-gate-owntree-miss`: why a docs-class land was not credited.
+
+  Status (V): committed as `2fa360e58cd6` (pid 573149940f51) and focused-green (cases P, 16-22). AGENTQ r3 reviewed
+  it, and it is GO'd for the 2026-12-28 21:00Z stack, where the full `land install` / `land gate attest` suites run.
+
+  V (journal, since NO_PREGATE 12-26T02:21Z, 2.26 d): docs-class lands are 30.9/day.
+
+  - 8.8/day already reused an own-tree verdict inside the wrapper: hold p50 90 s, of which the wrapper chain is p50
+    19 s, p90 69 s. These are the lane's lands. E: each saves that chain minus the lane's own 3-10 s (V: codai's
+    25,155-entry tree, Normal, under load), ~0.1 h/day of lock.
+  - 22.1/day found no own-tree verdict and ran the cloud gate inside the lock: hold p50 243 s, 2.21 h/day. The lane
+    alone cannot help them; L3a-2 can.
+
+  Known gap, not widened (AGENTQ r3's review; codai backlog 64, WS5): codai's cloud `gate:land` has no `origin/main`
+  in its checkout, so `check-tracker-claims` judges `landed:<sha>` claims against HEAD and `tracker-evidence` skips.
+  An own-tree verdict for a plan/docs change can therefore carry a claim for a sha that is not on main. The wrapper's
+  reuse has the same gap today; WS5's codai fix (fail loudly, never skip) closes both paths.
+
+  Follow-up (AGENTQ r3's review, perf): in a lane-enabled repo, every non-green land runs `merge-base` +
+  `diff --name-status` inside the lock before it learns that it is not docs-class. The fix: reuse the land's
+  changed-path list, or stop at the first non-exempt path.
+
+- **L3a-2: the own-tree verdict before the lock, for docs-class lands.** An own tree does not move with main, so a
+  verdict made while the ticket waits stays valid however many lands intervene. Decision 1's 0/283 was about
+  gate-tree keys, so it does not apply here.
+
+  - (i) ACCEPTED as a fleet rule (coordinator, 2026-12-28; stated in every docs-only GO). Before queueing, the agent
+    runs codai's land gate once in its own slot:
+    `agentq run -Resource verify:codai -Where local -- pwsh -NoProfile -File scripts/ops/cloud-land-gate.ps1`. The
+    wrapper reuses that verdict today; the lane credits it from the 21:00Z stack. Code lands stay NO_PREGATE.
+  - (ii) Later: the same run made automatic in a rented slot (never the caller's: hazard 57). It needs its own GO
+    with (i)'s numbers (hold p50, lock h/day, cloud runs moved), behind a flag, shadow first.
+
+  E: the 22.1/day in-lock cloud gates of docs lands leave the lock. Hold p50 243 s -> ~90 s, ~0.9 h/day of lock
+  (D: 22.1/day x (243 - 90) s). Cloud gate runs move rather than multiply; the extra runs are only for lands that
+  never reach the lock.
+
 - **Row-keyed CSV merge (L3b):** a merge driver for tracker CSVs (codai `plan/*.csv`) keyed by the row id, so two
   lands that touch different rows merge; two different edits of the same row still conflict, loudly, with markers
   around that row only. V: 17 CSV conflicts in 7 d (`plan/kodwen-serving-plan.csv` 16, `plan/kodwen-infra-plan.csv`
@@ -141,6 +201,60 @@ ticket); agentq provides the verdict path. E: push phase p50 15 s -> < 3 s, max 
   ~3.6 KB: the driver parses CSV, keys on a header named `id` or `item`, else the first column unique in all three
   versions, and falls back to git's text merge on anything it cannot key (duplicate ids, header change).
 
+  Status (V): landed on codai main as `1af715562991` (2026-12-28 13:13:56Z).
+
+  - 3 commits, 6 files, +441/-1: `scripts/ci/csv-row-merge.mjs` with its tests, `.gitattributes`
+    `plan/**/*.csv merge=csvrow`, and `gate:csv-row-merge` in `gate:chain`.
+  - Landed tree == in-lock gate tree `c46f852587c5` (cloud run 20261228-131106-1e61b5, 187 members PASS).
+  - Replayed on the 14 replayable CSV land conflicts of 12-21..28: 13 merge; the same-row one still conflicts.
+  - It stays inert until agentq names the driver per land (`-c merge.csvrow.driver=...`), the agentq half, which is
+    next.
+
+  Lesson (V): the first land went red at `gate:census`, then a rehearsal went red at `gate:ci-crosscheck`. A new
+  `gate:chain` member needs two more edits in the same commit: the census baseline (`gate-census.test.mjs`
+  `PRE_PATCH_MEMBERS`) and the CI door (`gate-fast-members.mjs` `FAST_MEMBERS`). One full, non-bail rehearsal on the
+  cloud pool shows every remaining red in one run.
+
+### D4b. The thin in-lock gate wrapper (W): design note
+
+Today (V), the in-lock gate is a chain of processes around ~100-180 s of remote work:
+
+- the holder runs `agentq run -Resource verify:<repo>` (a queue ticket);
+- that runs `run-build.ps1` (log, lock, wedge watch);
+- that runs codai `cloud-land-gate.ps1` (P1 refusals, own-tree reuse through `node green-ledger.mjs`, member claim);
+- that runs `agentq run -Where cloud` (bundle, upload, poll, autoscaler `-Demand` launch);
+- then `node cloud-gate-verdict.mjs judge --record`, then `node green-ledger.mjs put`.
+
+In all: 4 pwsh, 3 node, and the git calls between them. Local cost: p50 72 CPU-s and 71-150 local processes per gate
+(7 d, 745 runs). The wrapper-only phases after L1 (V, land:codai holds, W1 07:23-09:17Z, n = 13): gate launch 31 s,
+verify-queue wait 16 s, local work before the cloud call 48 s, the judge after it 5 s, the return 1.4 s (p50 each),
+of a 494 s hold. W2 (09:17-11:13Z, n = 10): 30 / 6 / 70 / 10 / 2.3 s of 532 s.
+
+What leaves the lock (one ticket each, red-first, before/after CPU-s and seconds from the same instrument):
+
+- **W1, the `verify:<repo>` hop of an IN-LOCK gate.** The holder already serialises on `land:<repo>`; the verify
+  ticket only adds a pwsh start and a queue. That queue can hold the lock behind an agent's own cloud gate in
+  `verify:codai`: 0.51 h/day (1 d), 53.6 h over 7 d, max 42 min. Instead the holder calls `run-build.ps1` directly,
+  which already short-circuits its own build ticket through `AGENTQ_HELD`.
+- **W2, member choice outside the lock.** The autoscaler keeps a warm claim and a live-member snapshot, instead of
+  `-ListLive` inside the gate (seen: "ListLive timed out after 90 s").
+- **W3, the cloud client in-process.** The wrapper's inner `agentq run -Where cloud` (the 4th pwsh) becomes a
+  dot-sourced call. Polling stays in-process GCS reads.
+
+What evidence stays (unchanged):
+
+- the runner's attest line for the exact tree (ADR 0023);
+- the remote exit;
+- the PASS that `cloud-gate-verdict.mjs` records for the exact tree (the pre-push hook's `verify --tree`);
+- the own-tree record in the green ledger;
+- agentq's `Test-GateEvidence` on the gate's log.
+
+codai's wrapper stays the policy owner (P1 refusals, reuse, claims, exits 64/65/66). W removes hops around it, not its
+checks.
+
+E: per in-lock gate, local processes 71-150 -> ~15 and local CPU 72 -> ~15 CPU-s. The five wrapper phases, ~102-118 s
+at p50 after L1, become ~25 s. Across ~180 gates/day that is ~2.9 CPU-h/day less host load and ~75-95 s off hold p50.
+
 ### D5. The host-load budget
 
 1. **Priority.** The critical path runs at Normal: the land holder and everything it spawns, the gate wrapper's local
@@ -153,22 +267,68 @@ ticket); agentq provides the verdict path. E: push phase p50 15 s -> < 3 s, max 
    leases). V (AGENTQ r3, 12-28): brivio's P1 lease (OS-CORE) waited 28.5 min behind the hold with 5 brivio leases
    waiting at once. Load-held lease waiters get a rank (priority, then FIFO), and a coordinator-designated P1 is
    admitted first, not around the hold.
+
+   L1, measured (V: land:codai holds by acquire time from the journal; W0 = 03:33-07:23Z, before L1, n = 10;
+   W1 = 07:23-09:17Z, L1 only, n = 13):
+
+   - hold p50 773 -> 494 s (-36 %), p90 2,958 -> 832 s (-72 %);
+   - the in-lock local gate work before the cloud call: p50 347 -> 48 s, p90 1,500 -> 74 s;
+   - the judge after it: p50 51 -> 5 s.
+
+   What grew is what L1 does not cover, and it grew with load (startProbe p50 468 -> 689 ms): prep 71 -> 103 s and
+   push 32 -> 48 s (p50). Those are D3's and D4b's targets. Caveats: n = 23 post-L1 holds through 11:13Z, under the
+   40 the coordinator asked for; the stray-reaper runaway (item 2) ran through all three windows, so the after-windows
+   are biased against the lever, not for it.
+
 2. **Where the CPU goes, and who owns each item.** Process churn 745/min: `git diff` from the Copilot app host 42/min
    (the app's owner); conhost 202/min (agentq starts non-interactive children with `CREATE_NO_WINDOW`, so no console
    host); hook shell processes 113/min (one node process per hook instead of sh pipelines); pwsh 60/min (agentq verbs
-   become thin clients of the daemon, D7). The in-lock gate wrapper's 72 CPU-s p50 per run is its own ticket
-   (target < 10 CPU-s: bundle, submit, poll at a long interval, judge on the runner).
-3. **Defender (2.2 cores avg, 3.2 max): no change.** The owner's standing rule (program brief, HOST LOAD,
-   2026-12-27 ~00:45Z): "NO Defender exclusions or other host-protection changes to make tests faster." The default
-   is therefore no change to host protection; the host relief comes from this section's other levers (Normal priority
-   on the critical path with ordered admission, and the process churn). Listed for completeness only: (a) a Dev Drive
-   (ReFS) for `E:\gh\.wt`, `E:\gh\.scratch` and the pnpm stores with Defender's performance mode (asynchronous
-   scanning; files are still scanned) is also a host-protection change, so it exists only if the owner reopens the
-   rule; (b) path exclusions for `E:\gh\.wt`, `E:\gh\.scratch`, `%USERPROFILE%\.codai`, `E:\.pnpm-store`,
-   `%LOCALAPPDATA%\pnpm\store` (no on-access scan in those trees) are excluded by the rule; (c) process exclusions for
-   git, node and pwsh are excluded by the rule and too broad in any case. The 2.2 cores are the service's own CPU;
-   the synchronous scan time inside each process's file opens is extra and would need an admin
-   `New-MpPerformanceRecording` to attribute.
+   become thin clients of the daemon, D7). The in-lock gate wrapper's 72 CPU-s p50 per run is ticket W (D4b).
+   V (coordinator 2b67e1b5, 2026-12-28, the root cause of the day's host incident): the daily `codai-stray-reaper` run
+   sized a directory with `EnumerateFiles('*', AllDirectories)`, which FOLLOWS pnpm junctions.
+   - It ran from 02:50Z until it was killed at 11:27Z: 4-5 M directory handles growing ~5,000/s, ~1 core. Every handle
+     was under one scratch tree's `node_modules\.pnpm`.
+   - Its log has no 'done' line since 12-22.
+   - No time limit could stop it. The limit was PT72H, and the task starts the reaper through `hidden-run.vbs`
+     without `--wait`, so neither a limit nor IgnoreNew reaches the child.
+   - The task is disabled until ticket R lands: a bounded walk that skips reparse points, `--wait`, and PT2H.
+   - V (live, 13:27Z): 20 of the 70 `hidden-run.vbs` tasks run without `--wait`. `--wait` fits one-shot ticks only,
+     not service launchers, so each one is classified before it changes (git-autosync's is AGENTQ r3's backlog 68).
+3. **Defender: the owner reversed the 12-27 rule at ~09:05Z on 2026-12-28.** Verbatim: "But I approve Defender
+   exclusions and other host protection changes to the drive to make it faster". He chose the scope: dev folders
+   only.
+
+   - Applied through his UAC click, 09:16:49-09:16:59Z (V, coordinator 2b67e1b5, from the elevated script's log):
+     `Add-MpPreference -ExclusionPath` with `E:\gh`, `E:\.pnpm-store`, `C:\Users\vladu\AppData\Local\pnpm\store`,
+     `C:\Users\vladu\AppData\Local\pnpm-cache` and `C:\Users\vladu\.codai` (5/5 present after), and
+     `EnableLowCpuPriority = True` (scheduled scans only).
+   - Left out: process exclusions; tamper protection and real-time protection, which stay on; the 22 exclusion paths
+     that existed before, which were neither read nor changed. Not pursued: a Dev Drive with Defender's performance
+     mode.
+   - Already in place: `E:\gh` is not in the Windows Search index, last-access updates are off, and 8dot3 names are
+     disabled on E:.
+   - Undo, owner click only: `Remove-MpPreference -ExclusionPath` with the same 5 paths, plus
+     `Set-MpPreference -EnableLowCpuPriority $false`.
+
+   Measured, split at 09:16:49Z (V):
+
+   - MsMpEng cores: before, spot samples only (2.2 at 07:10Z over 10 s; 1.83 at 09:07Z over 31 s). After: 1.70 avg /
+     2.79 p90 (09:47-11:13Z, n = 173 samples at 30 s) and 1.63 / 2.73 after the reboot, with the stray-reaper off
+     (13:12-13:23Z, n = 23). Total CPU p50 100 % in both windows.
+   - land:codai hold p50: 494 s (W1, L1 only) -> 532 s (W2, L1 + Defender); startProbe p50: 689 -> 1,118 ms.
+   - Git, after only: a slot's `git status` p50 2.26 s (n = 18); the shared clone's `git status -uno` 0.09-0.62 s
+     after the reboot; one `git --version` spawn took 12.1 s.
+   - deploy release step: p50 39.9 s (n = 4, W1); none in W2.
+
+   Verdict: NO visible MsMpEng drop, and nothing in the land numbers is attributable to the exclusions. The host
+   stayed saturated, which is the D3 class (process creation itself starves). D: MsMpEng's CPU is not the whole cost:
+   an on-access scan blocks the process that opens the file, so the exclusions can shorten those waits without
+   lowering MsMpEng's CPU. No file-open latency was measured before 09:16Z, so that benefit is neither shown nor
+   ruled out. D: path exclusions do not cover what still costs CPU, so the candidates are process-launch scans and
+   AMSI scans of every PowerShell script block (pwsh starts at ~60/min). Next: one elevated 5-min
+   `New-MpPerformanceRecording` + `Get-MpPerformanceReport` (top paths, processes, extensions), owner's click. Any
+   further exclusion is the owner's decision.
+
 4. **Off the host vs. on it.** Off: every gate (codai land gates and pre-commit hooks already are), the verdict
    judgement (the runner), the predictor's gates. On, by necessity: git object and ref work for the merge and the
    push, lease bookkeeping, the guard decisions, the agents' own editors and terminals.
@@ -228,30 +388,33 @@ OQ-025's analogue is a warm devcloud workspace.
 
 Each item is one ticket, red-first, measured before and after with the same instrument, landed on an exact-sha GO.
 
-| #   | ticket                                                                     | owner       | E effect                                    |
-| --- | -------------------------------------------------------------------------- | ----------- | ------------------------------------------- |
-| 0   | instruments: `land-phases` record, profile parser, timings log dirs, tools | AGENTQ-PERF | every later number from one instrument      |
-| 0b  | stable owner identity on publish/commit/backup events                      | AGENTQ-PERF | 636 ownerless refs -> 0 new ones            |
-| L1  | Normal in-lock path (live via watcher; codified)                           | AGENTQ r3   | ~4-6 h/day of lock (measured at ~12:00Z)    |
-| L3a | docs/tracker fast lane (path check + the repo's own validators)            | AGENTQ-PERF | ~2 h/day of lock; docs land < 60 s          |
-| L3b | CSV row merge driver (codai `plan/*.csv`)                                  | AGENTQ-PERF | adjacent-row conflicts -> 0                 |
-| W   | thin gate wrapper (72 -> < 10 CPU-s local per gate)                        | AGENTQ-PERF | ~3.5-4 CPU-h/day less load; shorter gate    |
-| A   | ordered admission for load-held lease waiters (P1 first)                   | AGENTQ-PERF | a P1 lease no longer waits 28.5 min         |
-| G   | agentq's own land gate under load: load-scaled suite limit or off-host     | AGENTQ-PERF | no suite killed at 25 min with 0 failures   |
-| L2  | predicted pre-gate, rank <= 2, rented slot, flag off, shadow (after 57)    | AGENTQ-PERF | shadow report; then ~9-10 h/day of lock     |
-| D3  | constant-time pre-push (codai hook)                                        | codai owner | push p50 15 s -> < 3 s                      |
-| D1  | verdict-only lock with fallback                                            | AGENTQ-PERF | hold p50 -> < 10 s once D2 predicts         |
-| D2  | full train (W = pool), batch + bisect outside the lock                     | AGENTQ-PERF | wait p90 < 5 min, then < 60 s               |
-| D6  | notify (inbox first) + D8 unlanded detector report                         | AGENTQ-PERF | retry gap 11.8 % of r2l -> < 3 %; 0 UNKNOWN |
-| D7  | daemon (OQ-020..024) + warm slot pool (OQ-025)                             | tbd         | verb < 300 ms; lease-to-ready < 20 s        |
-| D9  | hub metric history + regression alerts                                     | tbd         | regressions seen the same day               |
+| #     | ticket                                                                           | owner                    | E effect                                               |
+| ----- | -------------------------------------------------------------------------------- | ------------------------ | ------------------------------------------------------ |
+| 0     | instruments: `land-phases` record, profile parser, timings log dirs, tools       | AGENTQ-PERF              | every later number from one instrument                 |
+| 0b    | stable owner identity on publish/commit/backup events                            | AGENTQ-PERF              | 636 ownerless refs -> 0 new ones                       |
+| L1    | Normal in-lock path (live via watcher since ~07:23Z; codified)                   | AGENTQ r3                | V: hold p50 773 -> 494 s, p90 2,958 -> 832 s           |
+| L3a   | docs lane: the holder credits a cloud own-tree verdict (built, GO'd)             | AGENTQ-PERF              | ~0.1 h/day of lock alone; carries L3a-2                |
+| L3a-2 | docs lands gate their own tree before queueing: (i) fleet rule, (ii) rented slot | coordinator; AGENTQ-PERF | docs hold p50 243 -> ~90 s; ~0.9 h/day of lock         |
+| L3b   | CSV row merge driver: codai landed (`1af715562991`); agentq passes `-c` next     | AGENTQ-PERF              | adjacent-row conflicts -> 0                            |
+| R     | stray-reaper: bounded walk that skips reparse points; `--wait`; PT2H             | AGENTQ-PERF              | no runaway walk (12-28: ~1 core, 4-5 M handles, 8.6 h) |
+| W     | thin gate wrapper (D4b: 72 -> ~15 CPU-s local per gate)                          | AGENTQ-PERF              | ~2.9 CPU-h/day less load; hold p50 -75-95 s            |
+| A     | ordered admission for load-held lease waiters (P1 first)                         | AGENTQ-PERF              | a P1 lease no longer waits 28.5 min                    |
+| G     | agentq's own land gate under load: load-scaled suite limit or off-host           | AGENTQ-PERF              | no suite killed at 25 min with 0 failures              |
+| L2    | predicted pre-gate, rank <= 2, rented slot, flag off, shadow (after 57)          | AGENTQ-PERF              | shadow report; then ~9-10 h/day of lock                |
+| D3    | constant-time pre-push (codai hook)                                              | codai owner              | push p50 15 s -> < 3 s                                 |
+| D1    | verdict-only lock with fallback                                                  | AGENTQ-PERF              | hold p50 -> < 10 s once D2 predicts                    |
+| D2    | full train (W = pool), batch + bisect outside the lock                           | AGENTQ-PERF              | wait p90 < 5 min, then < 60 s                          |
+| D6    | notify (inbox first) + D8 unlanded detector report                               | AGENTQ-PERF              | retry gap 11.8 % of r2l -> < 3 %; 0 UNKNOWN            |
+| D7    | daemon (OQ-020..024) + warm slot pool (OQ-025)                                   | tbd                      | verb < 300 ms; lease-to-ready < 20 s                   |
+| D9    | hub metric history + regression alerts                                           | tbd                      | regressions seen the same day                          |
 
 ## Consequences
 
 - The lock stops being the bottleneck once the gate leaves it: E hold p50 < 10 s, land wait p90 < 5 min, then < 60 s,
   ready-to-landed p90 < 15 min. Until D2 predicts, L1 + L3 + L2 cut the lock from 23.2 to ~7-9 h/day (E).
 - Cloud gate runs grow by the speculation waste (~f·W/2 per land) and the pool sizes from the live members (ADR 0021).
-- The invariant is unchanged: the landed tree is the gated tree, checked in the lock; a miss falls back to today.
+- The invariant is unchanged: the landed tree is the gated tree, checked in the lock; a miss falls back to today. The
+  one exception is the existing docs-class own-tree credit (ADR 0030), which L3a keeps to the same evidence.
 - Nothing is deleted: the unlanded detector classifies and recommends.
 
 ## Rejected
@@ -259,8 +422,11 @@ Each item is one ticket, red-first, measured before and after with the same inst
 - **Lift NO_PREGATE as it is.** 0 of 283 reuses once one land intervenes; +3.2-8.6 CPU-h/day; 57 exposure.
 - **A second land lock.** Two concurrent pushes to `main` race; only predicted trees let lands overlap safely.
 - **Everything at Normal.** The run queue is the problem; priority without admission moves the starvation around.
-- **Trusting a verdict across bases.** A verdict for main + topic says nothing about main' + topic (ADR 0023); the
-  fast lane does not do this either: its validators run on the exact merged tree.
+- **Trusting a verdict across bases.** A verdict for main + topic says nothing about main' + topic (ADR 0023). The
+  docs lane does not do this either. It credits only the own-tree verdict codai's wrapper already credits (ADR 0030),
+  whose key is the content of the changed paths, not a base.
 - **A paths-only check with no validators.** codai's cheap gates read exactly the docs and tracker paths (mojibake,
   tracker row loss, claims, evidence); skipping them would let a malformed tracker row reach main and fail every
-  later land.
+  later land. The docs lane is not this: it needs a verdict in which those validators ran on the land's own tree.
+- **The in-holder validator lane (L3a's first design).** It needs ~75-100 node processes per docs land at Normal
+  under load: minutes per land, slower than today's reuse.
