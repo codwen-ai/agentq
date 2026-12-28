@@ -3150,8 +3150,20 @@ function Invoke-Commit {
           }
         }
         $pushed = $false
+        # Ticket 63 (2026-12-28): the commit step honours a caller's HUSKY=0 / SKIP_HOOKS (the os-error-448 allowance for a
+        # PRE-COMMIT hook that cannot run in an agent process), but this process then pushed with them too: husky 9 exits 0
+        # at once (`[ "${HUSKY-}" = "0" ] && exit 0`) and the PRE-PUSH gates never ran - 5 brivio pushes went out unhooked
+        # that day. The push child gets the land's own list removed (Get-HookBypassEnv); this process keeps them, and the
+        # removal is said and journalled.
+        $bypass = @(Get-HookBypassEnv)
+        $unset = @($bypass | ForEach-Object { $_.names })
+        $bypassLabels = @($bypass | ForEach-Object { $_.label })
+        if ($bypass.Count) {
+          Write-Output "agentq: removed $($bypassLabels -join ', ') from the push's environment - the push runs the repo's real pre-push hook (the commit step kept your setting)"
+          Write-Journal @{ event = 'push-env-scrubbed'; resource = $resPush; vars = $bypassLabels; sha = $sha; branch = $branch; reason = 'a push runs the repo''s real pre-push hook; these switches would have skipped it'; repo = $repo.Name }
+        }
         for ($i = 1; $i -le 4 -and -not $pushed; $i++) {
-          $pushOut = @(Invoke-GitNet @('-C', $repo.Top, 'push', '-q', 'origin', "HEAD:$branch") -TimeoutSec (Get-GitPushTimeoutSec))
+          $pushOut = @(Invoke-GitNet @('-C', $repo.Top, 'push', '-q', 'origin', "HEAD:$branch") -TimeoutSec (Get-GitPushTimeoutSec) -UnsetEnv $unset)
           if ($LASTEXITCODE -eq 0) { $pushed = $true; break }
           # Only a lost race (remote moved) is worth fetch+merge+retry. A pre-push hook
           # rejection (failing gates) would re-run the gates 4x in silence and look frozen.
@@ -3163,7 +3175,7 @@ function Invoke-Commit {
           if (-not ($pushOut -match 'non-fast-forward|fetch first|rejected .*\(stale|Updates were rejected|failed to update ref|cannot lock ref')) {
             $pushOut | Select-Object -Last 25 | ForEach-Object { [Console]::Error.WriteLine($_) }
             Write-Journal @{ event = 'push-failed'; resource = $res; sha = $sha; branch = $branch; repo = $repo.Name }
-            throw "push failed (not a race: pre-push hook or remote refused; output above). Commit $sha is local - fix and push again."
+            throw "push failed (not a race: pre-push hook or remote refused; output above).$(if ($bypass.Count) { " The pre-push hook ran for real: agentq removed $($bypassLabels -join ', ') for the push, so fix what it reports - setting them again cannot skip it." }) Commit $sha is local - fix and push again."
           }
           Invoke-GitNet @('-C', $repo.Top, 'fetch', '-q', 'origin', $branch) | Out-Null
           # A merge in a shared clone must never touch another agent's uncommitted files.
@@ -4083,7 +4095,7 @@ $script:AqHelp = [ordered]@{
   'metrics' = @{ g = 'Fairness & overrides (v3)'; u = 'metrics [-Hours 24] [-Json]'; d = 'wait/hold p50/p90 per resource x lane x kind'; e = 'agentq metrics -Hours 24' }
   'probe' = @{ g = 'Fairness & overrides (v3)'; u = 'probe [-Force] [-Json]'; d = 'take a load sample now (start latency + seconds since input) -> == LOAD / == AGENTS'; e = 'agentq probe -Force' }
   'rotate' = @{ g = 'Fairness & overrides (v3)'; u = 'rotate'; d = 'archive the journal now (sweep does it above journalRotateMB)'; e = 'agentq rotate' }
-  'commit' = @{ g = 'Commit'; u = 'commit -Purpose "why" -Message "type(scope): msg" -Paths a,b [-NoPush]'; d = 'add+commit ONLY those paths under commit:<repo>, trailers, fetch+merge+push with retry'; e = 'agentq commit -Purpose "fix the parser" -Message "fix(agentq): accept -help" -Paths ps/bin/agentq.ps1' }
+  'commit' = @{ g = 'Commit'; u = 'commit -Purpose "why" -Message "type(scope): msg" -Paths a,b [-NoPush]'; d = 'add+commit ONLY those paths under commit:<repo>, trailers, fetch+merge+push with retry; the push always runs the repo''s real pre-push hook (HUSKY=0, SKIP_HOOKS & co. are removed for the push only)'; e = 'agentq commit -Purpose "fix the parser" -Message "fix(agentq): accept -help" -Paths ps/bin/agentq.ps1' }
   'mark' = @{ g = 'Marks'; u = 'mark -Resource R -State frozen|blocked|clear -Reason "..."'; d = 'freeze/block a resource: run and acquire refuse it and print the reason'; e = 'agentq mark -Resource deploy:codai:gateway -State frozen -Reason "incident: 500s since 08:12Z"' }
   'break' = @{ g = 'Marks'; u = 'break -Resource R [-Id <ticket>] -Reason "..."'; d = 'remove a stale/stuck/dead ticket (never a live, healthy holder)'; e = 'agentq break -Resource build:codai -Reason "holder pid is dead"' }
   'lease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease -Purpose "why" [-Slot task-2|scratch-1|release] [-Branch b] [-Ref r] [-Wait [-MaxMin n]] [-Hold [-HoldMin n]] [-Exclusive]'; d = 'take a worktree slot; prints the path (exit 0). -Wait polls, exit 7 = bound expired, 3 = frozen. -Exclusive = own the worktree: never reuse a slot this session holds, never take one whose holder is still alive (deploy-clean)'; e = 'agentq lease -Purpose "long task" -Wait -MaxMin 5' }
