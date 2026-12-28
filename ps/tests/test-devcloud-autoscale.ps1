@@ -278,6 +278,102 @@ if ($rmFns.Count -eq 1) {
   Remove-Item function:\Update-Config -ErrorAction SilentlyContinue
 }
 
+# --- (a-i) 2026-12-28: ONE pass at a time, machine-wide -------------------------------------------------------------
+# The 12-25 incident replayed against the REAL tool in a sandbox. Three passes from two invokers each created `codai-b4`
+# (3 node-created events in 3 zones within 3 min; two of the VMs were never registered). Here pass A is held INSIDE its
+# create (a fake dev-vm-provision.ps1 records the create and waits for a sentinel) while pass B starts. Without a pass
+# lock B plans the same spawn and creates too (2 creates); with it B journals 'autoscale-skip' and exits 0 (1 create).
+# A fake gcloud (node, first on PATH) answers: one RUNNING primary `tst`, two fresh queue entries, a free burst cell.
+# Both passes run against their own AGENTQ_HOME, so the lock name never touches the live autoscaler's.
+$node = Get-Command node -ErrorAction SilentlyContinue
+Check 'node is available for the fake gcloud' ([bool]$node)
+if ($node) {
+  $sbRoot = Join-Path ([IO.Path]::GetTempPath()) ('aq-autoscale-pass-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+  $sbHome = Join-Path $sbRoot 'home'; $sbBin = Join-Path $sbRoot 'bin'
+  New-Item -ItemType Directory -Force $sbHome, $sbBin | Out-Null
+  $sbTool = Join-Path $sbRoot 'devcloud-autoscale.ps1'
+  Copy-Item -LiteralPath $tool -Destination $sbTool
+  $creates = Join-Path $sbRoot 'creates.log'; $release = Join-Path $sbRoot 'release'
+  # no param block: the tool passes named args (-Source, -Name, ...) and a script without one gets them all in $args
+  Set-Content -LiteralPath (Join-Path $sbRoot 'dev-vm-provision.ps1') -Encoding utf8 -Value @'
+$name = ''; for ($i = 0; $i -lt $args.Count - 1; $i++) { if ("$($args[$i])" -eq '-Name') { $name = "$($args[$i + 1])" } }
+Add-Content -LiteralPath (Join-Path $PSScriptRoot 'creates.log') -Value "$name $PID"
+$t = [DateTime]::UtcNow.AddMinutes(10)
+while (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'release')) -and [DateTime]::UtcNow -lt $t) { Start-Sleep -Milliseconds 250 }
+exit 0
+'@
+  Set-Content -LiteralPath (Join-Path $sbBin 'fake-gcloud.mjs') -Encoding utf8 -Value @'
+import fs from 'node:fs';
+const a = process.argv.slice(2);
+if (process.env.FAKE_GCLOUD_LOG) fs.appendFileSync(process.env.FAKE_GCLOUD_LOG, a.join(' ') + '\n');
+const out = (s) => { process.stdout.write(s + '\n'); process.exit(0); };
+if (a[0] === 'storage' && a[1] === 'ls') {
+  const ts = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+  out(['gs://x/ws/tst/queue/:', `gs://x/ws/tst/queue/${ts}-a1b2c3.json`, `gs://x/ws/tst/queue/${ts}-d4e5f6.json`].join('\n'));
+}
+if (a[0] === 'compute' && a[1] === 'instances' && a[2] === 'list') out(JSON.stringify([{ name: 'ws-tst', zone: 'https://www.googleapis.com/compute/v1/projects/p-test/zones/europe-west9-a', status: 'RUNNING', labels: { app: 'devcloud' } }]));
+if (a[0] === 'compute' && a[1] === 'regions' && a[2] === 'describe') out(JSON.stringify({ quotas: [{ metric: 'N2_CPUS', limit: 100, usage: 0 }, { metric: 'CPUS', limit: 100, usage: 0 }, { metric: 'INSTANCES', limit: 24, usage: 0 }, { metric: 'DISKS_TOTAL_GB', limit: 4096, usage: 0 }, { metric: 'SSD_TOTAL_GB', limit: 500, usage: 0 }] }));
+if (a[0] === 'storage' && a[1] === 'cat') process.exit(1);
+process.exit(0);
+'@
+  Set-Content -LiteralPath (Join-Path $sbBin 'gcloud.cmd') -Encoding ascii -Value '@node "%~dp0fake-gcloud.mjs" %*'
+  $sbCfg = Join-Path $sbRoot 'agentq-config.json'
+  [ordered]@{
+    cloudRegistry   = [ordered]@{ tst = [ordered]@{ project = 'p-test'; zone = 'europe-west9-a' } }
+    cloudWorkspaces = [ordered]@{ tst = @('tst') }
+    cloudAutoscale  = [ordered]@{ enabled = $true; maxNodesPerStem = [ordered]@{ tst = 3 }; reserve = [ordered]@{ tst = 0 }; machineType = 'n2-standard-32'; bootDiskType = 'pd-balanced'; bootDiskGb = 250; burstTargets = @([ordered]@{ project = 'p-test'; zone = 'europe-west10-a' }) }
+  } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $sbCfg -Encoding utf8
+  $envKeep = @{}; foreach ($k in 'AGENTQ_HOME', 'AGENTQ_CONFIG', 'AGENTQ_NO_SIGNAL', 'AGENTQ_SESSION', 'FAKE_GCLOUD_LOG', 'PATH') { $envKeep[$k] = [Environment]::GetEnvironmentVariable($k) }
+  $env:AGENTQ_HOME = $sbHome; $env:AGENTQ_CONFIG = $sbCfg; $env:AGENTQ_NO_SIGNAL = '1'; $env:AGENTQ_SESSION = 'autoscale-pass-test'
+  $env:FAKE_GCLOUD_LOG = Join-Path $sbRoot 'gcloud.log'; $env:PATH = "$sbBin;$($envKeep['PATH'])"
+  function Wait-Until([scriptblock]$cond, [int]$sec) { $t = [DateTime]::UtcNow.AddSeconds($sec); while ([DateTime]::UtcNow -lt $t) { if (& $cond) { return $true }; Start-Sleep -Milliseconds 500 }; [bool](& $cond) }
+  function Get-SbJournal { @(Get-Content -LiteralPath (Join-Path $sbHome 'journal.jsonl') -ErrorAction SilentlyContinue | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} }) }
+  function Get-Creates { @(Get-Content -LiteralPath $creates -ErrorAction SilentlyContinue | Where-Object { $_ }) }
+  $passArgs = @('-NoProfile', '-File', "`"$sbTool`"", '-Ws', 'tst', '-Demand', '-Apply', '-Quiet')
+  $pa = $null; $pb = $null; $pc = $null; $holder = $null
+  try {
+    $pa = Start-Process -FilePath 'pwsh' -ArgumentList $passArgs -PassThru -WindowStyle Hidden
+    $aInside = Wait-Until { @(Get-Creates).Count -ge 1 } 600
+    Check 'pass A reached its create and is held there' $aInside "creates=$(@(Get-Creates).Count) gcloud calls=$(@(Get-Content $env:FAKE_GCLOUD_LOG -ErrorAction SilentlyContinue).Count)"
+    $pb = Start-Process -FilePath 'pwsh' -ArgumentList $passArgs -PassThru -WindowStyle Hidden
+    # B either exits (the lock) or reaches a create of its own (no lock) - never wait on wall clock alone
+    $null = Wait-Until { $pb.HasExited -or @(Get-Creates).Count -ge 2 } 600
+    $bExited = $pb.HasExited
+    $bCode = if ($bExited) { $pb.ExitCode } else { $null }
+    New-Item -ItemType File -Force -Path $release | Out-Null
+    $null = $pa.WaitForExit(300000); $null = $pb.WaitForExit(300000)
+    $cr = @(Get-Creates)
+    Check 'two overlapping passes create ONE node' ($cr.Count -eq 1) "creates: $($cr -join ' | ')"
+    Check 'the second pass exits 0 without waiting for the first' ($bExited -and $bCode -eq 0) "exited=$bExited code=$bCode"
+    $j = @(Get-SbJournal)
+    Check "the second pass journals 'autoscale-skip'" (@($j | Where-Object { $_.event -eq 'autoscale-skip' }).Count -eq 1) "events: $((@($j | ForEach-Object event) | Group-Object | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ',')"
+    Check 'exactly one node-created (tst-b1)' (@($j | Where-Object { $_.event -eq 'node-created' -and $_.node -eq 'tst-b1' }).Count -eq 1 -and @($j | Where-Object { $_.event -eq 'node-created' }).Count -eq 1)
+    # ABANDONED: a pass that died holding the lock must not wedge every later pass. A named mutex disappears with its
+    # last handle (a holder that dies ALONE leaves nothing behind), so the suite keeps its own handle open while the
+    # holder takes the lock and exits without releasing it: the OS then marks it abandoned, and the next pass must take
+    # it over, journal it, run, and release it.
+    $mxName = 'Global\devcloud-autoscale-pass-' + ($sbHome.ToLowerInvariant() -replace '[^a-z0-9]', '_')
+    $keepOpen = [Threading.Mutex]::new($false, $mxName)
+    try {
+      $holder = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', "`$m = [Threading.Mutex]::new(`$false, '$mxName'); [void]`$m.WaitOne(); exit 0") -PassThru -WindowStyle Hidden
+      $null = $holder.WaitForExit(600000)
+      $pc = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', "`"$sbTool`"", '-Ws', 'tst', '-Quiet') -PassThru -WindowStyle Hidden
+      $null = $pc.WaitForExit(600000)
+      $j2 = @(Get-SbJournal)
+      Check "a pass after an abandoned lock takes it over and journals 'autoscale-pass-abandoned'" (@($j2 | Where-Object { $_.event -eq 'autoscale-pass-abandoned' }).Count -eq 1) "events: $((@($j2 | ForEach-Object event) | Group-Object | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ',')"
+      $free = $false
+      try { $free = $keepOpen.WaitOne(0) } catch { $free = $false; try { $keepOpen.ReleaseMutex() } catch {} }
+      if ($free) { $keepOpen.ReleaseMutex() }
+      Check '... and releases it when it ends (the lock is free, not abandoned, afterwards)' $free
+    } finally { $keepOpen.Dispose() }
+  } finally {
+    foreach ($k in $envKeep.Keys) { [Environment]::SetEnvironmentVariable($k, $envKeep[$k]) }
+    foreach ($p in @($pa, $pb, $pc, $holder)) { if ($p -and -not $p.HasExited) { try { $p.Kill($true) } catch {} } }
+    New-Item -ItemType File -Force -Path $release -ErrorAction SilentlyContinue | Out-Null
+    Remove-Item -LiteralPath $sbRoot -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
 Write-Output ("pass=$pass fail=$fail")
 # MUTATION NOTE (proven 2026-12-17, not run here): changing `(?:b)?\d+` to `\d+` in Get-WsStem fails
 # the "stem('codai-b1') = codai" case; changing Get-WantNodes' floor branch to `return $w` breaks the
