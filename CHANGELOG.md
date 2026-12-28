@@ -65,6 +65,18 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     (`live`, `lastGood`, `sticky`) is journaled on `cloud-live` when it changes, and `status` shows it. The
     `verify cloud pool` suite pins it (B7, B7b).
 
+- **A client heal no longer resets a RUNNING brivio workspace: config `cloudHealNoReset` (2026-12-28, interim for
+  ticket 73, coordinator 2b67e1b5).**
+  - Symptom: two heal resets in 40 min each killed a job claimed seconds earlier (ws-brivio 17:11Z, 1d866f;
+    ws-brivio-b2 17:47:27Z, 883212, two s after 7c9afe ended).
+  - Cause: between two jobs the shared heartbeat is as old as the previous claim and the busy marker is gone, so a
+    waiting client reads 'stale and idle' and resets the VM under the job claimed next. `agentq run -Where cloud`
+    cannot pass `-NoHeal`, and no config switch existed.
+  - Fix: `agentq-cloud.ps1` reads `cloudHealNoReset` (a workspace name, or a stem that covers its `-bN` members;
+    shipped `["brivio"]`). A due heal on a RUNNING listed workspace is journaled once as `cloud-heal-skipped`
+    (reason `config cloudHealNoReset`) and the client keeps waiting; a SUSPENDED one is still resumed, since it runs
+    no job. The `cloud heal` suite pins the matching and the op choice (`Get-CloudHealAction`).
+
 - **An agentq install no longer overwrites the Stop-hook files codai owns: one writer per installed file (2026-12-27,
   P0, coordinator 56d6cfca + WS10 95ea3469, ADR 0036).**
   - Symptom: the hotfix install at 13:45:59Z replaced the live `hooks\no-permission-stop.ps1`,
