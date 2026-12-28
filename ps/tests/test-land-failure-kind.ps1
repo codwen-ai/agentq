@@ -91,6 +91,27 @@ $r = K 1 168 @() '[gate:claude-marker] ok default test path resolves under the r
 Check 'A: a test NAME that says "bad interpreter" is not an infra signature' ($r.kind -eq 'red') "got: $($r.kind) / $($r.why)"
 $r = K 1 168 @() "all members pass`nCLOUD-LAND-GATE: FAILED (remote exit 1) - see x.log`nthe push timed out as designed"
 Check 'A: CLOUD-LAND-GATE FAILED with remote exit 1 is a content verdict -> red' ($r.kind -eq 'red') "got: $($r.kind) / $($r.why)"
+# MEASURED 2026-12-28 (brivio, GREEN's B0 pre-gate, tree 141e9f16ad): the gate ran 128 guards, printed
+# `land-gate: 127/128 green in 291 s` and the `BRIVIO-CLOUD-GATE: FAILED (remote exit 1)` trailer - a real test failure -
+# and the land called it infra ("a git network step failed") and went on to the in-lock gate. The pool's bundle-only
+# checkout has no origin, so a PASSING QA guard's `git fetch --deepen=1000 origin ... || true` prints the two fatal lines
+# below in EVERY brivio gate log: no red brivio pre-gate could quarantine its topic (4 that morning). A gate that printed
+# its own verdict RAN: whatever it says is about the content, never the machine. The excerpt keeps the real line shapes
+# (log lines 550, 1846-1847, 2182, 2185, 2189), including a passing test whose NAME quotes 'land-gate: N/N green'.
+$bvNoise = "? judge: a pass needs BOTH the runner's exit 0 and the gate's own 'land-gate: N/N green' (2.117239ms)`nfatal: 'origin' does not appear to be a git repository`nfatal: Could not read from remote repository."
+$bvLog = "land-gate: 121 CI guards + 6 gate-only guards, 8 at a time`n$bvNoise`n-- FAIL Infra guard self-tests`nland-gate: 127/128 green in 291 s; slowest: vitest 80s`n[devcloud] exit 1`nBRIVIO-CLOUD-GATE: FAILED (remote exit 1) - see x.log"
+$r = K 1 300 @() $bvLog
+Check 'A: brivio''s red verdict (127/128 green + its FAILED trailer) wins over the git-network lines -> red' ($r.kind -eq 'red') "got: $($r.kind) / $($r.why)"
+$r = K 1 300 @() "$bvNoise`nland-gate: 127/128 green in 291 s; slowest: vitest 80s"
+Check 'A: the land-gate N/M summary alone, N < M, is a content verdict -> red' ($r.kind -eq 'red' -and $r.why -match '127/128') "got: $($r.kind) / $($r.why)"
+$r = K 1 300 @() "$bvNoise`nBRIVIO-CLOUD-GATE: FAILED (remote exit 1) - see x.log"
+Check 'A: any <NAME>-GATE: FAILED (remote exit 1) trailer is a content verdict -> red' ($r.kind -eq 'red') "got: $($r.kind) / $($r.why)"
+$r = K 1 40 @() $bvNoise
+Check 'A: CONTROL the same git-network lines with NO verdict line stay infra' ($r.kind -eq 'infra' -and $r.why -match 'git network') "got: $($r.kind) / $($r.why)"
+$r = K 1 300 @() "$bvNoise`nland-gate: 128/128 green in 291 s"
+Check 'A: CONTROL an all-green summary (128/128) is no red verdict: the signature still decides (infra)' ($r.kind -eq 'infra') "got: $($r.kind) / $($r.why)"
+$r = K 1 300 @() "$bvNoise`nBRIVIO-CLOUD-GATE: cloud evidence incomplete - re-run"
+Check 'A: CONTROL a trailer that is not FAILED (remote exit 1) is no verdict (infra)' ($r.kind -eq 'infra') "got: $($r.kind) / $($r.why)"
 # MEASURED 2026-12-20 (codai ws6-tracker-mm42): `git diff --check HEAD~1` exits 2 for the errors it lists.
 $r = K 2 0 @() "plan/kodwen-multimodal-plan.csv:9: trailing whitespace.`n+2,MM-10c,recall latency`nplan/kodwen-multimodal-plan.csv:10: trailing whitespace."
 Check 'A: git diff --check''s own list makes exit 2 a content verdict -> red' ($r.kind -eq 'red' -and $r.why -match 'diff --check') "got: $($r.kind) / $($r.why)"
