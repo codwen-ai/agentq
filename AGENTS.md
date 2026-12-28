@@ -99,7 +99,8 @@ against `git hash-object <file>` for a local ref). A failed read must REFUSE the
 ## git-autosync - the only writer of a shared clone's branch
 
 Full rationale: `docs/adr/0010-git-autosync-architecture.md`. In short: it skips a repo with an operation in flight
-(`index.lock`, `MERGE_HEAD`, rebase, detached HEAD, no upstream, a held `commit:<repo>` ticket); it never drops a
+(`index.lock`, `MERGE_HEAD`, rebase, detached HEAD, no upstream, an `agentq commit` ticket whose worktree is the clone
+itself or has its branch checked out - a slot's commit never blocks it); it never drops a
 real unpushed commit (replay / hold / refuse-with-a-reason, drop only as a verified twin or a byte-identical
 `-Superseded` commit); a dirty path is resolved, never discarded (already-upstream -> staged; whitespace-only ->
 superseded with the blob kept; clean 3-way -> merged uncommitted; otherwise parked ONLY when idle >= `-ParkIdleHours`
