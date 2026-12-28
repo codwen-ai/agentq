@@ -42,8 +42,14 @@ evidence and what is still open for each row.
   `admission.probeMs`, agentq grants no new task lease and no second gate, heavy or batch build. Quick and interactive
   jobs are never held. A waiter held longer than `admission.maxHoldMin` is admitted anyway. The one build a saturated
   machine still starts is the first in rank, so a lower-priority waiter cannot start ahead of a higher-priority one.
-- `status` prints the probe and the verdict on the line `== LOAD`. Journal: `admission-hold`, `admission-override`, and
-  `loadWaitSec` on `acquired` and `lease`. `AGENTQ_NO_ADMISSION=1` opts one call out.
+- **The admission line (ticket A, 2026-12-28).** Load-held task leases of a repo form ONE line in
+  `<AGENTQ_HOME>\admission\<repo>\`, ranked by `lease -Class p1|high|normal|low` and then by first hold. Only its head is
+  admitted by the override, once the line's oldest hold reaches `admission.maxHoldMin`. A head that died or stopped
+  polling is skipped, and a retry keeps its first hold. `-Class p1|high` needs `-Reason` and is journaled
+  (`admission-class`). An unreadable line falls back to the waiter's own clock (journal `lineError`).
+- `status` prints the probe and the verdict on the line `== LOAD`, and each repo's line on `== ADMISSION LINE`. Journal:
+  `admission-hold`, `admission-override` (with class, rank and the line's first hold), and `loadWaitSec` on `acquired`
+  and `lease`. `AGENTQ_NO_ADMISSION=1` opts one call out.
 - **By owner presence and schedule.** Config `agentLimit` lets the machine-wide limit on task leases differ while the
   owner is at the keyboard (`present`), away (`away`), or away inside the night window (`night`). A value that is not
   set means `taskSlotsMachine`, so the shipped config changes no limit. `status` prints the limit in force and the
