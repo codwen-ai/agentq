@@ -6,7 +6,7 @@
 # file three times, each with its OWN fixture, and the pool runs them side by side. `all` (the default)
 # is the whole suite in one fixture, as before. No check was removed: a + b + c = all.
 #   a = 1-4, 7, 8   (the slot path, the switches, the green ledger - 8 needs the greens of 1/3 and 7)
-#   b = 5-5e, 6-6b  (the shared clone, the scratch pool, dirty slots, the lockfile skip)
+#   b = 5-5e, 5g-5h, 6-6b  (the shared clone, the scratch pool, dirty slots, slot ownership (57), the lockfile skip)
 #   c = B1-B2, A, D, C (quarantine, dirty scratch reset, placement, wrong clone)
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'), [ValidateSet('all', 'a', 'b', 'c')][string]$Part = 'all')
 $ErrorActionPreference = 'Stop'
@@ -340,6 +340,63 @@ try {
   $o = LandFrom $l7.path @('-Branch', 'p7', '-Purpose', 'land p7')
   Check '6 lockfile moved on the tip -> skipped (slot modules would be stale), gate in the queue, lands' ($code -eq 0 -and @(Ev 'land-pregate-skipped' 'p7')[0].reason -match 'lockfile' -and @(Gates '^land gate p7').Count -eq 1) $o
   Check '6 ... and the slot was never moved off its branch' ((git -C $l7.path symbolic-ref --short HEAD) -eq 'p7')
+
+  # 5g/5h (57, 2026-12-28): the pre-gate moves the HEAD of the slot it gates in, so it may only use a slot THIS session
+  #     still holds. HYBRID's task-4 lease expired at 05:33:48Z while its land waited for a GO, and the slot was re-leased
+  #     (MEMORY, then ROUTER): a land run from it would `checkout --detach` the new holder's HEAD for the whole gate.
+  #     "Another session holds it now" = the lease record handed to another session id, with a fresh heartbeat.
+  function Set-LeaseSession($l, [string]$sid) {
+    $lf = Join-Path $env:AGENTQ_HOME "leases\$repoName\$($l.slot).json"
+    $j = Get-Content -LiteralPath $lf -Raw | ConvertFrom-Json
+    $j.session = $sid
+    [IO.File]::WriteAllText($lf, ($j | ConvertTo-Json -Depth 8 -Compress))
+    Remove-Item -LiteralPath "$lf.chat" -Force -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText("$lf.hb", '')
+  }
+  # 5g. the caller stands in a slot another session holds NOW: named, journaled, never gated in, its HEAD never moved.
+  #     dev moves on first, so the rebased result is not the slot's tree: without the fix the pre-gate DETACHES that slot
+  #     (`checkout --detach`), B1's writer check then refuses the gate's own `agentq run` there, and the finally checks the
+  #     slot out AGAIN - two HEAD moves under the new holder (V 2026-12-28 on main). The reflog counts every move.
+  $l5g = Slot 'p5g'; Commit $l5g 'p5g.txt' 'p5g' 'p5g'
+  git -C $repo fetch -q origin '+refs/heads/*:refs/remotes/origin/*'; git -C $repo branch -f p5g origin/p5g 2>$null
+  AdvanceDev 'dev5g.txt' 'dev moved'
+  $head5g = git -C $l5g.path rev-parse HEAD
+  Set-LeaseSession $l5g 'other-57'
+  $rl5g = @(git -C $l5g.path reflog HEAD 2>$null).Count
+  $o = LandFrom $l5g.path @('-Branch', 'p5g', '-Purpose', 'land p5g from a slot another session holds now')
+  $rl5gAfter = @(git -C $l5g.path reflog HEAD 2>$null).Count
+  $t5g = @(GateTrees 'land pregate p5g')
+  $f5g = @(Ev 'land-pregate-foreign-slot' 'p5g')
+  Check '5g a slot another session holds now is named + journaled, and the pre-gate never gates in it' ($f5g.Count -eq 1 -and "$($f5g[0].holder)" -eq 'other-57' -and "$o" -match 'holds now' -and @($t5g | Where-Object { "$($_.root)" -eq "$($l5g.path)" }).Count -eq 0) (($t5g | ConvertTo-Json -Compress) + ' || ' + $o)
+  Check '5g ... and that slot''s HEAD never moved (no reflog entry during the land), still p5g at its own commit' ($rl5gAfter -eq $rl5g -and (git -C $l5g.path rev-parse HEAD) -eq $head5g -and (git -C $l5g.path symbolic-ref -q --short HEAD) -eq 'p5g') "reflog before=$rl5g after=$rl5gAfter"
+  Set-LeaseSession $l5g $env:AGENTQ_SESSION
+  $null = AQ unlease -Repo $l5g.path -LeaseId $l5g.leaseId -Reason 'test 5g done'
+  # 5h. the lease is LOST while the pre-gate runs (handed to another session mid-gate): the finally must not check the
+  #     slot out again - whoever holds it now owns its HEAD. The fake gate parks while FAKE_GATE_HOLD exists, for a
+  #     purpose that names a 'blocker', hence the topic name.
+  $l5h = Slot 'blocker5h'; Commit $l5h 'p5h.txt' 'p5h' 'blocker5h'
+  git -C $repo fetch -q origin '+refs/heads/*:refs/remotes/origin/*'; git -C $repo branch -f blocker5h origin/blocker5h 2>$null
+  # dev moves on, so the rebased result is NOT the slot's own tree and the pre-gate really detaches the slot onto it
+  # (with dev unchanged the trees are equal, nothing moves and there is nothing to restore).
+  AdvanceDev 'dev5h.txt' 'dev moved'
+  $head5h = git -C $l5h.path rev-parse HEAD
+  $env:FAKE_GATE_HOLD = Join-Path $tmp 'hold5h'; [IO.File]::WriteAllText($env:FAKE_GATE_HOLD, '')
+  $sf5h = Join-Path $tmp 'land-5h.ps1'; $of5h = Join-Path $tmp 'land-5h.out'
+  [IO.File]::WriteAllText($sf5h, (@("Set-Location -LiteralPath '$($l5h.path)'", "& pwsh -NoProfile -File '$Aq' land -Branch blocker5h -Onto dev -TimeoutMin 5 -Purpose 'land blocker5h, lease lost mid-gate' *>&1 | Out-File -Encoding utf8 '$of5h'", "exit `$LASTEXITCODE") -join "`n"))
+  $p5h = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $sf5h) -PassThru -WindowStyle Hidden; $script:bgProcs += $p5h
+  $parked5h = WaitGates 'land pregate blocker5h' 90
+  $moved5h = "$(git -C $l5h.path rev-parse HEAD)"
+  Check '5h the pre-gate parks inside its gate, with the caller''s own slot detached onto the rebased result' ($parked5h -and $moved5h -ne $head5h -and -not $p5h.HasExited) ("moved=$moved5h head=$head5h || " + ((Gates '.') -join ' | '))
+  Set-LeaseSession $l5h 'other-57h'
+  Remove-Item -LiteralPath $env:FAKE_GATE_HOLD -ErrorAction SilentlyContinue; Remove-Item Env:FAKE_GATE_HOLD -ErrorAction SilentlyContinue
+  if (-not $p5h.WaitForExit(150000)) { try { $p5h.Kill() } catch {} }
+  $o5h = Get-Content -LiteralPath $of5h -Raw -ErrorAction SilentlyContinue
+  $lost5h = @(Ev 'land-pregate-slot-lost' 'blocker5h' | Where-Object { "$($_.phase)" -eq 'restore' })
+  Check '5h the lease lost mid-gate -> the slot is NOT checked out again (it stays on the pre-gate commit), journaled' ($lost5h.Count -eq 1 -and (git -C $l5h.path rev-parse HEAD) -ne $head5h -and -not "$(git -C $l5h.path symbolic-ref -q HEAD 2>$null)") ("head=$(git -C $l5h.path rev-parse --short HEAD) lost=$($lost5h.Count) || $o5h")
+  Check '5h ... and the topic branch is untouched' ((git -C $l5h.path rev-parse blocker5h) -eq $head5h)
+  Set-LeaseSession $l5h $env:AGENTQ_SESSION
+  git -C $l5h.path checkout -q blocker5h 2>$null
+  $null = AQ unlease -Repo $l5h.path -LeaseId $l5h.leaseId -Reason 'test 5h done'
 
   }
   if (InPart 'a') {
