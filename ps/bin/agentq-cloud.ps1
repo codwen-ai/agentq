@@ -135,6 +135,10 @@ Set-StrictMode -Version 3
 # belongs to (link: AGENTQ_JOB_ID, set by job-run - see the note there). Dot-sourcing is how every
 # other job script loads it; the library defines functions only.
 . (Join-Path $PSScriptRoot 'agentq-jobs-lib.ps1')
+# SECURITY P0 (2026-12-28): the delta patch carries untracked files to the GCS jobs bucket and the VM, so it applies the
+# same secret filter as every snapshot (agentq-secret-filter.ps1): secret-shaped untracked names never enter it, and
+# gitleaks must pass the patch before it is uploaded.
+. (Join-Path $PSScriptRoot 'agentq-secret-filter.ps1')
 
 # -Cancel <jobid>: write the cancellation marker and return, before anything touches a workspace.
 # Deliberately independent of -Ws and of the registry: the marker lives at a FIXED bucket path, so a
@@ -954,6 +958,33 @@ function Get-PatchDecision {
   if ($RepoClean) { return @{ build = $false; reason = 'clean-tree' } }
   return @{ build = $true; reason = 'dirty-tree' }
 }
+function New-CloudDeltaPatch {
+  # The working-tree delta vs $Head, INCLUDING untracked files, built in a temp index ($Index; the shared index is
+  # untouched) and written to $Out. SECURITY P0 (2026-12-28): newly added secret-shaped untracked files are dropped from
+  # the temp index first (agentq-secret-filter.ps1) - this patch goes to the GCS jobs bucket and the VM - so neither the
+  # patch nor expectTree carries them; their names come back in .secret so the caller can say what stayed behind.
+  # Returns @{ rc; expectTree; secret }. Driven offline by ps/tests/test-secret-filter.ps1.
+  param([string]$Top, [string]$Head, [string]$Index, [string]$Out)
+  $res = @{ rc = 1; expectTree = ''; secret = @() }
+  $oldIx = $env:GIT_INDEX_FILE; $env:GIT_INDEX_FILE = $Index
+  $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try {
+    # seed from the real index (read only, copied): its stat cache makes `add -A` 5x faster;
+    # read-tree $Head then resets the entries so staged-vs-unstaged does not matter.
+    $realIx = Join-Path ((& git -C $Top rev-parse --absolute-git-dir) -replace '/', '\') 'index'
+    if (Test-Path -LiteralPath $realIx) { [IO.File]::Copy($realIx, $Index, $true) }
+    & git -C $Top read-tree $Head 2>&1 | Out-Null
+    & git -C $Top add -A 2>&1 | Out-Null
+    $ErrorActionPreference = 'Stop'
+    $res.secret = @(Remove-AqSecretShapedFromIndex $Top $Head)
+    $ErrorActionPreference = 'Continue'
+    & git -C $Top diff --cached --binary --no-color --no-ext-diff --output=$Out $Head 2>&1 | Out-Null
+    $res.rc = $LASTEXITCODE
+    # Never fatal: without it the runner still verifies the sha and the delta digest.
+    if (-not $res.rc) { $res.expectTree = "$(& git -C $Top write-tree 2>$null)".Trim(); if ($LASTEXITCODE) { $res.expectTree = '' } }
+  } finally { $ErrorActionPreference = $eap; if ($null -ne $oldIx) { $env:GIT_INDEX_FILE = $oldIx } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue } }
+  $res
+}
 
 function Test-StaleBundleBase {
   # Pure: does this FAILED run prove the workspace advertised a bundle base it could not apply?
@@ -1086,22 +1117,21 @@ try {
   $patchDec = Get-PatchDecision -NoPatch $NoPatch -RepoClean (Test-PorcelainClean $porcelain)
   if ($patchDec.build) {
     $pf = Join-Path $tmp 'patch'; $ix = Join-Path $tmp 'index'
-    $oldIx = $env:GIT_INDEX_FILE; $env:GIT_INDEX_FILE = $ix
-    $ErrorActionPreference = 'Continue'
-    try {
-      # seed from the real index (read only, copied): its stat cache makes `add -A` 5x faster;
-      # read-tree $head then resets the entries so staged-vs-unstaged does not matter.
-      $realIx = Join-Path ((& git -C $top rev-parse --absolute-git-dir) -replace '/', '\') 'index'
-      if (Test-Path -LiteralPath $realIx) { [IO.File]::Copy($realIx, $ix, $true) }
-      & git -C $top read-tree $head 2>&1 | Out-Null
-      & git -C $top add -A 2>&1 | Out-Null
-      & git -C $top diff --cached --binary --no-color --no-ext-diff --output=$pf $head 2>&1 | Out-Null
-      $rc = $LASTEXITCODE
-      # Never fatal: without it the runner still verifies the sha and the delta digest.
-      if (-not $rc) { $expectTree = "$(& git -C $top write-tree 2>$null)".Trim(); if ($LASTEXITCODE) { $expectTree = '' } }
-    } finally { $ErrorActionPreference = $prevEap; if ($null -ne $oldIx) { $env:GIT_INDEX_FILE = $oldIx } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue } }
+    $built = New-CloudDeltaPatch -Top $top -Head $head -Index $ix -Out $pf
+    $rc = $built.rc; $expectTree = $built.expectTree
     if ($rc) { throw "git diff for the patch failed (rc $rc)" }
+    if (@($built.secret).Count) { Out-Line "[agentq-cloud] patch leaves out $(@($built.secret).Count) secret-shaped untracked file(s) - they stay on this machine: $(@($built.secret | Select-Object -First 5) -join ', ')" }
     $hasPatch = (Test-Path $pf) -and (Get-Item $pf).Length -gt 0
+    # SECURITY P0: the patch is uploaded to the jobs bucket and applied on the VM - gitleaks must pass it first. A
+    # finding, or gitleaks unable to run, refuses the submit (exit 4, nothing uploaded); it never uploads anyway.
+    if ($hasPatch) {
+      $leak = Invoke-AqGitleaks -File $pf
+      if (-not $leak.ok) {
+        Write-Journal @{ event = 'cloud-patch-blocked'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; kind = 'cloud'; findings = $leak.findings; rules = @($leak.rules); reason = "$($leak.why); the delta patch was NOT uploaded (SECURITY P0, alert: coordinator)" }
+        [Console]::Error.WriteLine("agentq-cloud: SECURITY - the working-tree delta was NOT uploaded: $($leak.why). Nothing submitted; remove the secret from the change (or commit only what the job needs) and submit again.")
+        exit 4
+      }
+    }
     Out-Line ("[agentq-cloud] patch {0}" -f $(if ($hasPatch) { '{0:N1} KB' -f ((Get-Item $pf).Length / 1KB) } else { 'none (clean tree)' }))
   } elseif ($patchDec.reason -eq 'clean-tree') {
     # ONE line, the same `[agentq-cloud] patch ...` shape other agents and docs parse. `nopatch` prints
