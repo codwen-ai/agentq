@@ -52,9 +52,11 @@ $repoName = Split-Path -Leaf $repo
 $cfg = Join-Path $tmp 'cfg.json'
 # -Declared: config landInstallInGate.<repo> = true (F3: the repo's gate installs the exact lockfile itself)
 # -ExactTree: config landExactTree.<repo> = codai's list (docs/**, plan/**, root *.md may be credited on an own-tree verdict)
-function Set-Cfg([switch]$Declared, [switch]$ExactTree) {
+# -Lane: config landOwnTreeLane.<repo> = true (ADR 0038 L3a: the holder credits such a land on its own tree's cloud verdict)
+function Set-Cfg([switch]$Declared, [switch]$ExactTree, [switch]$Lane) {
   $extra = if ($Declared) { ",`"landInstallInGate`":{`"$repoName`":true}" } else { '' }
   if ($ExactTree) { $extra += ",`"landExactTree`":{`"$repoName`":[`"docs/**`",`"plan/**`",`"*.md`"]}" }
+  if ($Lane) { $extra += ",`"landOwnTreeLane`":{`"$repoName`":true}" }
   "{`"taskSlotsPerRepo`":20,`"taskSlotsMachine`":22,`"minFreeCommitGB`":0,`"landGate`":{`"$repoName`":`"pnpm land:gate`"}$extra}" | Set-Content $cfg
 }
 Set-Cfg
@@ -81,6 +83,20 @@ function Set-Green([string]$tree, [string]$where, [string]$gate = 'pnpm land:gat
   [IO.File]::WriteAllText($f, ($j | ConvertTo-Json -Depth 5))
 }
 function TreeOf($l) { "$(git -C $l.path rev-parse 'HEAD^{tree}')".Trim() }
+# ADR 0038 L3a: the land's OWN tree (codai scripts/ci/green-ledger.mjs landOwnTree), built here independently of agentq:
+# a throwaway index holding exactly these paths with their HEAD blobs, and nothing else.
+function OwnTree($l, [string[]]$paths) {
+  $idx = Join-Path $tmp ("own-" + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.index')
+  $env:GIT_INDEX_FILE = $idx
+  try {
+    foreach ($p in $paths) { git -C $l.path update-index --add --cacheinfo "100644,$("$(git -C $l.path rev-parse "HEAD:$p")".Trim()),$p" }
+    "$(git -C $l.path write-tree)".Trim()
+  } finally { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $idx -Force -ErrorAction SilentlyContinue }
+}
+function GKey([string]$tree, [string]$gate = 'pnpm land:gate') { "$tree|" + [BitConverter]::ToString([Security.Cryptography.SHA1]::HashData([Text.Encoding]::UTF8.GetBytes($gate))).Replace('-', '').Substring(0, 12).ToLowerInvariant() }
+function Green { $f = Join-Path $env:AGENTQ_HOME "green\$repoName.json"; if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f -Raw | ConvertFrom-Json -AsHashtable } else { @{} } }
+# How many times the (fake) gate ran for a topic: fake-gate.ps1 appends each call's purpose to FAKE_GATE_LOG.
+function GateRuns([string]$b) { if (Test-Path -LiteralPath $env:FAKE_GATE_LOG) { @(Get-Content -LiteralPath $env:FAKE_GATE_LOG | Where-Object { $_ -match "\b$b\b" }).Count } else { 0 } }
 
 function Slot([string]$branch) {
   Push-Location $repo
@@ -98,7 +114,7 @@ function Slot([string]$branch) {
   $l
 }
 function Commit($l, [hashtable]$files, [string]$branch) {
-  foreach ($k in $files.Keys) { Set-Content (Join-Path $l.path $k) $files[$k] }
+  foreach ($k in $files.Keys) { $fp = Join-Path $l.path $k; New-Item -ItemType Directory -Force (Split-Path $fp) | Out-Null; Set-Content $fp $files[$k] }
   git -C $l.path add -A; git -C $l.path commit -qm "topic $branch"
   git -C $l.path push -q origin $branch 2>$null
 }
@@ -251,6 +267,79 @@ try {
   Check '15 448 + a code land + no exact-tree attest -> not pushed' ($code -ne 0 -and (Tip) -eq $before15 -and (Remote 'i15.txt') -ne 'i15') "$code :: $o"
   Remove-Item Env:FAKE_PNPM_448, Env:FAKE_GATE_REUSE -ErrorAction SilentlyContinue
   Set-Cfg
+
+  # P (ADR 0038 L3a, coordinator 2b67e1b5 2026-12-28): ONE classifier. agentq's landExactTree answer for codai's globs (this
+  #    checkout's config) must equal the rule codai's scripts/ops/cloud-land-gate.ps1 applies before an own-tree reuse
+  #    (l.426, copied verbatim below) on every fixture path: root *.csv / *.txt stay out, as that rule keeps them out.
+  $fm = [regex]::Match((Get-Content -LiteralPath (Join-Path (Split-Path $Aq) 'agentq-v2.ps1') -Raw), '(?ms)^function Test-LandExactTreeExempt\(.*?^\}')
+  Check 'P Test-LandExactTreeExempt is defined in agentq-v2.ps1' $fm.Success
+  if ($fm.Success) {
+    Invoke-Expression $fm.Value
+    $globs = @((Get-Content -LiteralPath (Join-Path (Split-Path $Aq) 'agentq-config.json') -Raw | ConvertFrom-Json -AsHashtable)['landExactTree']['codai'])
+    $wrapperRule = { param($p) -not ($p -notmatch '^(docs|plan)/' -and $p -notmatch '^[^/]+\.md$') }
+    $fixture = @('docs/a.md', 'docs/sub/b.ts', 'plan/x.csv', 'plan/deep/y.json', 'README.md', 'AGENTS.md', 'CHANGELOG.md', 'docs.md', 'plan.md',
+      'Docs/Upper.md', 'README.MD', '.md', '.hidden.md', 'x.md.bak', 'notes.txt', 'data.csv', 'TRACKER.csv', 'apps/x.md', 'packages/y/README.md',
+      '.github/z.md', 'scripts/doc.md', 'docs', 'plan', 'planner/a.md', 'documentation/a.md', 'a/docs/b.md', '"docs/caf\303\251.md"',
+      'package.json', 'pnpm-lock.yaml', 'apps/hub/src/index.ts')
+    $differ = @($fixture | Where-Object { [bool](Test-LandExactTreeExempt $_ $globs) -ne [bool](& $wrapperRule $_) })
+    Check "P agentq's landExactTree classifier == cloud-land-gate.ps1's rule on $($fixture.Count) paths" ($globs.Count -gt 0 -and -not $differ.Count) "globs=$($globs -join ',') differ: $($differ -join ', ')"
+    Check 'P root *.csv / *.txt are not creditable' (-not (Test-LandExactTreeExempt 'data.csv' $globs) -and -not (Test-LandExactTreeExempt 'notes.txt' $globs))
+  }
+
+  # 16-22 (ADR 0038 L3a option 2, coordinator 2b67e1b5 2026-12-28): the verdict-only docs lane. With landOwnTreeLane on, a
+  #    land whose every path is creditable under landExactTree and that deletes nothing is credited IN THE HOLDER on the
+  #    verdict a CLOUD run recorded for its OWN tree: the gate wrapper never starts. Anything else runs the gate as before.
+  $env:FAKE_GATE_LOG = Join-Path $tmp 'gate.log'
+  Set-Cfg -ExactTree -Lane
+  # 16. docs/** + a root *.md with a cloud verdict for its own tree: lands, NO gate run, one journal line (verdict key, own
+  #     tree, the sha it pushed), and the pushed tree recorded green for the gate (codai's pre-push hook reads it)
+  $l16 = Slot 'i16'; Commit $l16 @{ 'n16.md' = 'n16'; 'docs/d16.md' = 'd16' } 'i16'
+  $own16 = OwnTree $l16 @('docs/d16.md', 'n16.md'); Set-Green $own16 'cloud-land-gate'
+  $o = LandFrom $l16.path @('-Branch', 'i16', '-Purpose', 'land i16 docs lane')
+  Check '16 a docs land with a cloud own-tree verdict lands' ($code -eq 0 -and (Remote 'n16.md') -eq 'n16' -and (Remote 'docs/d16.md') -eq 'd16') "$code :: $o"
+  Check '16 the gate never ran' ((GateRuns 'i16') -eq 0) "gate runs: $(GateRuns 'i16')"
+  $tip16 = Tip; $cr16 = @(Ev 'land-gate-owntree-credit' | Where-Object { "$($_.branch)" -eq 'i16' })
+  Check '16 one journal line: verdict key, own tree, cloud origin, the landed sha' ($cr16.Count -eq 1 -and "$($cr16[0].ownTree)" -eq $own16 -and "$($cr16[0].verdictKey)" -eq (GKey $own16) -and "$($cr16[0].where)" -eq 'cloud-land-gate' -and "$($cr16[0].at)" -and "$($cr16[0].sha)" -eq $tip16) "n=$($cr16.Count) $(@($cr16) | ConvertTo-Json -Compress -Depth 3)"
+  $g16 = (Green)[(GKey "$(git -C $repo rev-parse "$tip16^{tree}")".Trim())]
+  Check '16 the landed tree is recorded green for the gate' ($g16 -and "$($g16['where'])" -eq 'land' -and "$($g16['verified'])" -eq 'owntree') "$($g16 | ConvertTo-Json -Compress)"
+  # 17. docs only, but its own-tree verdict was recorded LOCALLY (a push-time run): the gate runs, the miss is journaled
+  $l17 = Slot 'i17'; Commit $l17 @{ 'docs/d17.md' = 'd17' } 'i17'
+  Set-Green (OwnTree $l17 @('docs/d17.md')) 'push'
+  $o = LandFrom $l17.path @('-Branch', 'i17', '-Purpose', 'land i17 docs local verdict')
+  Check '17 a docs land whose own-tree verdict no cloud run recorded runs the gate' ((GateRuns 'i17') -eq 1 -and -not @(Ev 'land-gate-owntree-credit' | Where-Object { "$($_.branch)" -eq 'i17' }).Count) "gate runs $(GateRuns 'i17') :: $o"
+  Check '17 journal land-gate-owntree-miss says why' (@(Ev 'land-gate-owntree-miss' | Where-Object { "$($_.branch)" -eq 'i17' -and "$($_.why)" -match 'not by a cloud run' }).Count -eq 1)
+  # 18. docs only, no verdict at all: the gate runs
+  $l18 = Slot 'i18'; Commit $l18 @{ 'plan/p18.md' = 'p18' } 'i18'
+  $o = LandFrom $l18.path @('-Branch', 'i18', '-Purpose', 'land i18 docs no verdict')
+  Check '18 a docs land with no own-tree verdict runs the gate' ((GateRuns 'i18') -eq 1 -and -not @(Ev 'land-gate-owntree-credit' | Where-Object { "$($_.branch)" -eq 'i18' }).Count -and @(Ev 'land-gate-owntree-miss' | Where-Object { "$($_.branch)" -eq 'i18' -and "$($_.why)" -match 'no fresh verdict' }).Count -eq 1) "gate runs $(GateRuns 'i18') :: $o"
+  # 19. root *.csv / *.txt with a cloud verdict for their own tree: cloud-land-gate.ps1's rule keeps them out, so the gate runs
+  $l19 = Slot 'i19'; Commit $l19 @{ 'r19.csv' = 'id,v'; 'r19.txt' = 't19' } 'i19'
+  Set-Green (OwnTree $l19 @('r19.csv', 'r19.txt')) 'cloud-land-gate'
+  $o = LandFrom $l19.path @('-Branch', 'i19', '-Purpose', 'land i19 root csv txt')
+  Check '19 root *.csv / *.txt are not credited on an own-tree verdict: the gate runs' ((GateRuns 'i19') -eq 1 -and -not @(Ev 'land-gate-owntree-credit' | Where-Object { "$($_.branch)" -eq 'i19' }).Count) "gate runs $(GateRuns 'i19') :: $o"
+  # 20. docs only + a cloud own-tree verdict, but the ledger cannot be read: a miss, never a credit - the gate runs
+  $l20 = Slot 'i20'; Commit $l20 @{ 'docs/d20.md' = 'd20' } 'i20'
+  Set-Green (OwnTree $l20 @('docs/d20.md')) 'cloud-land-gate'
+  $gf = Join-Path $env:AGENTQ_HOME "green\$repoName.json"; $keep = [IO.File]::ReadAllText($gf)
+  [IO.File]::WriteAllText($gf, $keep.Substring(0, [int]($keep.Length / 2)))
+  $o = LandFrom $l20.path @('-Branch', 'i20', '-Purpose', 'land i20 ledger unreadable')
+  Check '20 an unreadable ledger is a miss, never a credit: the gate runs' ((GateRuns 'i20') -eq 1 -and -not @(Ev 'land-gate-owntree-credit' | Where-Object { "$($_.branch)" -eq 'i20' }).Count) "gate runs $(GateRuns 'i20') :: $o"
+  [IO.File]::WriteAllText($gf, $keep)
+  # 21. docs only, but it DELETES a doc (an own tree holds no deletion): the gate runs, the miss says so
+  $l21 = Slot 'i21'
+  Set-Content (Join-Path $l21.path 'n16.md') 'n21'; git -C $l21.path rm -q 'docs/d16.md'
+  git -C $l21.path add -A; git -C $l21.path commit -qm 'topic i21'; git -C $l21.path push -q origin i21 2>$null
+  Set-Green (OwnTree $l21 @('n16.md')) 'cloud-land-gate'
+  $o = LandFrom $l21.path @('-Branch', 'i21', '-Purpose', 'land i21 docs deletion')
+  Check '21 a docs land that deletes a path runs the gate' ((GateRuns 'i21') -eq 1 -and -not @(Ev 'land-gate-owntree-credit' | Where-Object { "$($_.branch)" -eq 'i21' }).Count -and @(Ev 'land-gate-owntree-miss' | Where-Object { "$($_.branch)" -eq 'i21' -and "$($_.why)" -match 'deletes' }).Count -eq 1) "gate runs $(GateRuns 'i21') :: $o"
+  # 22. the lane OFF (no landOwnTreeLane): a docs land with a cloud own-tree verdict gates exactly as before
+  Set-Cfg -ExactTree
+  $l22 = Slot 'i22'; Commit $l22 @{ 'docs/d22.md' = 'd22' } 'i22'
+  Set-Green (OwnTree $l22 @('docs/d22.md')) 'cloud-land-gate'
+  $o = LandFrom $l22.path @('-Branch', 'i22', '-Purpose', 'land i22 lane off')
+  Check '22 lane off: the gate runs and no lane line is written' ((GateRuns 'i22') -eq 1 -and -not @(Ev 'land-gate-owntree-credit' | Where-Object { "$($_.branch)" -eq 'i22' }).Count -and -not @(Ev 'land-gate-owntree-miss' | Where-Object { "$($_.branch)" -eq 'i22' }).Count) "gate runs $(GateRuns 'i22') :: $o"
+  Set-Cfg
+  Remove-Item Env:FAKE_GATE_LOG -ErrorAction SilentlyContinue
 
   if ($fail) { Write-Host "FAIL land install suite ($fail)" -ForegroundColor Red; exit 1 }
   Write-Host "PASS land install suite"
