@@ -114,22 +114,28 @@ New-Item -ItemType File -Path $release2 -Force | Out-Null
 $h.WaitForExit(20000) | Out-Null; $w.WaitForExit(20000) | Out-Null
 
 # 3. quick burst: with machineCap 1 held by a gate, a quick lane run starts immediately.
-# Judged on the scheduler's own `waitSec` (ticket created -> granted) from the journal, not wall
-# clock: wall clock includes pwsh startup, which reached 17-19 s on a loaded machine (2026-10-18,
-# install.ps1 refused to install on this test alone). Holder sleeps 60 s AND the quick run is only
-# started once the holder's own `acquired` event is in the journal: with run-all -Parallel 4 the
-# holder can be started so late that its sleep expired before the check, so the quick run was admitted
-# because the slot was FREE and `holderAlive` came out False - a vacuous pass/fail (measured 2026-11-23,
-# suite red with exit=1 pass=20 fail=1). A run that had to wait shows waitSec >= ~20; admitted beside it ~0-2.
-function WaitSecOf([string]$purpose) { $e = @(Journal | Where-Object { $_.event -eq 'acquired' -and $_.purpose -eq $purpose }) | Select-Object -Last 1; if ($e) { [double]$e.waitSec } else { -1 } }
+# Judged on the SCHEDULER'S OWN ADMISSION RECORD (43, 2026-12-28), not on time: the `acquired` journal line carries the
+# rule that admitted the run (`note`: 'quick burst slot' / 'beside N batch holder(s)', agentq.ps1 Test-Admissible), and
+# the holder below is released only by this case AFTER the check, so "admitted under that rule while the holder held" is
+# proven by construction. The old evidence was `waitSec < 10` (ticket created -> granted), and waitSec includes the
+# scheduler's own delay on a loaded box: case 4 failed at 14 s in rank 1's full run (2026-12-27 22:48-22:53Z, serial
+# barrier) though it was admitted beside the holder. Reproduced deterministically by holding Global\agentq-sched for 12 s
+# after the run queued: waitSec 13-14, OLD check red, NEW check green; with the admission rule disabled (mutant) both are
+# red - a run that is not admitted beside the holder times out (exit 3) and journals no `acquired` at all.
+# Wall clock is never the evidence here: pwsh startup alone reached 17-19 s on a loaded machine (2026-10-18), and the run is
+# only started once the holder's own `acquired` is in the journal (2026-11-23: a holder started late let the run in on a
+# FREE machine - a vacuous pass).
+function AcquiredOf([string]$purpose) { @(Journal | Where-Object { $_.event -eq 'acquired' -and $_.purpose -eq $purpose }) | Select-Object -Last 1 }
+function AcqNote($e) { if ($e) { "$($e.note)" } else { '' } }
+function AcqWait($e) { if ($e) { [double]$e.waitSec } else { -1 } }
 # Sentinel again: `$holderAlive` below is then guaranteed by construction (only this case releases the holder),
 # instead of depending on 60 s of wall clock surviving the machine's load.
 $release3 = Join-Path $tmp 'release3'
 $h = Start-Run $repo2 'gate-holder' 'gate' "while (-not (Test-Path '$release3')) { Start-Sleep -Milliseconds 250 }"
 Wait-For { @(Journal | Where-Object { $_.event -eq 'acquired' -and $_.purpose -eq 'gate-holder' }).Count } 60 | Out-Null
 & pwsh -NoProfile -File $aq run -Resource build -Purpose 'lint' -Lane quick -MinFreeGB 0 -TimeoutMin 1 -Repo $repo -- pwsh -NoProfile -Command 'exit 0' 2>$null
-$rc = $LASTEXITCODE; $ws = WaitSecOf 'lint'; $holderAlive = -not $h.HasExited
-Check 'quick lane uses burst slot (no wait)' ($rc -eq 0 -and $ws -ge 0 -and $ws -lt 10 -and $holderAlive) "exit $rc waitSec=$ws holderAlive=$holderAlive"
+$rc = $LASTEXITCODE; $acq = AcquiredOf 'lint'; $holderAlive = -not $h.HasExited
+Check 'quick lane uses burst slot (no wait)' ($rc -eq 0 -and $holderAlive -and (AcqNote $acq) -eq 'quick burst slot') "exit $rc note='$(AcqNote $acq)' waitSec=$(AcqWait $acq) holderAlive=$holderAlive"
 New-Item -ItemType File -Path $release3 -Force | Out-Null
 $h.WaitForExit(20000) | Out-Null
 
@@ -139,8 +145,8 @@ $h = Start-Run $repo2 'batch-holder' 'batch' "while (-not (Test-Path '$release4'
 # wait for THIS holder to be the one holding the machine, not merely for "some ticket exists" plus a 1 s sleep
 Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'batch-holder' -and $_.held }).Count -ge 1 } 60 | Out-Null
 & pwsh -NoProfile -File $aq run -Resource build -Purpose 'gate-beside-batch' -Lane gate -MinFreeGB 0 -TimeoutMin 1 -Repo $repo -- pwsh -NoProfile -Command 'exit 0' 2>$null
-$rc = $LASTEXITCODE; $ws = WaitSecOf 'gate-beside-batch'; $holderAlive = -not $h.HasExited
-Check 'gate runs beside batch holder' ($rc -eq 0 -and $ws -ge 0 -and $ws -lt 10 -and $holderAlive) "exit $rc waitSec=$ws holderAlive=$holderAlive"
+$rc = $LASTEXITCODE; $acq = AcquiredOf 'gate-beside-batch'; $holderAlive = -not $h.HasExited
+Check 'gate runs beside batch holder' ($rc -eq 0 -and $holderAlive -and (AcqNote $acq) -match '^beside \d+ batch holder') "exit $rc note='$(AcqNote $acq)' waitSec=$(AcqWait $acq) holderAlive=$holderAlive"
 New-Item -ItemType File -Path $release4 -Force | Out-Null
 $h.WaitForExit(20000) | Out-Null
 
@@ -221,10 +227,12 @@ $h = Start-Run $repo2 'sleepy' 'gate' "while (-not (Test-Path '$release11')) { S
 $yielded = Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'sleepy' -and $_.PSObject.Properties['yielded'] -and $_.yielded }).Count -ge 1 } 95
 Check 'idle watchdog marks sleeping holder yielded' ([bool]$yielded) ''
 & pwsh -NoProfile -File $aq run -Resource build -Purpose 'beside-idle' -Lane gate -MinFreeGB 0 -TimeoutMin 1 -Repo $repo -- pwsh -NoProfile -Command 'exit 0' 2>$null
-# waitSec, not wall clock (see test 3): the holder idles until it is released, so a run that had to wait for it
-# could not start at all (it would time out after -TimeoutMin 1).
-$rc = $LASTEXITCODE; $ws = WaitSecOf 'beside-idle'; $holderAlive = -not $h.HasExited
-Check 'gate runs beside an idle-yielded holder' ($rc -eq 0 -and $ws -ge 0 -and $ws -lt 10 -and $holderAlive) "exit $rc waitSec=$ws holderAlive=$holderAlive"
+# Causal, not waitSec (see test 3): the holder idles until it is released AFTER this check, so a run that had to wait for
+# it could not start at all (it would time out after -TimeoutMin 1). The admission sets no note (a yielded holder simply
+# does not count), so the evidence is: the run was granted while the holder still held the machine AND was yielded.
+$rc = $LASTEXITCODE; $acq = AcquiredOf 'beside-idle'; $holderAlive = -not $h.HasExited
+$stillYielded = @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'sleepy' -and $_.held -and $_.PSObject.Properties['yielded'] -and $_.yielded }).Count -ge 1
+Check 'gate runs beside an idle-yielded holder' ($rc -eq 0 -and $holderAlive -and [bool]$acq -and $stillYielded) "exit $rc acquired=$([bool]$acq) waitSec=$(AcqWait $acq) holderAlive=$holderAlive stillYielded=$stillYielded"
 Check 'idle-yield journaled' (@(Journal | Where-Object event -eq 'idle-yield').Count -ge 1)
 New-Item -ItemType File -Path $release11 -Force | Out-Null
 $h.WaitForExit(20000) | Out-Null
