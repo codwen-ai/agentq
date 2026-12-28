@@ -54,6 +54,17 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     liveness. Suites: `task actions hidden` (launcher behaviour), `guard` (7 cases + a mutation),
     `console flash catcher` (a dead-console probe against a host it kills itself).
 
+- **A failed `-ListLive` keeps a cloud gate pool at its last good count (2026-12-28, ticket 60, coordinator
+  2b67e1b5).**
+  - Symptom: one probe that timed out on a loaded machine dropped `verify:<repo>`'s cloud pool to the sticky
+    capacity at once, so every cloud gate ran one at a time while the members idled (codai's `landGateCloud`
+    timeoutSec was raised live from 90 to 300 s on 12-28 07:18Z for exactly this).
+  - Fix: `Update-CloudLive` keeps `lastGood` {at, liveCount, members}. `Get-CloudGateLastGood` uses it while it is at
+    most `maxAgeMin` old, counted only over the members it named that are still in `cloudRegistry` and not parked by
+    the cloud-down breaker, and never above that count. Anything else is the old fail-closed path. The cap path
+    (`live`, `lastGood`, `sticky`) is journaled on `cloud-live` when it changes, and `status` shows it. The
+    `verify cloud pool` suite pins it (B7, B7b).
+
 - **An agentq install no longer overwrites the Stop-hook files codai owns: one writer per installed file (2026-12-27,
   P0, coordinator 56d6cfca + WS10 95ea3469, ADR 0036).**
   - Symptom: the hotfix install at 13:45:59Z replaced the live `hooks\no-permission-stop.ps1`,
