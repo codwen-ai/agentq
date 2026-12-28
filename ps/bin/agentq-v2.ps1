@@ -4886,8 +4886,22 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
   # gate itself produced a content verdict therefore WINS over any coincidental substring: the machinery
   # demonstrably worked, so whatever failed is content. Kept narrow (the platform runner's own lines).
   # 2026-12-20: the marker names WHICHEVER stage failed (`gate:land: FAILED in the build-perf artifact sizes`).
-  if ($LogText -and ($LogText -match '(?m)^gate-run:\s*FAILED\s*$' -or $LogText -match '(?i)FAILED in the platform gate' -or $LogText -match '\bgate:[\w-]+: FAILED in \S' -or $LogText -match '(?m)^CLOUD-LAND-GATE: FAILED \(remote exit 1\)')) {
-    return @{ kind = 'red'; why = 'the platform gate ran and reported FAILED (a member is red; no member name was parsed)' }
+  # 2026-12-28 (ticket 66): the trailer of ANY cloud gate wrapper - CLOUD-LAND-GATE (codai), BRIVIO-CLOUD-GATE, AGENTQ-CLOUD-GATE.
+  # `remote exit 1` only: the wrappers end with their remote's exit, and 1 is the gate's own red; any other code keeps the
+  # reading below (measured: brivio's runner failures end `BRIVIO-CLOUD-GATE: FAILED (remote exit 2)` and stay infra).
+  if ($LogText -and ($LogText -match '(?m)^gate-run:\s*FAILED\s*$' -or $LogText -match '(?i)FAILED in the platform gate' -or $LogText -match '\bgate:[\w-]+: FAILED in \S' -or $LogText -match '(?m)^[A-Z][A-Z0-9]*(-[A-Z0-9]+)*-GATE: FAILED \(remote exit 1\)')) {
+    return @{ kind = 'red'; why = 'the gate ran and reported FAILED (a member is red; no member name was parsed)' }
+  }
+  # MEASURED 2026-12-28 (ticket 66, brivio): the land gate's own summary `land-gate: N/M green in <s> s` with N < M - it ran M
+  # guards and N passed - is a content verdict as much as the trailer. The pool's bundle-only checkout has no origin, so a
+  # PASSING guard's `git fetch ... origin || true` prints "Could not read from remote repository" in EVERY brivio gate log, and
+  # the git-network signature below turned all 7 red brivio pre-gates of that morning into infra (127/128 ... 128/129 green):
+  # none quarantined its topic, each went on to the in-lock gate on a known-red tree. The LAST summary line counts, anchored
+  # at the line start: a passing test NAME quoting 'land-gate: N/N green' is not one.
+  $lgAll = [regex]::Matches("$LogText", '(?m)^land-gate: (\d+)/(\d+) green in ')
+  if ($lgAll.Count) {
+    $lg = $lgAll[$lgAll.Count - 1]
+    if ([int]$lg.Groups[1].Value -lt [int]$lg.Groups[2].Value) { return @{ kind = 'red'; why = "the land gate ran and reported $($lg.Groups[1].Value)/$($lg.Groups[2].Value) green (a guard is red)" } }
   }
   # The agentq land gate is run-all.ps1 itself, and its summary names the red suites (`FAILED: a, b` after
   # `TOTAL sec=.. suites=.. failed=N`). That is a content verdict as much as the platform marker above.
