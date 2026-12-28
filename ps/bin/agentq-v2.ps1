@@ -2391,6 +2391,14 @@ function Invoke-Lease {
   $script:SlotKept = ''
   $script:ReuseMine = $null
   $repo = Get-RepoInfo $RepoArg
+  if (-not $repo -and $RepoArg -and $RepoArg -match '^[A-Za-z0-9._-]+$') {
+    # The quarantine recovery line prints `agentq lease -Repo <repoName> -Slot <slot>`, but a bare repo
+    # NAME never resolved: Get-RepoInfo wants a path, so the DOCUMENTED take-back crashed with
+    # "not in a git repo (pass -Repo)" (measured 2026-12-28). Resolve a bare name against the
+    # standard machine root E:\gh\<name> before giving up.
+    $namedRepo = Join-Path 'E:\gh' $RepoArg
+    if (Test-Path -LiteralPath (Join-Path $namedRepo '.git')) { $repo = Get-RepoInfo $namedRepo }
+  }
   Assert-ExpectedRepo $repo
   if (-not $repo) { throw 'agentq lease: not in a git repo (pass -Repo)' }
   if (-not $Purpose -and -not $Wait) { throw 'agentq lease: -Purpose is required (other agents read it)' }
