@@ -44,6 +44,14 @@ param(
   [switch]$Inner
 )
 $ErrorActionPreference = 'Stop'
+# 52 (2026-12-28, coordinator 2b67e1b5): a deploy or rollback is a prod-safety path - it runs at least at Normal whatever
+# class its caller had (FLEET's L2 tag step hung 7+ min at BelowNormal). A higher class is kept; AGENTQ_RUN_PRIORITY names
+# it exactly. Its children - the deploy:* run, -Inner, the release-slot lease - inherit it.
+try {
+  $me = Get-Process -Id $PID
+  $want = if ($env:AGENTQ_RUN_PRIORITY) { [Diagnostics.ProcessPriorityClass]$env:AGENTQ_RUN_PRIORITY } elseif ($me.PriorityClass -in 'Idle', 'BelowNormal') { [Diagnostics.ProcessPriorityClass]::Normal } else { $null }
+  if ($null -ne $want -and $me.PriorityClass -ne $want) { $me.PriorityClass = $want }
+} catch {}
 $bin = Join-Path $env:USERPROFILE '.copilot\bin'
 if ($env:AGENTQ_BIN) { $bin = $env:AGENTQ_BIN }
 $agentq = Join-Path $bin 'agentq.ps1'
