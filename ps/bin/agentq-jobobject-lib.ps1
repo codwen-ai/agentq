@@ -90,12 +90,12 @@ function Import-JobObjType {
 }
 
 
-# Put the CURRENT process (and so every child it starts later) into a new job object:
-#  - JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: when this process exits (or dies), leftover children die with it
-#    (orphaned vitest/node/tsc trees kept CPU and file locks after a holder was killed);
+# A new job object, NOT yet holding any process:
+#  - JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: when its last handle closes (its owner exits, dies, or closes it), every process
+#    left in it dies (orphaned vitest/node/tsc trees kept CPU and file locks after a holder was killed);
 #  - weight-based CPU rate (1..9): lane-weighted share when the machine is saturated (land gate highest).
-# Returns @{ job; weightApplied; error } or $null when the OS refuses (never fatal for the caller).
-function Enter-AgentqJob([int]$Weight) {
+# Returns @{ job; weightApplied; error } (job = IntPtr.Zero with the error; never throws).
+function New-AgentqJob([int]$Weight) {
   try {
     Import-JobObjType
     $J = [AgentQ.JobObj]
@@ -107,11 +107,21 @@ function Enter-AgentqJob([int]$Weight) {
     $rate = New-Object AgentQ.JobObj+CPU_RATE
     $rate.ControlFlags = $J::CPU_ENABLE -bor $J::CPU_WEIGHT_BASED; $rate.Value = [uint32][math]::Max(1, [math]::Min(9, $Weight))
     $w = [AgentQ.JobObj]::Set[AgentQ.JobObj+CPU_RATE]($job, $J::ClassCpuRate, $rate)
-    if (-not $J::AssignProcessToJobObject($job, $J::GetCurrentProcess())) {
-      $e = [Runtime.InteropServices.Marshal]::GetLastWin32Error(); $J::CloseHandle($job) | Out-Null
+    @{ job = $job; weightApplied = $w; error = '' }
+  } catch { @{ job = [IntPtr]::Zero; weightApplied = $false; error = "$($_.Exception.Message)" } }
+}
+# Put the CURRENT process (and so every child it starts later) into a new job object (New-AgentqJob): leftover children
+# die with this process, and CPU is shared by lane weight. Returns @{ job; weightApplied; error } (never fatal).
+function Enter-AgentqJob([int]$Weight) {
+  $n = New-AgentqJob $Weight
+  if ($n.error) { return $n }
+  try {
+    $J = [AgentQ.JobObj]
+    if (-not $J::AssignProcessToJobObject($n.job, $J::GetCurrentProcess())) {
+      $e = [Runtime.InteropServices.Marshal]::GetLastWin32Error(); $J::CloseHandle($n.job) | Out-Null
       return @{ job = [IntPtr]::Zero; weightApplied = $false; error = "AssignProcessToJobObject win32 $e" }
     }
-    @{ job = $job; weightApplied = $w; error = '' }
+    $n
   } catch { @{ job = [IntPtr]::Zero; weightApplied = $false; error = "$($_.Exception.Message)" } }
 }
 # CPU seconds (user+kernel) of every process that ever ran in the job, and the peak job commit (MB).
