@@ -134,7 +134,7 @@ try {
     $headC = "$(git -C $c.repo rev-parse HEAD)".Trim()
     $pf = Join-Path $tmp 'c.patch'
     $before = @(git -C $c.repo status --porcelain)
-    $r4 = New-CloudDeltaPatch -Top $c.repo -Head $headC -Index (Join-Path $tmp 'c.idx') -Out $pf
+    $r4 = New-CloudDeltaPatch -top $c.repo -head $headC -Index (Join-Path $tmp 'c.idx') -pf $pf
     $ptxt = if (Test-Path -LiteralPath $pf) { [IO.File]::ReadAllText($pf) } else { '' }
     Check '4b the patch carries the work and NOT the secret-shaped file' ($r4.rc -eq 0 -and $ptxt -match 'new\.txt' -and $ptxt -match 'a edited' -and $ptxt -notmatch '\.env\.local' -and -not $ptxt.Contains($fixture)) "rc=$($r4.rc)"
     Check '4c expectTree matches the patch (no secret file in it)' ((Tree $c.repo $r4.expectTree) -contains 'new.txt' -and (Tree $c.repo $r4.expectTree) -notcontains '.env.local') "tree=$($r4.expectTree)"
@@ -143,13 +143,13 @@ try {
     $scanClean = Invoke-AqGitleaks -File $pf
     Write-File "$($c.repo)\tok.txt" "token = $tok`n"
     $pf2 = Join-Path $tmp 'c2.patch'
-    [void](New-CloudDeltaPatch -Top $c.repo -Head $headC -Index (Join-Path $tmp 'c2.idx') -Out $pf2)
+    [void](New-CloudDeltaPatch -top $c.repo -head $headC -Index (Join-Path $tmp 'c2.idx') -pf $pf2)
     $scanTok = Invoke-AqGitleaks -File $pf2
     Check '4f gitleaks passes the clean patch and stops the token patch' ($scanClean.ok -and -not $scanTok.ok -and @($scanTok.rules) -contains 'github-pat') "clean=$($scanClean.why) tok=$($scanTok.why)"
   }
   $ctxt = [IO.File]::ReadAllText($cloud)
-  $iBuild = $ctxt.IndexOf('New-CloudDeltaPatch -Top'); $iScan = $ctxt.IndexOf('Invoke-AqGitleaks -File $pf'); $iUp = $ctxt.IndexOf('Write-Obj "jobs/$id/patch"')
-  Check '4g the submit path builds through it and scans the patch BEFORE uploading it' ($iBuild -gt 0 -and $iScan -gt $iBuild -and $iUp -gt $iScan) "build=$iBuild scan=$iScan upload=$iUp"
+  $iBuild = $ctxt.IndexOf('New-CloudDeltaPatch -top $top -head $head'); $iScan = $ctxt.IndexOf('Invoke-AqGitleaks -File $pf'); $iUp = $ctxt.IndexOf('Write-Obj "jobs/$id/patch"')
+  Check '4g the submit path builds through it ON the sha read once ($head) and scans the patch BEFORE uploading it' ($iBuild -gt 0 -and $iScan -gt $iBuild -and $iUp -gt $iScan) "build=$iBuild scan=$iScan upload=$iUp"
 
   # ---- 5. the name rule ------------------------------------------------------------------------------------------------
   if ($hasFilter) {

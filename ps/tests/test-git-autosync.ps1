@@ -317,6 +317,10 @@ if ($forced -ceq $srcText) {
   Ok $false '13g a doctor crash is reported, not a crash code' 'the copy could not be mutated (the line that computes the report changed) - this control would be vacuous'
 } else {
   [IO.File]::WriteAllText($crashCopy, $forced)
+  # The tool dot-sources its sibling secret filter (ADR 0039): the copy needs it beside it, or it fails to LOAD and this
+  # control would be red for a reason that has nothing to do with the doctor's own try/catch.
+  $sib = Join-Path (Split-Path $tool -Parent) 'agentq-secret-filter.ps1'
+  if (Test-Path -LiteralPath $sib) { Copy-Item -LiteralPath $sib -Destination (Split-Path $crashCopy -Parent) -Force }
   $crashDoc = (& pwsh -NoProfile -File $crashCopy -Repo $r.a -Doctor 2>&1 | Out-String); $crashRc = $LASTEXITCODE
   $crashWhy = "rc=$crashRc; tail: $(($crashDoc -split "`n" | Where-Object { $_ } | Select-Object -Last 3) -join ' | ')"
   Ok (($crashRc -in @(0, 3)) -and ($crashDoc -match 'DOCTOR:') -and ($crashDoc -match 'forced doctor failure')) '13g a crash inside the report becomes a verdict, never a crash code' $crashWhy

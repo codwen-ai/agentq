@@ -959,29 +959,30 @@ function Get-PatchDecision {
   return @{ build = $true; reason = 'dirty-tree' }
 }
 function New-CloudDeltaPatch {
-  # The working-tree delta vs $Head, INCLUDING untracked files, built in a temp index ($Index; the shared index is
-  # untouched) and written to $Out. SECURITY P0 (2026-12-28): newly added secret-shaped untracked files are dropped from
+  # The working-tree delta vs $head, INCLUDING untracked files, built in a temp index ($Index; the shared index is
+  # untouched) and written to $pf. SECURITY P0 (2026-12-28): newly added secret-shaped untracked files are dropped from
   # the temp index first (agentq-secret-filter.ps1) - this patch goes to the GCS jobs bucket and the VM - so neither the
   # patch nor expectTree carries them; their names come back in .secret so the caller can say what stayed behind.
-  # Returns @{ rc; expectTree; secret }. Driven offline by ps/tests/test-secret-filter.ps1.
-  param([string]$Top, [string]$Head, [string]$Index, [string]$Out)
+  # Returns @{ rc; expectTree; secret }. Driven offline by ps/tests/test-secret-filter.ps1. The names $top/$head/$pf are
+  # the submit path's own: test-agentq-cloud.ps1 pins `read-tree $head` and `--output=$pf $head` (the sha read ONCE).
+  param([string]$top, [string]$head, [string]$Index, [string]$pf)
   $res = @{ rc = 1; expectTree = ''; secret = @() }
   $oldIx = $env:GIT_INDEX_FILE; $env:GIT_INDEX_FILE = $Index
   $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   try {
     # seed from the real index (read only, copied): its stat cache makes `add -A` 5x faster;
-    # read-tree $Head then resets the entries so staged-vs-unstaged does not matter.
-    $realIx = Join-Path ((& git -C $Top rev-parse --absolute-git-dir) -replace '/', '\') 'index'
+    # read-tree $head then resets the entries so staged-vs-unstaged does not matter.
+    $realIx = Join-Path ((& git -C $top rev-parse --absolute-git-dir) -replace '/', '\') 'index'
     if (Test-Path -LiteralPath $realIx) { [IO.File]::Copy($realIx, $Index, $true) }
-    & git -C $Top read-tree $Head 2>&1 | Out-Null
-    & git -C $Top add -A 2>&1 | Out-Null
+    & git -C $top read-tree $head 2>&1 | Out-Null
+    & git -C $top add -A 2>&1 | Out-Null
     $ErrorActionPreference = 'Stop'
-    $res.secret = @(Remove-AqSecretShapedFromIndex $Top $Head)
+    $res.secret = @(Remove-AqSecretShapedFromIndex $top $head)
     $ErrorActionPreference = 'Continue'
-    & git -C $Top diff --cached --binary --no-color --no-ext-diff --output=$Out $Head 2>&1 | Out-Null
+    & git -C $top diff --cached --binary --no-color --no-ext-diff --output=$pf $head 2>&1 | Out-Null
     $res.rc = $LASTEXITCODE
     # Never fatal: without it the runner still verifies the sha and the delta digest.
-    if (-not $res.rc) { $res.expectTree = "$(& git -C $Top write-tree 2>$null)".Trim(); if ($LASTEXITCODE) { $res.expectTree = '' } }
+    if (-not $res.rc) { $res.expectTree = "$(& git -C $top write-tree 2>$null)".Trim(); if ($LASTEXITCODE) { $res.expectTree = '' } }
   } finally { $ErrorActionPreference = $eap; if ($null -ne $oldIx) { $env:GIT_INDEX_FILE = $oldIx } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue } }
   $res
 }
@@ -1117,7 +1118,7 @@ try {
   $patchDec = Get-PatchDecision -NoPatch $NoPatch -RepoClean (Test-PorcelainClean $porcelain)
   if ($patchDec.build) {
     $pf = Join-Path $tmp 'patch'; $ix = Join-Path $tmp 'index'
-    $built = New-CloudDeltaPatch -Top $top -Head $head -Index $ix -Out $pf
+    $built = New-CloudDeltaPatch -top $top -head $head -Index $ix -pf $pf
     $rc = $built.rc; $expectTree = $built.expectTree
     if ($rc) { throw "git diff for the patch failed (rc $rc)" }
     if (@($built.secret).Count) { Out-Line "[agentq-cloud] patch leaves out $(@($built.secret).Count) secret-shaped untracked file(s) - they stay on this machine: $(@($built.secret | Select-Object -First 5) -join ', ')" }
