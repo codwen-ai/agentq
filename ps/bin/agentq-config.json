@@ -350,7 +350,7 @@
   "cloudWorkspaces": {
     "marcai": ["codai", "codai-b2", "codai-b3"],
     "codai": ["codai", "codai-b2", "codai-b3"],
-    "brivio": "brivio",
+    "brivio": ["brivio", "brivio-b1", "brivio-b2"],
     "caelia-android": "caelia-android",
     "caelia": "caelia",
     "agentq": ["agentq-lx", "agentq-win"],
