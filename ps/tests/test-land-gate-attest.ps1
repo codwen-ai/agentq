@@ -20,7 +20,7 @@ $env:FAKE_GATE_LOG = Join-Path $tmp 'gates.log'
 $env:FAKE_GATE_TREE_LOG = Join-Path $tmp 'gate-trees.log'
 $env:FAKE_GATE_GATE_TREE_LOG = Join-Path $tmp 'gate-claimed.log'
 $env:FAKE_GATE_ATTEST = '1'
-$fakeVars = 'FAKE_GATE_MOVE_FOR', 'FAKE_GATE_MOVE_TO', 'FAKE_GATE_ATTEST_FOR', 'FAKE_GATE_ATTEST_TREE', 'FAKE_GATE_EXIT64_FOR', 'FAKE_GATE_HOLD'
+$fakeVars = 'FAKE_GATE_MOVE_FOR', 'FAKE_GATE_MOVE_TO', 'FAKE_GATE_ATTEST_FOR', 'FAKE_GATE_ATTEST_TREE', 'FAKE_GATE_EXIT64_FOR', 'FAKE_GATE_HOLD', 'FAKE_GATE_REFLOG_DROP_FOR', 'FAKE_GATE_BOUNCE_FOR'
 foreach ($v in @($fakeVars) + @('AGENTQ_LAND_NO_PREGATE', 'AGENTQ_NO_GREEN', 'AGENTQ_WHERE', 'AGENTQ_GATE_TREE')) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
 $env:GIT_AUTHOR_NAME = 't'; $env:GIT_AUTHOR_EMAIL = 't@t'; $env:GIT_COMMITTER_NAME = 't'; $env:GIT_COMMITTER_EMAIL = 't@t'
 New-Item -ItemType Directory -Force $tmp | Out-Null
@@ -194,6 +194,24 @@ try {
   $o = WithEnv @{ FAKE_GATE_ATTEST = '' } { LandFrom $l11.path @('-Branch', 'g11', '-Purpose', 'land g11') }
   Check 'G11 a pkg/README.md land with no cloud job is NOT pushed (a nested .md is not exempt)' ($code -eq 6 -and (Tip) -eq $before11) "exit=$code`n$o"
   WriteCfg
+
+  # G12 (72, 2026-12-28): a gc `reflog expire` rewrites the gated slot's HEAD reflog while the gate runs - old entries are
+  #     dropped, the file SHRINKS, nothing moved. brivio 16:54:59Z: ten worktree logs rewritten in 160 ms inside INTEG's
+  #     pre-gate, whose PASS was then not credited ("moved and came back") - its full gate ran again inside the land lock.
+  $l12 = Slot 'g12'; Commit $l12 'g12.txt' 'g12' 'g12'
+  AdvanceDev 'o12.txt' 'o12'
+  $x12 = LandTree $l12
+  $nSkip12 = @(Ev 'land-gate-skipped-green').Count
+  $o = WithEnv @{ FAKE_GATE_REFLOG_DROP_FOR = '^land pregate g12$' } { LandFrom $l12.path @('-Branch', 'g12', '-Purpose', 'land g12') }
+  $ok12 = @(Ev 'land-pregate-ok' 'g12')
+  Check 'G12 the land lands g12' ($code -eq 0 -and (Remote 'g12.txt') -eq 'g12') $o
+  Check 'G12 a reflog expiry during the gate is not a move: the pre-gate is credited and the queue skips its gate' ($ok12.Count -eq 1 -and "$($ok12[0].tree)" -eq $x12 -and @(Gates '^land gate g12$').Count -eq 0 -and @(Ev 'land-gate-skipped-green').Count -eq $nSkip12 + 1) ((Ev 'land-pregate-untrusted' 'g12' | ConvertTo-Json -Compress) + ' || ' + $o)
+  # G12b. CONTROL: the slot is moved and moved BACK while the gate runs - same HEAD, same tree; only the reflog shows it.
+  $l12b = Slot 'g12b'; Commit $l12b 'g12b.txt' 'g12b' 'g12b'
+  AdvanceDev 'o12b.txt' 'o12b'
+  $o = WithEnv @{ FAKE_GATE_BOUNCE_FOR = '^land pregate g12b$' } { LandFrom $l12b.path @('-Branch', 'g12b', '-Purpose', 'land g12b') }
+  $u12b = @(Ev 'land-pregate-untrusted' 'g12b')
+  Check 'G12b a move-and-back during the gate is still caught: untrusted, the queue gates again, it lands' ($code -eq 0 -and (Remote 'g12b.txt') -eq 'g12b' -and $u12b.Count -eq 1 -and "$($u12b[0].why)" -match 'came back' -and @(Gates '^land gate g12b$').Count -eq 1) (($u12b | ConvertTo-Json -Compress) + ' || ' + $o)
 
   # H1. A land never pushes past the hooks: HUSKY=0 leaked into `agentq land` (EB3's wave-2 helper did) is removed from
   # the land's own environment and journalled. A plain git pre-push hook records what the push really carried.
