@@ -1098,6 +1098,12 @@ function Test-OnRemote([string]$path, [string]$sha) {
 # Returns the ref, '' when nothing is unique; THROWS when the backup could not be proven.
 # -CommitsOnly (release slots): tracked/untracked changes there are build byproducts, only unpushed
 # commits are worth keeping.
+# SECURITY P0 (2026-12-28, WS10 / coordinator 2b67e1b5): this snapshot pushed root.env.local.bak (a copy of a live
+# .env.local) to origin inside refs/backup/wt/codai/task-5/*. Now (agentq-secret-filter.ps1): a newly added file whose
+# name looks like a secret never enters the snapshot - it is copied to the held dir (outside every repo and ~/.codai)
+# first, so the reset that follows a backup cannot lose it - and gitleaks scans exactly the commits the push would send.
+# A finding, or gitleaks unable to run, keeps the backup LOCAL (the ref plus a verified bundle) and journals
+# backup-push-blocked; it never pushes anyway.
 function Backup-Slot([string]$path, [string]$repoName, [string]$slot, [string]$why, [switch]$CommitsOnly) {
   if (-not $path -or -not (Test-Path -LiteralPath $path)) { return '' }
   # B2 (2026-12-24): a slot directory that is not a worktree at all and holds nothing but what Initialize-Slot itself
@@ -1112,7 +1118,7 @@ function Backup-Slot([string]$path, [string]$repoName, [string]$slot, [string]$w
   if (-not $head) { throw "backup: $path has no valid HEAD (broken worktree) - inspect by hand" }
   $clean = $CommitsOnly -or (Test-GitClean $path)
   if ($clean -and (Test-OnRemote $path $head)) { return '' }
-  $commit = $head; $big = @()
+  $commit = $head; $big = @(); $secret = @(); $held = @()
   if (-not $clean) {
     $gitDir = (& git -C $path rev-parse --path-format=absolute --git-dir).Replace('/', [IO.Path]::DirectorySeparatorChar)
     $tmpIdx = Join-Path ([IO.Path]::GetTempPath()) ("aq-idx-" + [guid]::NewGuid().ToString('N'))
@@ -1126,14 +1132,23 @@ function Backup-Slot([string]$path, [string]$repoName, [string]$slot, [string]$w
       # GitHub rejects blobs > 100 MB: leave huge untracked files out and name them in the message.
       $big = @(& git -C $path diff --cached --name-only --diff-filter=A HEAD 2>$null | Where-Object { $_ } | Where-Object { $f = Join-Path $path $_; (Test-Path -LiteralPath $f) -and (Get-Item -LiteralPath $f).Length -gt 50MB })
       foreach ($b in $big) { & git -C $path rm -q --cached -- $b 2>$null | Out-Null }
+      # SECURITY P0: no secret-shaped untracked file enters a snapshot (throws when it cannot be enforced).
+      $secret = @(Remove-AqSecretShapedFromIndex $path $head)
       $tree = (& git -C $path write-tree).Trim()
       if ($LASTEXITCODE -or -not $tree) { throw 'backup: write-tree failed' }
     } finally {
       if ($prevIdx) { $env:GIT_INDEX_FILE = $prevIdx } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue }
       Remove-Item -LiteralPath $tmpIdx -Force -ErrorAction SilentlyContinue
     }
+    # Held BEFORE the backup is reported: callers reset or remove the slot right after a backup, and the filter must
+    # never be the reason a file is lost. A copy that cannot be verified throws, so the caller keeps the slot as it is.
+    if ($secret.Count) {
+      $held = @(Copy-AqHeldSecrets $path $repoName $slot $secret)
+      Write-Journal @{ event = 'backup-secret-held'; resource = "slot:${repoName}:$slot"; paths = @($secret); heldRoot = (Get-AqHeldSecretsRoot); held = $held.Count; reason = "left out of the backup snapshot (secret-shaped untracked file names); copied to <heldRoot>\<repo>\<slot> on this machine"; repo = $repoName }
+      [Console]::Error.WriteLine("agentq: backup of ${repoName}/${slot} leaves out $($secret.Count) secret-shaped untracked file(s) - kept on this machine in $(Get-AqHeldSecretsRoot): $(@($secret | Select-Object -First 5) -join ', ')")
+    }
     $msgFile = [IO.Path]::GetTempFileName()
-    [IO.File]::WriteAllText($msgFile, "agentq backup ${repoName}/${slot}: $why`n`nhead: $head`nsession: $Session`nskipped-large: $($big -join ', ')`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($msgFile, "agentq backup ${repoName}/${slot}: $why`n`nhead: $head`nsession: $Session`nskipped-large: $($big -join ', ')`nheld-secret-shaped: $($secret -join ', ')`n", [Text.UTF8Encoding]::new($false))
     $commit = (& git -C $path -c user.name=agentq -c user.email=agentq@localhost commit-tree $tree -p $head -F $msgFile).Trim()
     Remove-Item $msgFile -Force
     if ($LASTEXITCODE -or -not $commit) { throw 'backup: commit-tree failed' }
@@ -1142,8 +1157,18 @@ function Backup-Slot([string]$path, [string]$repoName, [string]$slot, [string]$w
   & git -C $path update-ref $ref $commit
   if ($LASTEXITCODE) { throw "backup: update-ref $ref failed" }
   $hasOrigin = [bool](@(& git -C $path remote 2>$null) -contains 'origin')
-  $pushError = ''; $bundle = ''
+  $pushError = ''; $bundle = ''; $blocked = $null
   if ($hasOrigin) {
+    # SECURITY P0: gitleaks reads exactly the commits this push would send. A finding - or gitleaks unable to run - keeps
+    # the backup on this machine (ref + verified bundle below) and is journalled; it is never pushed anyway.
+    $blocked = Invoke-AqGitleaks -RepoPath $path -LogOpts "$commit --not --remotes=origin"
+    if ($blocked.ok) { $blocked = $null }
+  }
+  if ($blocked) {
+    $pushError = "not pushed - $($blocked.why)"
+    Write-Journal @{ event = 'backup-push-blocked'; resource = "slot:${repoName}:$slot"; sha = $commit; ref = $ref; findings = $blocked.findings; rules = @($blocked.rules); files = @($blocked.files | Select-Object -First 20); reason = "$($blocked.why); kept on this machine as the local ref plus a verified bundle - nothing was pushed (SECURITY P0, alert: coordinator)"; repo = $repoName }
+    [Console]::Error.WriteLine("agentq: SECURITY - backup $ref was NOT pushed: $($blocked.why). It stays on this machine (local ref + verified bundle).")
+  } elseif ($hasOrigin) {
     # --no-verify: a backup ref is not a release; pre-push gates (minutes) would make expiry unusable.
     # Output is CAPTURED (it used to go to $null): a refused push (GitHub GH001 on a >100 MB blob,
     # 2026-10-15) then surfaced only as "could not be verified (got '')" and wedged every later land.
@@ -1162,8 +1187,9 @@ function Backup-Slot([string]$path, [string]$repoName, [string]$slot, [string]$w
     }
   }
   # Origin unreachable (network, wrong URL) = fail closed, the caller keeps the lease. Only an origin
-  # that answered and REFUSED the ref (GH001 size limit, a hook) gets the local-bundle fallback.
-  if ($pushError -and $pushError -notmatch 'remote rejected|pre-receive hook declined|GH001|rejected') {
+  # that answered and REFUSED the ref (GH001 size limit, a hook) gets the local-bundle fallback - and so
+  # does a backup the secret scan kept local (it is proven by the bundle below, like a refused one).
+  if ($pushError -and -not $blocked -and $pushError -notmatch 'remote rejected|pre-receive hook declined|GH001|rejected') {
     throw "backup: push of $ref to origin failed ($pushError); local ref kept"
   }
   if (-not $hasOrigin -or $pushError) {
@@ -1176,7 +1202,8 @@ function Backup-Slot([string]$path, [string]$repoName, [string]$slot, [string]$w
     if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $bundle)) { throw "backup: bundle $bundle failed (local ref $ref kept)$(if ($pushError) { "; origin refused the push: $pushError" })" }
     & git -C $path bundle verify -q $bundle 2>$null | Out-Null
     if ($LASTEXITCODE) { throw "backup: bundle $bundle does not verify (local ref $ref kept)$(if ($pushError) { "; origin refused the push: $pushError" })" }
-    if ($pushError) { [Console]::Error.WriteLine("agentq: backup push of $ref refused by origin ($pushError); kept as verified bundle $bundle") }
+    if ($pushError -and -not $blocked) { [Console]::Error.WriteLine("agentq: backup push of $ref refused by origin ($pushError); kept as verified bundle $bundle") }
+    if ($blocked) { [Console]::Error.WriteLine("agentq: backup $ref kept on this machine as verified bundle $bundle (secret scan)") }
   }
   $j = @{ event = 'backup'; resource = "slot:${repoName}:$slot"; sha = $commit; ref = $ref; reason = $why; repo = $repoName }
   if ($pushError) { $j.pushError = $pushError }

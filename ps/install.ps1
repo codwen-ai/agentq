@@ -46,6 +46,10 @@ $ErrorActionPreference = 'Stop'
 $src = $PSScriptRoot
 $cfgKey = 'bin\agentq-config.json'
 $map = [ordered]@{
+  # 2026-12-28 SECURITY P0: the shared secret filter. FIRST, because agentq.ps1, agentq-cloud.ps1, git-autosync.ps1,
+  # wip-snapshot.ps1, git-wip-snapshot.ps1 and worktree.ps1 dot-source it at start: a tool installed before it would
+  # refuse to load in the gap.
+  'bin\agentq-secret-filter.ps1' = 'bin\agentq-secret-filter.ps1'; 'tests\test-secret-filter.ps1' = 'bin\test-secret-filter.ps1'
   'bin\agentq.ps1' = 'bin\agentq.ps1'; 'bin\agentq-v2.ps1' = 'bin\agentq-v2.ps1'; 'bin\agentq-config.json' = 'bin\agentq-config.json'
     # 2026-11-25: ask/reply/inbox - the directed agent-to-agent channel (dot-sourced by agentq.ps1, so a
     # missing copy here makes every `agentq ask` fail in the installed tree while the checkout looks fine).

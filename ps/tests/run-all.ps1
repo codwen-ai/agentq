@@ -152,6 +152,10 @@ $suites = [ordered]@{
   # so `& git` recurses; `(@(Git ...).Out)[0]` returning a [System.Char]; `git status --porcelain`
   # collapsing a new directory to `?? docs/`), each PROVEN by mutation so a green run cannot be vacuous.
   'wip snapshot'   = @('-File', (Join-Path $PSScriptRoot 'test-wip-snapshot.ps1'), '-Snapshotter', (Join-Path $bin 'wip-snapshot.ps1'))
+  # 2026-12-28 SECURITY P0: no secret-shaped untracked file leaves the machine in any untracked-inclusive snapshot
+  # (Backup-Slot, git-autosync, wip-snapshot, git-wip-snapshot, the worktree park backup, agentq-cloud's delta patch),
+  # and gitleaks must pass whatever is pushed or uploaded - fail closed. Red on the pre-fix bin, case by case.
+  'secret filter'  = @('-File', (Join-Path $PSScriptRoot 'test-secret-filter.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'guard shared'   = @('-File', (Join-Path $PSScriptRoot 'test-guard-shared.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))
   'shared commit'  = @('-File', (Join-Path $PSScriptRoot 'test-agentq-shared-commit.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'guard cloud'    = @('-File', (Join-Path $PSScriptRoot 'test-guard-cloud.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))

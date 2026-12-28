@@ -139,6 +139,8 @@ $script:AqSuiteInputMap = [ordered]@{
 
     # --- autosync ----------------------------------------------------------------------------------
     'autosync wip snapshot'   = @('ps/bin/git-autosync.ps1', 'ps/tests/test-autosync-wip-snapshot.ps1')
+    # 2026-12-28 SECURITY P0: drives the engine (agentq backup) and five more writers end to end - any bin change.
+    'secret filter'           = @('ps/bin/**', 'ps/tests/test-secret-filter.ps1')
 
     # --- the wiring / installer suites: they read the whole tree or the suite table -----------------
     'install'                 = @('ps/**')
@@ -231,6 +233,8 @@ $script:AqGlobalInputGlobs = @(
     'ps/devcloud/pool-suites.ps1'          # the pool half the selection is transported to
     'ps/bin/agentq-suite-inputs.ps1'       # this map
     'ps/bin/agentq-gate-cache.ps1'         # ADR 0019: whether the gate runs at all for this content
+    'ps/bin/agentq-secret-filter.ps1'      # 2026-12-28 P0: the engine and every snapshot writer load it at start, and
+                                           # most entries above name those tools, not this module - so run everything
     # DELIBERATELY NOT HERE (measured 2026-12-16): `ps/install.ps1`. It was listed as a global AND
     # declared scoped below ('install' = ps/**, 'script scope' = ps/**, 'install wiring' = ps/install.ps1),
     # so the global won and ANY change touching the installer widened to all 70 suites - a measured
