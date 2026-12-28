@@ -4946,15 +4946,58 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName, [stri
     $dm = [double](P (Get-Config) 'gateDeclareMin' 45)
     Write-Journal @{ event = 'land-gate-progress'; resource = "land:$repoName"; until = (Iso ((Now).AddMinutes($dm))); declareMin = $dm; gate = "$Gate"; holderPid = $PID; ticket = "$(if ($inLock) { $script:LandTicketId })"; repo = $repoName }
   }
+  # W1 (ADR 0038 W): an IN-LOCK gate that is the repo's cloud-gate wrapper may skip the verify:<repo> hop (see
+  # Get-LandGateDirect). The decision is journaled either way while the flag is on, so the numbers can be counted.
+  $direct = $false
+  if ($inLock -and $viaVerify) {
+    $gd = Get-LandGateDirect $repoName $purpose "$Gate" "$env:AGENTQ_WHERE"
+    $direct = [bool]$gd.ok
+    if ($direct) { Write-Journal @{ event = 'land-gate-direct'; resource = "land:$repoName"; ticket = "$($script:LandTicketId)"; purpose = $purpose; gate = "$Gate"; holderPid = $PID; reason = 'the in-lock gate is the repo''s cloud-gate wrapper: run-build runs it directly, without the verify:<repo> hop (no pwsh start, script load, placement or queue wait inside the land lock)'; repo = $repoName } }
+    elseif ($gd.on) { Write-Journal @{ event = 'land-gate-direct-skipped'; resource = "land:$repoName"; ticket = "$($script:LandTicketId)"; purpose = $purpose; gate = "$Gate"; why = "$($gd.why)"; repo = $repoName } }
+  }
   $prevGateTree = $env:AGENTQ_GATE_TREE
   if ($ExpectTree) { $env:AGENTQ_GATE_TREE = $ExpectTree } else { Remove-Item Env:\AGENTQ_GATE_TREE -ErrorAction SilentlyContinue }
   try {
-    if ($viaVerify) {
+    $ranDirect = $false
+    if ($direct) {
+      # The same command the verify hop's `agentq run` would start, with what that hop hands its child: AGENTQ_HELD
+      # (build:<repo> is pre-seeded above, so run-build takes no ticket), AGENTQ_PLACEMENT=local, and NO one-hop gate
+      # link/class (the command is not the land's gate ticket). Set on the child's environment only; this process's
+      # is untouched. Inherited std handles: the output reaches the land's stdout exactly as before.
+      $gp = $null
+      try {
+        $psi = [Diagnostics.ProcessStartInfo]::new([Environment]::ProcessPath)
+        foreach ($a in @('-NoProfile', '-File', $rb, '-Root', $dir, '-Purpose', $purpose, '-Command', "$Gate")) { $psi.ArgumentList.Add("$a") }
+        $psi.UseShellExecute = $false
+        $psi.Environment['AGENTQ_PLACEMENT'] = 'local'
+        [void]$psi.Environment.Remove('AGENTQ_GATE_FOR'); [void]$psi.Environment.Remove('AGENTQ_GATE_CLASS')
+        $gp = [Diagnostics.Process]::Start($psi)
+      } catch {
+        Write-Journal @{ event = 'land-gate-direct-skipped'; resource = "land:$repoName"; ticket = "$($script:LandTicketId)"; purpose = $purpose; gate = "$Gate"; why = "the direct gate could not start ($($_.Exception.Message)); the verify hop runs it"; repo = $repoName }
+      }
+      if ($gp) {
+        # No verify ticket vouches for this holder now, so its declaration must stay fresh while the gate lives (the
+        # stall reaper reads it): re-declared every gateDeclareMin/3, each still bounded by gateDeclareMin. A holder
+        # that dies stops declaring, and its declaration expires as before.
+        $everySec = [math]::Max(1.0, $dm * 60.0 / 3.0)
+        $nextDecl = (Now).AddSeconds($everySec); $redeclared = 0
+        while (-not $gp.WaitForExit([int][math]::Max(250, [math]::Min(15000, $everySec * 500)))) {
+          if ((Now) -lt $nextDecl) { continue }
+          Write-Journal @{ event = 'land-gate-progress'; resource = "land:$repoName"; until = (Iso ((Now).AddMinutes($dm))); declareMin = $dm; gate = "$Gate"; holderPid = $PID; ticket = "$($script:LandTicketId)"; direct = $true; repo = $repoName }
+          $redeclared++; $nextDecl = (Now).AddSeconds($everySec)
+        }
+        $gp.WaitForExit()
+        $global:LASTEXITCODE = $gp.ExitCode
+        $ranDirect = $true
+        Write-Journal @{ event = 'land-gate-direct-done'; resource = "land:$repoName"; ticket = "$($script:LandTicketId)"; purpose = $purpose; exit = $gp.ExitCode; sec = [int][math]::Round($sw.Elapsed.TotalSeconds); redeclared = $redeclared; holderPid = $PID; repo = $repoName }
+      }
+    }
+    if (-not $ranDirect -and $viaVerify) {
       # `-Purpose` goes to BOTH: agentq uses it for the queue ticket, run-build for the log file name
       # (and the test double for its own record). Dropping it from the inner call renamed/blanked the
       # gate's own log and broke ps/tests/test-land-pregate.ps1 case 1 (measured 2026-11-26).
       & pwsh -NoProfile -File $agentqExe run -Resource "verify:$repoName" -Purpose $purpose -TimeoutMin 120 -Repo $dir -Lane gate -Where $env:AGENTQ_WHERE '--' pwsh -NoProfile -File $rb -Root $dir -Purpose $purpose -Command $Gate
-    } else {
+    } elseif (-not $ranDirect) {
       & pwsh -NoProfile -File $rb -Root $dir -Wait -TimeoutMin 120 -Purpose $purpose -Command $Gate
     }
   } finally {
@@ -5124,6 +5167,28 @@ function Test-GateMemberLost([int]$ExitCode, [string]$LogText) {
   $nr = @([regex]::Matches($LogText, '\[agentq-cloud\] \S+ no result: claimed=(true|false) host=\S+ cause=([\w-]+)'))
   if (-not $nr.Count) { return $false }
   $nr[$nr.Count - 1].Groups[1].Value -eq 'true'
+}
+# W1 (ADR 0038 W; AGENTQ r3 OK 2026-12-28). The in-lock gate reached run-build through `agentq run -Resource
+# verify:<repo>`: a second pwsh start, a full script load, placement and a queue wait, all inside the cap-1 land lock
+# (phases C+D, p50 31 + 16 s on codai, 07:23-09:17Z). For the repo's CLOUD-gate wrapper that hop buys a land nothing:
+# - the load hold: a cloud wrapper is already exempt from it (Test-CloudGateWrapper: its work runs on a member);
+# - verify:<repo> capacity: the wrapper's own `agentq run -Where cloud` takes no ticket either (Invoke-CloudRun), so a
+#   repo's one in-lock gate is at most one job past the pool's live + extra;
+# - the stall reaper's shield (a live gate ticket): Invoke-GateRun re-declares the direct gate while it runs instead.
+# So with landGateDirect.<repo> = true (default off; AGENTQ_NO_GATE_DIRECT=1 turns it off for one call) that gate runs
+# run-build directly. Everything else keeps the hop: a pre-gate (no lock), a gate placed anywhere but local, and a gate
+# that is not the repo's configured wrapper (a local gate keeps its verify capacity and its load admission).
+function Get-LandGateDirect([string]$repoName, [string]$purpose, [string]$gateCmd, [string]$where) {
+  $m = P (Get-Config) 'landGateDirect' $null
+  $on = [bool]($repoName -and $m -is [Collections.IDictionary] -and $m.Contains($repoName) -and $m[$repoName] -is [bool] -and $m[$repoName])
+  if (-not $on) { return @{ on = $false; ok = $false; why = 'off' } }
+  if ($env:AGENTQ_NO_GATE_DIRECT -eq '1') { return @{ on = $true; ok = $false; why = 'AGENTQ_NO_GATE_DIRECT=1' } }
+  if ("$where" -ne 'local') { return @{ on = $true; ok = $false; why = "the gate is placed '$where', not local: it keeps the verify:$repoName hop" } }
+  if (-not (Test-CloudGateFor ([pscustomobject]@{ purpose = $purpose; cmd = $gateCmd }) (Get-CloudGateConfigs)[$repoName])) {
+    return @{ on = $true; ok = $false; why = "the gate is not the repo's cloud-gate wrapper (landGateCloud.$repoName.wrapper): only a cloud wrapper is exempt from the machine load hold, so it keeps the verify:$repoName hop and its admission" }
+  }
+  if (-not [Environment]::ProcessPath) { return @{ on = $true; ok = $false; why = 'no pwsh path to start the gate with' } }
+  @{ on = $true; ok = $true; why = '' }
 }
 # Placement for a GATE wrapper (2026-11-26). `auto` lets Resolve-Placement escalate to a cloud workspace
 # when `build:machine` is saturated - right for a command the pool can run, fatal for the gate wrappers

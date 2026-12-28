@@ -21,7 +21,7 @@ $env:FAKE_GATE_TREE_LOG = Join-Path $tmp 'gate-trees.log'
 $env:FAKE_GATE_GATE_TREE_LOG = Join-Path $tmp 'gate-claimed.log'
 $env:FAKE_GATE_ATTEST = '1'
 $fakeVars = 'FAKE_GATE_MOVE_FOR', 'FAKE_GATE_MOVE_TO', 'FAKE_GATE_ATTEST_FOR', 'FAKE_GATE_ATTEST_TREE', 'FAKE_GATE_EXIT64_FOR', 'FAKE_GATE_HOLD', 'FAKE_GATE_REFLOG_DROP_FOR', 'FAKE_GATE_BOUNCE_FOR'
-foreach ($v in @($fakeVars) + @('AGENTQ_LAND_NO_PREGATE', 'AGENTQ_NO_GREEN', 'AGENTQ_WHERE', 'AGENTQ_GATE_TREE')) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
+foreach ($v in @($fakeVars) + @('AGENTQ_LAND_NO_PREGATE', 'AGENTQ_NO_GREEN', 'AGENTQ_WHERE', 'AGENTQ_GATE_TREE', 'AGENTQ_NO_GATE_DIRECT', 'FAKE_GATE_ENV_LOG')) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
 $env:GIT_AUTHOR_NAME = 't'; $env:GIT_AUTHOR_EMAIL = 't@t'; $env:GIT_COMMITTER_NAME = 't'; $env:GIT_COMMITTER_EMAIL = 't@t'
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $fail = 0
@@ -47,7 +47,7 @@ git -C $repo remote add origin $bare; git -C $repo push -q -u origin dev 2>$null
 $repoName = Split-Path -Leaf $repo
 $gateCmd = 'pnpm land:gate'
 $cfg = Join-Path $tmp 'cfg.json'
-function WriteCfg([string]$extra = '') { "{`"taskSlotsPerRepo`":15,`"taskSlotsMachine`":17,`"scratchSlotsMax`":3,`"pregateSlots`":0,`"minFreeCommitGB`":0,`"landGate`":{`"$repoName`":`"$gateCmd`"}$extra}" | Set-Content $cfg }
+function WriteCfg([string]$extra = '') { "{`"taskSlotsPerRepo`":20,`"taskSlotsMachine`":22,`"scratchSlotsMax`":3,`"pregateSlots`":0,`"minFreeCommitGB`":0,`"landGate`":{`"$repoName`":`"$gateCmd`"}$extra}" | Set-Content $cfg }
 WriteCfg
 $env:AGENTQ_CONFIG = $cfg
 $script:slotN = 0
@@ -212,6 +212,72 @@ try {
   $o = WithEnv @{ FAKE_GATE_BOUNCE_FOR = '^land pregate g12b$' } { LandFrom $l12b.path @('-Branch', 'g12b', '-Purpose', 'land g12b') }
   $u12b = @(Ev 'land-pregate-untrusted' 'g12b')
   Check 'G12b a move-and-back during the gate is still caught: untrusted, the queue gates again, it lands' ($code -eq 0 -and (Remote 'g12b.txt') -eq 'g12b' -and $u12b.Count -eq 1 -and "$($u12b[0].why)" -match 'came back' -and @(Gates '^land gate g12b$').Count -eq 1) (($u12b | ConvertTo-Json -Compress) + ' || ' + $o)
+
+  # W1 (ADR 0038 W, AGENTQ-PERF 2026-12-28; AGENTQ r3's conditions a-c): landGateDirect.<repo>. The IN-LOCK gate of a repo
+  # whose gate IS its landGateCloud wrapper runs run-build directly, without the `agentq run -Resource verify:<repo>` hop
+  # inside the cap-1 land lock. The gate command never runs here (fake-gate.ps1 is run-build); it only has to look like
+  # codai's, a pwsh wrapper, which Get-GateRunWhere places locally.
+  $gateCmd = 'pwsh -NoProfile -File scripts/ops/fake-cloud-gate.ps1'
+  $wrapCfg = ',"landGateCloud":{"repo":{"wrapper":"scripts/ops/fake-cloud-gate.ps1"}}'
+  function VerifyQueued([string]$rx) { @(Journal | Where-Object { "$($_.event)" -eq 'queued' -and "$($_.resource)" -eq "verify:$repoName" -and "$($_.purpose)" -match $rx }) }
+  function JTime($v) { if ($v -is [DateTime]) { $v.ToUniversalTime() } else { [DateTime]::Parse("$v", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal) } }
+  $envLog = Join-Path $tmp 'gate-env.log'
+  # W0 (control). Flag off: the in-lock gate takes its verify:<repo> ticket, as before.
+  WriteCfg $wrapCfg
+  $lw0 = Slot 'w0'; Commit $lw0 'w0.txt' 'w0' 'w0'
+  $o = WithEnv @{ AGENTQ_LAND_NO_PREGATE = '1' } { LandFrom $lw0.path @('-Branch', 'w0', '-Purpose', 'land w0') }
+  Check 'W0 (flag off) the land lands w0' ($code -eq 0 -and (Remote 'w0.txt') -eq 'w0') $o
+  Check 'W0 (flag off) the in-lock gate takes its verify:<repo> ticket, and nothing is journaled as direct' (@(VerifyQueued '^land gate w0').Count -eq 1 -and @(Journal | Where-Object { "$($_.event)" -like 'land-gate-direct*' }).Count -eq 0) ((VerifyQueued 'land gate') | ConvertTo-Json -Compress)
+  # W1a (r3 a). Flag on, and the gate is the wrapper: no verify ticket inside the lock, and the attest still proves that
+  # the tree pushed is the tree gated.
+  WriteCfg (',"landGateDirect":{"repo":true}' + $wrapCfg)
+  $nUntrusted = @(Ev 'land-gate-untrusted').Count
+  $lw1 = Slot 'w1'; Commit $lw1 'w1.txt' 'w1' 'w1'
+  AdvanceDev 'ow1.txt' 'ow1'
+  $o = WithEnv @{ AGENTQ_LAND_NO_PREGATE = '1'; FAKE_GATE_ENV_LOG = $envLog } { LandFrom $lw1.path @('-Branch', 'w1', '-Purpose', 'land w1') }
+  Check 'W1a the land lands w1 on the moved origin/dev' ($code -eq 0 -and (Remote 'w1.txt') -eq 'w1' -and (Remote 'ow1.txt') -eq 'ow1') $o
+  Check 'W1a the in-lock gate ran once' (@(Gates '^land gate w1$').Count -eq 1) ((Gates '.') -join ' | ')
+  Check 'W1a ... with NO verify:<repo> ticket (no agentq run hop inside the lock)' (@(VerifyQueued '^land gate w1').Count -eq 0) ((VerifyQueued 'land gate w1') | ConvertTo-Json -Compress)
+  $dw1 = @(Ev 'land-gate-direct' | Where-Object { "$($_.purpose)" -eq 'land gate w1' })
+  Check 'W1a journal land-gate-direct, then land-gate-direct-done with the gate''s exit 0' ($dw1.Count -eq 1 -and @(Ev 'land-gate-direct-done' | Where-Object { "$($_.purpose)" -eq 'land gate w1' -and "$($_.exit)" -eq '0' }).Count -eq 1) ((Journal | Where-Object { "$($_.event)" -like 'land-gate-direct*' }) | ConvertTo-Json -Compress)
+  Check 'W1a the attest proves the pushed tree is the gated tree (credited, never untrusted)' (@(Ev 'land-gate-untrusted').Count -eq $nUntrusted -and (@(Claimed '^land gate w1$') -join ',') -eq (DevTree)) "claimed=$(@(Claimed '^land gate w1$') -join ',') dev=$(DevTree)"
+  Check 'W1a the gate command inherits no one-hop gate link or class' ((@(Get-Content -LiteralPath $envLog -ErrorAction SilentlyContinue | Where-Object { $_ -like 'land gate w1|*' }) -join ';') -eq 'land gate w1||') ((Get-Content -LiteralPath $envLog -ErrorAction SilentlyContinue) -join ' | ')
+  # W1b (r3 b). Flag on, but the gate is NOT the repo's cloud wrapper. Only a cloud wrapper is exempt from the machine load
+  # hold, so this gate keeps the verify:<repo> hop and its admission. The off switch does the same for one call.
+  WriteCfg ',"landGateDirect":{"repo":true},"landGateCloud":{"repo":{"wrapper":"scripts/ops/another-wrapper.ps1"}}'
+  $lw2 = Slot 'w2'; Commit $lw2 'w2.txt' 'w2' 'w2'
+  $o = WithEnv @{ AGENTQ_LAND_NO_PREGATE = '1' } { LandFrom $lw2.path @('-Branch', 'w2', '-Purpose', 'land w2') }
+  Check 'W1b the land lands w2' ($code -eq 0 -and (Remote 'w2.txt') -eq 'w2') $o
+  Check 'W1b a gate that is not the repo''s cloud wrapper keeps its verify:<repo> ticket' (@(VerifyQueued '^land gate w2').Count -eq 1) ((VerifyQueued 'land gate') | ConvertTo-Json -Compress)
+  $sw2 = @(Ev 'land-gate-direct-skipped' | Where-Object { "$($_.purpose)" -eq 'land gate w2' })
+  Check 'W1b journal land-gate-direct-skipped names the reason' ($sw2.Count -eq 1 -and "$($sw2[0].why)" -match 'not the repo''s cloud-gate wrapper') ((Journal | Where-Object { "$($_.event)" -like 'land-gate-direct*' }) | ConvertTo-Json -Compress)
+  WriteCfg (',"landGateDirect":{"repo":true}' + $wrapCfg)
+  $lw3 = Slot 'w3'; Commit $lw3 'w3.txt' 'w3' 'w3'
+  $o = WithEnv @{ AGENTQ_LAND_NO_PREGATE = '1'; AGENTQ_NO_GATE_DIRECT = '1' } { LandFrom $lw3.path @('-Branch', 'w3', '-Purpose', 'land w3') }
+  Check 'W1b AGENTQ_NO_GATE_DIRECT=1 keeps the hop for that land, and says so' ($code -eq 0 -and @(VerifyQueued '^land gate w3').Count -eq 1 -and @(Ev 'land-gate-direct-skipped' | Where-Object { "$($_.purpose)" -eq 'land gate w3' -and "$($_.why)" -match 'AGENTQ_NO_GATE_DIRECT' }).Count -eq 1) "exit=$code`n$o"
+  # W1c (r3 c). A direct gate that outlives gateDeclareMin. No verify ticket vouches for the holder, so its declaration
+  # (what the stall reaper reads) must not lapse while the gate runs. Scaled down: declareMin 0.5 (30 s), and a gate held
+  # 40 s after it starts. The declarations must chain without a gap and outlast the gate.
+  WriteCfg (',"landGateDirect":{"repo":true},"gateDeclareMin":0.5' + $wrapCfg)
+  $lw4 = Slot 'w4-blocker'; Commit $lw4 'w4.txt' 'w4' 'w4-blocker'
+  $hold = Join-Path $tmp 'w4.hold'; Set-Content -LiteralPath $hold 'hold'
+  $rel = Start-ThreadJob -ArgumentList $hold, $env:FAKE_GATE_LOG -ScriptBlock {
+    param($f, $log)
+    for ($i = 0; $i -lt 600 -and -not ((Test-Path -LiteralPath $log) -and @(Get-Content -LiteralPath $log | Where-Object { $_ -match '^land gate w4-blocker' }).Count); $i++) { Start-Sleep -Milliseconds 500 }
+    Start-Sleep -Seconds 40; Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+  }
+  try { $o = WithEnv @{ AGENTQ_LAND_NO_PREGATE = '1'; FAKE_GATE_HOLD = $hold } { LandFrom $lw4.path @('-Branch', 'w4-blocker', '-Purpose', 'land w4') } }
+  finally { $null = $rel | Wait-Job -Timeout 400; $rel | Remove-Job -Force }
+  Check 'W1c the long direct gate lands w4' ($code -eq 0 -and (Remote 'w4.txt') -eq 'w4') $o
+  $dw4 = @(Ev 'land-gate-direct' | Where-Object { "$($_.purpose)" -eq 'land gate w4-blocker' })
+  $done4 = @(Ev 'land-gate-direct-done' | Where-Object { "$($_.purpose)" -eq 'land gate w4-blocker' })
+  $decl = @(if ($dw4.Count -eq 1 -and "$($dw4[0].ticket)") { Journal | Where-Object { "$($_.event)" -eq 'land-gate-progress' -and "$($_.ticket)" -eq "$($dw4[0].ticket)" -and "$($_.holderPid)" -eq "$($dw4[0].holderPid)" } | Sort-Object { JTime $_.ts } })
+  $gaps = @(for ($i = 1; $i -lt $decl.Count; $i++) { if ((JTime $decl[$i].ts) -ge (JTime $decl[$i - 1].until)) { "$((JTime $decl[$i - 1].until).ToString('HH:mm:ss.fff')) -> $((JTime $decl[$i].ts).ToString('HH:mm:ss.fff'))" } })
+  $endOk = [bool]($done4.Count -eq 1 -and $decl.Count -and (JTime $decl[-1].until) -gt (JTime $done4[0].ts))
+  Check 'W1c the holder re-declared its direct gate while it ran (>= 3 declarations for a 40 s gate at 0.5 min)' ($decl.Count -ge 3) "declarations=$($decl.Count): $(($decl | ForEach-Object { "$((JTime $_.ts).ToString('HH:mm:ss.fff'))..$((JTime $_.until).ToString('HH:mm:ss.fff'))" }) -join ' ')"
+  Check 'W1c ... with no gap, and still fresh when the gate ended (the reaper never saw it lapse)' ($decl.Count -ge 2 -and $gaps.Count -eq 0 -and $endOk) "gaps=$($gaps -join '; ') endOk=$endOk done=$(@($done4 | ForEach-Object { (JTime $_.ts).ToString('HH:mm:ss.fff') }) -join ',')"
+  $gateCmd = 'pnpm land:gate'
+  WriteCfg
 
   # H1. A land never pushes past the hooks: HUSKY=0 leaked into `agentq land` (EB3's wave-2 helper did) is removed from
   # the land's own environment and journalled. A plain git pre-push hook records what the push really carried.
