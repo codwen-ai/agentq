@@ -803,7 +803,12 @@ function Read-Leases([string]$repoName) {
   $script:LeaseAll = @{ key = $key; items = $items }
   return $items
 }
-function Read-LeasesUncached([string]$repoName) {
+# 52 (2026-12-28): ONE slot's lease, judged alone. A repo-wide read decides stale/unsaved for every lease and runs
+# Test-SlotHasWork (git rev-parse + status + for-each-ref --contains) on each stale one - a census a caller that only asks
+# "who holds THIS slot" (the slot-writer check, the cwd heartbeat) paid on every run and commit: one lease read = 8-9 git
+# processes, 9-12 s, x10 at BelowNormal on a saturated host (GIT_TRACE2, 12-28).
+function Read-SlotLease([string]$repoName, [string]$slot) { @(Read-LeasesUncached $repoName $slot) | Select-Object -First 1 }
+function Read-LeasesUncached([string]$repoName, [string]$slotName) {
   $cfg = Get-Config
   # PERF (2026-11-26). The loop below used to enumerate every REPO directory one at a time (42 dirs x one
   # Get-ChildItem each, 2-8 ms for a directory that holds nothing) before it could read 19 lease files:
@@ -821,6 +826,7 @@ function Read-LeasesUncached([string]$repoName) {
   foreach ($d in @($groups.Keys | Sort-Object)) {
     if ($repoName -and (Split-Path $d -Leaf) -ne $repoName) { continue }
     foreach ($f in @($groups[$d])) {
+      if ($slotName -and $f.BaseName -ne $slotName) { continue }
       $l = Read-JsonFile $f.FullName
       if ($null -eq $l) { continue }
       if ($l -eq 'UNREADABLE') {
@@ -967,6 +973,15 @@ function Get-SlotGitActivity([string]$slotPath) {
 function Find-LeaseForPath([string]$path) {
   if (-not $path) { return $null }
   $p = Norm-Dir $path
+  # 52: a path inside a slot can only be that slot's lease - read it alone (no census of the other leases).
+  $wtR = Norm-Dir (Get-WtRoot)
+  if ($p.StartsWith($wtR)) {
+    $parts = @($p.Substring($wtR.Length).Split([char[]]@('\', '/'), [StringSplitOptions]::RemoveEmptyEntries))
+    if ($parts.Count -ge 2) {
+      $own = Read-SlotLease $parts[0] $parts[1]
+      if ($own -and $p.StartsWith((Norm-Dir "$(P $own 'path')"))) { return $own }
+    }
+  }
   foreach ($l in Read-Leases $null) {
     $lp = Norm-Dir "$(P $l 'path')"
     if ($p.StartsWith($lp) -or $lp.StartsWith($p)) { return $l }
@@ -1002,8 +1017,8 @@ function Assert-SlotWriter([string]$path, [string]$verb) {
   $role = Get-SlotRole $repoName $slot
   if (-not $role) { return }
   if ($env:AGENTQ_NO_SLOT_WRITER_CHECK -eq '1') { Write-Journal @{ event = 'slot-write-unchecked'; resource = "slot:${repoName}:$slot"; verb = $verb; reason = 'AGENTQ_NO_SLOT_WRITER_CHECK=1'; repo = $repoName }; return }
-  $l = @(Read-Leases $repoName | Where-Object { $_.slot -eq $slot }) | Select-Object -First 1
   if ($role -in 'land', 'pregate', 'release') { return }
+  $l = Read-SlotLease $repoName $slot
   if (-not $l) {
     $wq = if ($role -in $script:QuarantineRoles) { Read-SlotQuarantine $repoName $slot } else { $null }
     # release-slot-at-land-queue: a write right after this session's own land released the slot is the case the
