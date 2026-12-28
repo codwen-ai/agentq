@@ -52,7 +52,10 @@ Check 'Invoke-VmOp refuses on azure' ($src -match "function Invoke-VmOp\(\[strin
 Check 'submit: a node neither RUNNING nor PROVISIONING throws before the queue entry' ($src -match "(?s)\`$st = Get-VmStatus; \`$resumeFrom.*?if \(\`$Provider -eq 'azure' -and \`$st -notin 'RUNNING', 'PROVISIONING'\) \{ throw")
 Check 'heal: a dead azure node ends the labelled wait (a booting one does not)' ($src -match "(?s):wait while .*?if \(\`$Provider -eq 'azure' -and \`$vst -notin 'RUNNING', 'PROVISIONING'\) \{ \`$stallReason = .*?break wait")
 Check 'Get-VmStatus passes the registry createdAt' ($src -match "Get-AzureNodeStatus -Heartbeat \(Read-Obj ""ws/\`$Ws/heartbeat""\) -CreatedAt")
-Check 'heal: no reset/resume is chosen for azure' ($src -match "\`$act = if \(\`$Provider -eq 'azure'\) \{ \`$null \}")
+$tokH = $null; $errH = $null
+$healFn = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$tokH, [ref]$errH).Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-CloudHealAction' }, $true)
+if ($healFn) { . ([scriptblock]::Create($healFn.Extent.Text)) }
+Check 'heal: no reset/resume is chosen for azure' ($healFn -and ($null -eq (Get-CloudHealAction -VmState 'RUNNING' -Provider 'azure')) -and ($null -eq (Get-CloudHealAction -VmState 'SUSPENDED' -Provider 'azure')) -and $src.Contains('Get-CloudHealAction -VmState $vst -Provider $Provider')) 'azure got an op, or the heal does not ask Get-CloudHealAction'
 Check 'the registry keeps the provider' ($src -match "provider = \`$\(if \(\`$p\.Value\.PSObject\.Properties\['provider'\]")
 
 # --- the CLI: suspend verbs never touch an Azure node (they exit before any network call) ---
