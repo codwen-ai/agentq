@@ -32,9 +32,12 @@ $newScript = if (Test-Path -LiteralPath $binHere) { $binHere } else { Join-Path 
 # The pre-fix baseline comes from THIS repo's history - the parent of the commit that introduced
 # Save-LocalSnapshot - so the mutation control never depends on a local *.prefix.bak backup that only the
 # machine that wrote the fix happens to have (and cannot silently degrade to a vacuous PASS).
+# The pickaxe names the DEFINITION (2026-12-28): a later commit that merely mentions the function in a comment changes the
+# count of the bare name too, and `git log -1 -S` then picked THAT commit - its parent already had the fix, so the
+# "pre-fix" baseline captured the file and both mutation checks went red (secret filter P0, 9e868167).
 $oldScript = $null
 try {
-  $fixSha = @(& git.exe -C $repoRoot log -1 --format=%H -S 'Save-LocalSnapshot' -- ps/bin/git-autosync.ps1 2>&1 | Where-Object { "$_" -match '^[0-9a-f]{40}$' })[0]
+  $fixSha = @(& git.exe -C $repoRoot log -1 --format=%H -S 'function Save-LocalSnapshot' -- ps/bin/git-autosync.ps1 2>&1 | Where-Object { "$_" -match '^[0-9a-f]{40}$' })[0]
   if ($fixSha) {
     $tmp = Join-Path $env:TEMP ("autosync-wip-baseline-" + [guid]::NewGuid().ToString('N') + '.ps1')
     & git.exe -C $repoRoot show "${fixSha}^:ps/bin/git-autosync.ps1" > $tmp 2>$null
