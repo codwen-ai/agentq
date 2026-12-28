@@ -474,5 +474,55 @@ Ok ($out -match '== LONG REFUSE \(>30 min\) ==') '16f alerts again after recover
 Ok ((LrJournal $leaf) -eq 2) '16f a second journal event'
 $env:GIT_AUTOSYNC_COORD = $prevCoord; $env:GIT_AUTOSYNC_MUTEX = $prevMutex
 
+# 17 Backlog 47 (2026-12-28): an agentq commit ticket holds the fast-forward back only when that commit can race it.
+#    The FF writes the CLONE's index, worktree and checked-out branch; a slot commit (another worktree of the same
+#    repo) writes its own index and its own branch. V 2026-12-28: E:\gh\codai sat 20 commits behind for over an hour,
+#    "skip: agentq commit in progress" on every tick, while commit:codai churned with slot commits. Still blocking: a
+#    commit IN the clone, one from a worktree with the clone's branch checked out, and a ticket that cannot be read or
+#    names no worktree (fail closed). The tickets go under the ISOLATED coord root (<coord>\queues\commit_<leaf>), the
+#    same layout agentq publishes (agentq.ps1 QPath), so no case ever touches the live queues.
+function CommitTicket($r, [string]$wt, [string]$body = '') {
+  $q = Join-Path (Join-Path $env:GIT_AUTOSYNC_COORD 'queues') ('commit_' + (Split-Path $r.a -Leaf).ToLowerInvariant())
+  New-Item -ItemType Directory -Force $q | Out-Null
+  $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
+  if (-not $body) { $body = [ordered]@{ id = $id; seq = 1; resource = 'commit:t'; pid = 1; session = 't'; purpose = 'suite 17'; cmd = 'commit x.txt'; repo = $wt; held = $true } | ConvertTo-Json }
+  $f = Join-Path $q "00000001-$id.json"
+  W $f $body
+  $f
+}
+function AtOrigin($r) { (git -C $r.a rev-parse HEAD) -eq (git -C $r.a rev-parse origin/main) }
+# 17a a commit in a slot (a real worktree of the clone, on its own branch) does not hold the clone back
+$r = Fresh; Push-B $r 'x.txt' "17a`n"
+$slot17 = "$($r.a)-slot"; git -C $r.a worktree add -q -b slot17 $slot17 2>$null
+$t17 = CommitTicket $r $slot17
+$o17 = RunOut $r; $rc17 = $LASTEXITCODE
+Ok (($rc17 -eq 0) -and (AtOrigin $r)) "17a a slot's commit ticket does not hold the clone back (rc=$rc17)" $o17.Trim()
+# 17b a commit IN the clone blocks - its path spelled with forward slashes and in another case, as callers may
+$r = Fresh; Push-B $r 'x.txt' "17b`n"; $before17 = git -C $r.a rev-parse HEAD
+$t17 = CommitTicket $r (($r.a -replace '\\', '/').ToUpperInvariant())
+$o17 = RunOut $r; $rc17 = $LASTEXITCODE
+Ok (($rc17 -eq 3) -and ($o17 -match 'skip: agentq commit in progress') -and ((git -C $r.a rev-parse HEAD) -eq $before17)) '17b a commit in the clone itself still blocks the FF' $o17.Trim()
+# 17c a worktree with the clone's own branch checked out (a forced second checkout) blocks (a clone of its own)
+Remove-Item -LiteralPath $t17
+$r = Fresh; Push-B $r 'x.txt' "17c`n"; $before17 = git -C $r.a rev-parse HEAD
+$twin17 = "$($r.a)-twin"; git -C $r.a worktree add -q -f $twin17 main 2>$null
+$t17 = CommitTicket $r $twin17
+$o17 = RunOut $r; $rc17 = $LASTEXITCODE
+Ok (((git -C $twin17 symbolic-ref --short HEAD) -eq 'main') -and ($rc17 -eq 3) -and ($o17 -match 'skip: agentq commit in progress') -and ((git -C $r.a rev-parse HEAD) -eq $before17)) "17c a commit from a worktree with the clone's branch checked out blocks" $o17.Trim()
+Remove-Item -LiteralPath $t17
+# 17d fail closed: a ticket that cannot be parsed, and one that names no worktree, both block (a clone of its own)
+$r = Fresh; Push-B $r 'x.txt' "17d`n"; $before17 = git -C $r.a rev-parse HEAD
+$t17 = CommitTicket $r '' '{ not json'
+$o17 = RunOut $r; $rc17 = $LASTEXITCODE
+Ok (($rc17 -eq 3) -and ($o17 -match 'skip: agentq commit in progress') -and ((git -C $r.a rev-parse HEAD) -eq $before17)) '17d an unparseable ticket blocks (fail closed)' $o17.Trim()
+Remove-Item -LiteralPath $t17
+$t17 = CommitTicket $r '' (@{ id = 'x'; resource = 'commit:t' } | ConvertTo-Json)
+$o17 = RunOut $r; $rc17 = $LASTEXITCODE
+Ok (($rc17 -eq 3) -and ($o17 -match 'skip: agentq commit in progress') -and ((git -C $r.a rev-parse HEAD) -eq $before17)) '17d a ticket that names no worktree blocks (fail closed)' $o17.Trim()
+Remove-Item -LiteralPath $t17
+# 17e control: the same clone moves on the next pass once no blocking ticket is left
+$rc17 = Run $r
+Ok (($rc17 -eq 0) -and (AtOrigin $r)) "17e the clone moves once the blocking ticket is gone (rc=$rc17)"
+
 Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 if ($fail) { "FAILED $fail"; exit 1 } else { 'ALL OK'; exit 0 }

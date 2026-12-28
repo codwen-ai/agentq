@@ -113,7 +113,10 @@ if ($env:GIT_AUTOSYNC_BACKUP_URL) { $BackupUrl = $env:GIT_AUTOSYNC_BACKUP_URL }
 $RefuseFile = if ($env:GIT_AUTOSYNC_REFUSE_STATE) { $env:GIT_AUTOSYNC_REFUSE_STATE } else { Join-Path $CoordRoot 'autosync-state.json' }
 $script:FetchResults = @{}
 $LastMsg = @{}
-$CoordQ = Join-Path $HOME '.codai\coord\queues'
+# agentq publishes its queues under the same coord root (agentq.ps1: $Root = AGENTQ_HOME or ~/.codai/coord, QPath =
+# <root>\queues\<resource>), so the commit-ticket check follows $CoordRoot: the same live path in production, and a
+# suite that isolates GIT_AUTOSYNC_COORD reads its own queues, never the live ones (backlog 47's cases).
+$CoordQ = Join-Path $CoordRoot 'queues'
 #---- per-repo policy comes from agentq-config.json ----
 # "Which repos, which may replay an unpushed commit, who never pushes, how fast do we fetch" is fleet
 # policy, not tool code: onboarding a repo or changing its policy is one config edit. The parameter
@@ -661,6 +664,40 @@ function Test-ActiveOwner([string]$r, [string]$p) {
   return ($rc -ne 0)
 }
 
+# Backlog 47 (2026-12-28): WHICH agentq commit can race the fast-forward. The FF writes the clone's index, worktree and
+# checked-out branch; a commit in a slot (another worktree of the same repo) writes ITS index, ITS HEAD and its own
+# branch, sharing only the object store. Skipping on ANY ticket starved the shared clone: E:\gh\codai sat 20 commits
+# behind for over an hour with "skip: agentq commit in progress" on every tick, because commit:codai is never idle
+# while 20+ slots commit. A ticket still blocks when its worktree IS the clone, when that worktree has the clone's
+# branch checked out (a forced second checkout), or when it cannot be read or names no worktree - fail closed.
+# Returns the reason the FF must wait, or $null.
+function Get-CommitBlocker([string]$cq, [string]$r, [string]$branch) {
+  if (-not (Test-Path -LiteralPath $cq)) { return $null }
+  try { $tickets = @(Get-ChildItem -LiteralPath $cq -Filter '*.json' -File -ErrorAction Stop) }
+  catch { return "agentq commit in progress (its queue could not be listed: $($_.Exception.Message))" }
+  $clone = Get-NormPath $r
+  foreach ($t in $tickets) {
+    $raw = $null
+    try { $raw = [IO.File]::ReadAllText($t.FullName) }
+    catch {
+      # a .NET call's FileNotFound arrives wrapped (MethodInvocationException), so ask the disk, not the type
+      if (-not (Test-Path -LiteralPath $t.FullName)) { continue }   # released after the listing
+      return "agentq commit in progress (ticket $($t.Name) is unreadable)"
+    }
+    $j = $null
+    try { $j = $raw | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null }
+    $wt = if ($j) { "$(PropOf $j 'repo')".Trim() } else { '' }
+    if (-not $wt) { return "agentq commit in progress (ticket $($t.Name) names no worktree)" }
+    if ((Get-NormPath $wt) -eq $clone) { return 'agentq commit in progress' }
+    $wb = "$(G $wt symbolic-ref --quiet --short HEAD 2>$null)".Trim()
+    if ($wb -and $wb -eq $branch) { return "agentq commit in progress (worktree $wt has $branch checked out)" }
+  }
+  return $null
+}
+function Get-NormPath([string]$p) {
+  try { return [IO.Path]::GetFullPath($p).TrimEnd('\', '/').ToLowerInvariant() } catch { return "$p".Trim().TrimEnd('\', '/').ToLowerInvariant() }
+}
+
 function Sync-Repo([string]$r) {
   if (-not (Test-Path (Join-Path $r '.git'))) { return @{ code = 3; msg = 'not a repo' } }
   # Guarded probe. `G` returns NOTHING when git itself fails to run (loaded machine: bursts on
@@ -684,7 +721,8 @@ function Sync-Repo([string]$r) {
   if (-not $up) { return @{ code = 3; msg = "skip: $branch has no upstream" } }
   $name = (Split-Path (Split-Path (G $r rev-parse --path-format=absolute --git-common-dir) -Parent) -Leaf).ToLowerInvariant()
   $cq = Join-Path $CoordQ ("commit_$name")
-  if ((Test-Path $cq) -and (Get-ChildItem $cq -Filter '*.json' -File -ErrorAction SilentlyContinue)) { return @{ code = 3; msg = 'skip: agentq commit in progress' } }
+  $commitBlock = Get-CommitBlocker $cq $r $branch
+  if ($commitBlock) { return @{ code = 3; msg = "skip: $commitBlock" } }
 
   $remote = ($up -split '/')[0]
   if ($script:FetchResults.ContainsKey($r)) { $fetchCode = $script:FetchResults[$r] }
