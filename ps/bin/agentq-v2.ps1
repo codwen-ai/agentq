@@ -2020,10 +2020,12 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
     $loadHeld = $false
     if ($role -eq 'task') {
       $ld = Get-AdmissionLoad
-      if ($ld.saturated -and -not (Test-AdmissionOverride "slot:$repoName" $purpose $ld)) {
+      # Ticket A (ADR 0038): the waiter's place in the repo's admission line decides the override, on the LINE's clock
+      # (Test-AdmissionLineOverride). Not saturated (any more): the waiter leaves the line.
+      if ($ld.saturated -and -not (Test-AdmissionLineOverride $repoName $purpose $ld $LeaseClass $(if ($LeaseClass -in 'p1', 'high') { "$Reason" } else { '' }))) {
         $loadHeld = $true
-        if (-not $loadSaid) { [Console]::Error.WriteLine("agentq: machine saturated (start probe median $($ld.median) ms > $($ld.thresholdMs) ms): no new task slot until it recovers or $([double](Get-AdmissionConfig).maxHoldMin) min pass (agentq status shows the probe)"); $loadSaid = $true }
-      }
+        if (-not $loadSaid) { [Console]::Error.WriteLine("agentq: machine saturated (start probe median $($ld.median) ms > $($ld.thresholdMs) ms): no new task slot until it recovers or $([double](Get-AdmissionConfig).maxHoldMin) min pass for the head of the admission line (agentq status shows the probe and the line)"); $loadSaid = $true }
+      } elseif (-not $ld.saturated) { Clear-AdmissionLineRecord $repoName }
     }
     if ($loadHeld) {
       if ($noWait -or (Now) -gt $deadline) {
@@ -2464,6 +2466,17 @@ function Invoke-Lease {
   # -Wait is also a bounded "is a slot free?" probe (usually with -MaxMin 0), so a missing -Purpose is
   # not an error there: record an explicit placeholder rather than refuse. Plain lease: still required.
   if (-not $Purpose) { $script:Purpose = '(no -Purpose: agentq lease -Wait probe)' }
+  # Ticket A (ADR 0038): -Class is the waiter's place in the admission line while the machine is saturated. p1/high put
+  # it ahead of other agents, so they need -Reason and go through the override budget like bump (AGENTQ r3: never
+  # quietly "first come"); the designation is journaled once and shown in status through the line record.
+  if ($LeaseClass) {
+    if ($LeaseClass -notin 'p1', 'high', 'normal', 'low') { throw "agentq lease: -Class is p1, high, normal or low (got '$LeaseClass')" }
+    if ($LeaseClass -in 'p1', 'high') {
+      if (-not $Reason -or "$Reason".Trim().Length -lt 8) { throw "agentq lease: -Class $LeaseClass needs -Reason '<who designated it and why, >= 8 chars>' - it puts this lease ahead of other agents in the admission line (journaled, shown in agentq status)" }
+      Assert-OverrideBudget "lease -Class $LeaseClass"
+      Write-Journal @{ event = 'admission-class'; resource = "slot:$($repo.Name)"; purpose = "$Purpose"; class = $LeaseClass; reason = "$Reason"; repo = $repo.Name }
+    }
+  }
   # ADR 0012 (2026-11-19): ONE task slot per session per repo. 4 of the 14 live leases that day were
   # subagent slots - a subagent shares its lead's session, and "lease another task slot" is what made
   # ~160 leases/day against a pool of 11 per repo. A second task lease from the same session is refused
