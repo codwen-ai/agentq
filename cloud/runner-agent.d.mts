@@ -55,3 +55,10 @@ export declare function imdsTokenUrl(resource: string, clientId?: string): strin
 export declare function armDeleteGroupUrl(subscription: string, resourceGroup: string): string;
 /** Hard lifetime of an Azure node in hours: a positive number, else 12. */
 export declare function azureMaxHours(v: unknown): number;
+/** The environment a job runs in: the runner's own (`base`), the CI variables, SHLVL=1 (ticket 71), then the job's own env. */
+export declare function jobEnv(
+    spec: { id: string; env?: Record<string, string> },
+    cfg: { bucket?: string; turboApi?: string },
+    turboToken?: string,
+    base?: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv;
