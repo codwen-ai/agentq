@@ -103,6 +103,20 @@ else {
   $names = [string[]]@('pwsh.exe')
   Check 'a live console client is not reported dead' (@($F::DeadConsoles($names, 0) | Where-Object { $_[0] -eq $PID }).Count -eq 0) ''
   Check 'CmdLine reads a command line from the kernel' ("$($F::CmdLine($PID))" -match '(?i)pwsh') "got: $($F::CmdLine($PID))"
+  # v10 (2026-12-29): the top handle holders, biggest first, with the command line of a holder of CmdMin+ - the
+  # 16.8-17.1M-handle week (12-17..12-26) had no record naming the holder. Synthetic rows; this process stands in.
+  $thSrc = [regex]::Match($catSrc, '(?s)function Get-TopHandleHolders.*?\r?\n\}').Value
+  Check 'v10 Get-TopHandleHolders is in the catcher' ([bool]$thSrc) ''
+  if ($thSrc) {
+    Invoke-Expression $thSrc.Replace('[FlashCatcher]', "[$probeType]")
+    $rows = @([pscustomobject]@{ pid = 11; name = 'small'; handles = 40 }, [pscustomobject]@{ pid = $PID; name = 'hog'; handles = 2000000 },
+      [pscustomobject]@{ pid = 12; name = 'mid'; handles = 900 }, [pscustomobject]@{ pid = 13; name = 'tiny'; handles = 7 })
+    $top = @(Get-TopHandleHolders $rows 3 1000000)
+    Check 'v10 the top handle holders come biggest first, N of them' ((@($top | ForEach-Object { $_.pid }) -join ',') -eq "$PID,12,11") (($top | ConvertTo-Json -Compress))
+    Check 'v10 a holder of CmdMin+ handles is named with its command line (from the kernel)' ($top.Count -ge 1 -and "$($top[0].cmd)" -match '(?i)pwsh') (($top | ConvertTo-Json -Compress))
+    Check 'v10 a holder below CmdMin carries no command line' ($top.Count -ge 2 -and -not $top[1].Contains('cmd')) (($top | ConvertTo-Json -Compress))
+  }
+  Check 'v10 the resource sample and every APPERROR record carry the top holders' ($catSrc -match "kind='sample';[^\r\n]*top=\`$top" -and $catSrc -match "kind='APPERROR';[^\r\n]*top=@\(\`$topNow\)") ''
   # v9: a client that has not connected yet holds its CREATOR's pid (flag 2) - a suspended one never connects.
   # Its creator is alive and is no console host; v8 reported exactly this as a dead console.
   $suspType = 'SuspT' + [guid]::NewGuid().ToString('N').Substring(0, 8)

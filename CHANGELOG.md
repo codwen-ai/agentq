@@ -17,6 +17,15 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - Fix: the runner passes `-OutputFormat Text`, as `run-all.ps1` already did. Suite `jobs`: an error record followed
     by a plain and a native stderr line - both reach the log.
 
+- **The console-flash catcher names the top handle holders (2026-12-29, catcher v10).**
+  - Symptom: from 12-17 to 12-26 the machine sat at 16.8-17.1M handles (one process at Windows' 2^24 per-process
+    ceiling) while a pwsh died with `0xe0434352` every morning (15 popups 12-08..12-26, all between 07:19 and 13:25
+    - 2.5 to 8.5 h after the 04:50 `codai-stray-reaper` run, whose junction walk ticket R bounds); no record could
+    name the holder, and the resource sample record had no `ts`.
+  - Fix: the 120 s sample and every APPERROR record carry `top` - the three biggest handle holders, with the command
+    line (read from the kernel) of any holder of 1M+ - and the sample record has a `ts`. Suite
+    `console flash catcher`: order, the command line at 1M+, none below.
+
 - **`0xc0000142` at the source: agentq's tree kills no longer strand processes on a dead console; Start-Process of a
   `.ps1` (gcloud.ps1 opening in Notepad) and the remaining gcloud-ssh/PuTTY forms are blocked (2026-12-29, ADR 0040).**
   - Symptom: `Application Error (0xc0000142)` boxes all day long (222 on 12-28 by the System log's Application Popup
