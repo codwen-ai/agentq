@@ -125,6 +125,41 @@ try {
   $ok = $false; try { $arr = $js | ConvertFrom-Json; $ok = @($arr).Count -ge 1 -and $arr[0].id } catch {}
   Check 'inbox -Json parses and carries ids' $ok $js
 
+  # ---- 11. the store is read in ONE batch (2026-12-29) ---------------------------------------------
+  # Show-MessageNotices reads every message on EVERY acting verb of a session with nothing open: one Read-MsgJson per
+  # file cost 1.5 s for 822 messages; one batch costs 0.24 s. COUNTED, not timed, in a probe process that shadows
+  # ConvertFrom-Json with a counting function (a function wins the command lookup): one parse per FILE before, now one
+  # per batch plus one per file strict JSON rejects. Damaged files (NUL bytes left by a hard reset, a trailing comma)
+  # must cost nothing and hide nothing. The bulk is addressed to a session no other check reads.
+  for ($i = 1; $i -le 20; $i++) {
+    $bulkId = 'b{0:d7}' -f $i
+    $null = Put "msgs\$bulkId.json" @{ v = 1; id = $bulkId; to = 'session:bulk-only'; from = @{ session = 'asker' }; state = 'open'; message = "bulk message $i"; askedAt = ([DateTime]::UtcNow.ToString('o')); answers = @() }
+  }
+  [IO.File]::WriteAllBytes((Join-Path $H 'msgs\c0000nul.json'), [byte[]]::new(48))
+  $null = Put 'msgs\c000comma.json' '{"v":1,"id":"c000comma","to":"session:nobody-here","state":"open","message":"never read"},'
+  $msgFiles = @(Get-ChildItem -LiteralPath (Join-Path $H 'msgs') -Filter '*.json' -File)
+  $oracle = @($msgFiles | ForEach-Object { try { $mo = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json -AsHashtable; if ($mo -is [hashtable] -and $mo['id']) { "$($mo['id'])" } } catch { } } | Sort-Object)
+  $probe = Join-Path $tmp 'msgs-probe.ps1'
+  Set-Content -LiteralPath $probe -Value @'
+param([string]$Msgs, [string]$Store)
+$ErrorActionPreference = 'Stop'
+$Root = $Store
+. $Msgs
+$script:n = 0
+function ConvertFrom-Json { $script:n++; if ($MyInvocation.ExpectingInput) { $input | Microsoft.PowerShell.Utility\ConvertFrom-Json @args } else { Microsoft.PowerShell.Utility\ConvertFrom-Json @args } }
+$ids = @(Get-AllMsgs | ForEach-Object { "$($_['id'])" } | Sort-Object)
+"$($script:n)|$($ids -join ',')"
+'@
+  $pr = "$(& pwsh -NoProfile -File $probe -Msgs (Join-Path (Split-Path -Parent $Aq) 'agentq-msgs.ps1') -Store $H 2>&1)".Trim()
+  $calls = if ($pr -match '^(\d+)\|') { [int]$Matches[1] } else { -1 }
+  $got = if ($pr -match '^\d+\|(.*)$') { $Matches[1] } else { '' }
+  Check 'the store read returns exactly the messages a per-file read returns' ($oracle.Count -ge 21 -and $got -eq ($oracle -join ',')) "probe=$pr oracle=$($oracle -join ',')"
+  Check "$($msgFiles.Count) message files cost one batch parse plus one per strict-JSON reject (<= 3), not one per file" ($calls -ge 1 -and $calls -le 3) "ConvertFrom-Json calls=$calls ($pr)"
+  $env:AGENTQ_SESSION = 'nobody-here'
+  $js2 = AQ inbox -Json
+  $env:AGENTQ_SESSION = 'asker'
+  Check 'damaged message files hide no open message' ($js2 -match $id1 -and $js2 -notmatch 'c000comma') $js2
+
   # ---- 10. inbox --watch: delivers during the window, and says which path ran ----------------------
   # `--watch` cannot be spelled before the verb: agentq.ps1's parser refuses an unknown flag (exit 2)
   # before the verb runs, so the flags travel on the '--' channel. Verified live 2026-11-29.

@@ -31,6 +31,7 @@
 # non-read-only verb - paid the same 3.1 s on every call (measured 2026-11-26).
 $script:MyRepoNamesCache = $null
 $script:MySlotRefsCache = $null
+. (Join-Path $PSScriptRoot 'agentq-json-lib.ps1')
 
 function Get-MsgDir {
   $d = Join-Path $Root 'msgs'
@@ -39,6 +40,18 @@ function Get-MsgDir {
 }
 function Read-MsgJson([string]$f) {
   try { return (Get-Content -LiteralPath $f -Raw | ConvertFrom-Json -AsHashtable) } catch { return $null }
+}
+# Every `*.json` record of a store directory, read in ONE batch (agentq-json-lib.ps1): one Read-MsgJson per file cost
+# 1.5 s for the 822 messages Show-MessageNotices reads on every acting verb (2026-12-29); the batch costs 0.24 s. Same
+# files as `Get-ChildItem -Filter *.json -File` (hidden and system files left out), same types as Read-MsgJson, and
+# only dictionaries come back - a file that is not one JSON object is skipped, as a failed Read-MsgJson was.
+function Read-MsgDirRecords([string]$dir) {
+  if (-not (Test-Path -LiteralPath $dir)) { return @() }
+  $skip = [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System
+  $files = @([IO.DirectoryInfo]::new($dir).GetFiles('*.json') | Where-Object { -not ($_.Attributes -band $skip) })
+  if (-not $files.Count) { return @() }
+  $parsed = Read-AqJsonFiles ([string[]]@(foreach ($f in $files) { $f.FullName }))
+  @(foreach ($r in $parsed) { if ($r -is [Collections.IDictionary]) { $r } })
 }
 
 # --- the wake-up channel (daemon) -------------------------------------------------------------------
@@ -122,9 +135,7 @@ function Get-LiveAgents([int]$Minutes = 30) {
     $ad = Join-Path $Root 'agents'
     if (Test-Path -LiteralPath $ad) {
       $cut = (Now).AddMinutes(-1 * $Minutes)
-      foreach ($f in @(Get-ChildItem -LiteralPath $ad -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
-        $j = Read-MsgJson $f.FullName
-        if (-not $j) { continue }
+      foreach ($j in @(Read-MsgDirRecords $ad)) {
         $ls = $null; if ($j['lastSeen']) { try { $ls = ParseUtc $j['lastSeen'] } catch { $ls = $null } }
         if ($ls -and $ls -lt $cut) { continue }
         $out += $j
@@ -168,8 +179,7 @@ function Test-MsgMine([hashtable]$m) {
 }
 function Get-AllMsgs {
   $dir = Get-MsgDir
-  @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue |
-    ForEach-Object { Read-MsgJson $_.FullName } | Where-Object { $_ -and $_['id'] })
+  @(Read-MsgDirRecords $dir | Where-Object { $_['id'] })
 }
 function Resolve-MsgId([string]$id) {
   $dir = Get-MsgDir

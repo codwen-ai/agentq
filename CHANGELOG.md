@@ -6,6 +6,41 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **The job registry and the message store are read in one batch: `jobs list` 10.3 s -> 2.2 s, `inbox` 2.6 s ->
+  1.7 s, and the inbox notice of every acting verb ~1 s cheaper (2026-12-29).**
+  - Symptom: `jobs list` took 10 s on this machine (2,408 rows), `agentq inbox` 2.6 s (822 messages). Every acting
+    verb of a session with no open message paid the full message scan again (the notice is throttled only once
+    shown).
+  - Cause: one `Get-Content | ConvertFrom-Json` per file - ~3 ms of cmdlet overhead each, 7.0 s of the 10 s. A job
+    row of NUL bytes left by the night's hard reset cost another 300 ms of `Read-Job` retries on every read.
+  - Fix: `agentq-json-lib.ps1` reads the files ReadWrite|Delete-shared and parses them with ONE `ConvertFrom-Json`.
+    Each text is first checked with System.Text.Json (strict): ConvertFrom-Json accepts trailing commas and comments,
+    so one damaged file could otherwise shift every later row onto the wrong file. A text the check rejects is
+    parsed alone, exactly as before; a batch that still throws is halved until the culprit stands alone. Same rows,
+    same types (verified on the live registry: 2,408 rows, identical signature). `Get-AllJobs`, `Get-AllMsgs` and
+    `Get-LiveAgents` use it; `jobs list` also stops computing the view of old finished rows it never shows. The lib
+    is a global gate input (`agentq-suite-inputs.ps1`): the engine and every jobs tool load it.
+  - Suites `jobs` and `agent msgs`: the parses are COUNTED (ConvertFrom-Json shadowed by a counting function), not
+    timed - 41 -> at most 4 for the jobs fixture, one per file -> at most 3 for the store - and every row must come
+    back on its own file, as a per-file parse returned it.
+
+- **A take-over is announced once, not on every later lease of the slot (2026-12-29, live on agentq/task-1).**
+  - Symptom: one real take-over of agentq/task-1 (2026-12-28 23:35, holder 7dde91d2) was re-announced 7 times in
+    10 h - a `lease-takeover` journal line, a slot-history row, a notice and the "still held another chat's unsaved
+    work" note - on leases of a slot that its holder had released clean each time.
+  - Cause: when the new lease finds nothing unique in the slot, the fallback took the newest row of ANY other holder
+    in the last 20 of the slot's history, however old, and whether or not it had been announced.
+  - Fix: only the end of the previous tenancy counts - the rows after the slot's last `lease` or `takeover-backup`
+    - and only a lease that ended under its holder (`lease-expire`/`lease-break`/`lease-reap`). An `unlease` is the
+    holder's own release.
+  - Suite `takeover chat` I1-I4: a clean re-lease after an old take-over announces nothing (red before); a reap that
+    left the slot clean is still announced, once.
+
+- **`install` no longer reports a free install gate as an incident (2026-12-29).** The "waiting up to 12 min - no
+  holder published a marker (an older install, or the holder died)" line printed on EVERY install, before a wait
+  that did not happen. A free gate is now taken by an immediate try and prints only "install gate acquired"; a held
+  gate is still announced, with its holder, BEFORE the wait. Suite `install` 8h.
+
 - **A gate no longer kills the machine's console-flash catcher (2026-12-29).**
   - Symptom: the live catcher restarted 4 times in 2 h. Pid 44360 lived 9 s past the 10:08 gate, and the machine
     had no catcher until the task's next 5-min tick.

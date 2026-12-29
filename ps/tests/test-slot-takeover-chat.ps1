@@ -173,5 +173,41 @@ try {
   Check 'G1 the tracked edit SURVIVES a re-lease of the same slot' ((Get-Content (Join-Path $la.path 'a.txt') -Raw) -match 'TRACKED-EDIT') $out
   Check 'G2 the untracked file survives too' (Test-Path (Join-Path $la.path 'wip-G.txt')) $out
   Check 'G3 the lease says the tree was kept (never a silent reset)' ($out -match 'LEFT AS IT IS') $out
+
+  # ---- I. a take-over is announced ONCE (2026-12-29). When a new lease finds nothing unique left in the slot, the
+  # fallback reads the slot history - only the end of the PREVIOUS tenancy (the rows after the last `lease` or
+  # `takeover-backup`), and only a lease that ended under its holder (expire/break/reap). The old filter took the
+  # newest foreign row ANYWHERE in the last 20, so one real take-over of agentq/task-1 was re-announced - journal,
+  # history, a notice - on every later lease of that slot: 7 times in 10 h, each over a slot released clean.
+  # I1/I2: owner-B, who took task-1 over in E, releases it clean and leases it again.
+  $env:AGENTQ_SESSION = 'owner-B'
+  Remove-Item Env:AGENTQ_CHAT_ID -ErrorAction SilentlyContinue
+  $lg = ReadLease $lf
+  git -C $la.path checkout -q -- . 2>$null
+  git -C $la.path clean -fdq 2>$null
+  $ulB = AQ unlease -Repo $la.path -LeaseId $lg.leaseId -Reason 'clean release'
+  $tkBefore = @(Takeovers).Count
+  $out = AQ lease -Purpose 'work B clean re-lease' -Slot task-1
+  Check 'I1 a clean re-lease after an OLD take-over journals no new take-over' (@(Takeovers).Count -eq $tkBefore) "before=$tkBefore after=$(@(Takeovers).Count) :: $ulB :: $out"
+  Check 'I2 and prints no take-over note' ($out -notmatch 'still held') $out
+  # I3: the fallback still does its job - a lease that ended under its holder with a backup, and nothing left in the
+  # slot, IS announced to whoever leases next. The reap row is planted: a reaper's backup that leaves the tree clean
+  # needs a pushed backup ref, which this fixture has no gitleaks to allow.
+  $lI = ReadLease $lf
+  $null = AQ unlease -Repo $la.path -LeaseId $lI.leaseId -Reason 'clean release before the planted reap'
+  $reapRef = 'refs/backup/wt/repo/task-1/20261229-000000-plnt'
+  git -C $repo update-ref $reapRef HEAD
+  $hf = Join-Path $env:AGENTQ_HOME 'slots\repo--task-1.jsonl'
+  [IO.File]::AppendAllText($hf, ((@{ ts = [DateTime]::UtcNow.ToString('o'); event = 'lease-reap'; repo = 'repo'; slot = 'task-1'; holder = 'owner-Z'; by = 'reaper'; ref = $reapRef; sha = ''; why = 'owner gone (planted)' } | ConvertTo-Json -Compress) + "`n"))
+  $env:AGENTQ_SESSION = 'owner-C'
+  $out = AQ lease -Purpose 'work C after a reap' -Slot task-1
+  $tkC = LastTakeover
+  Check 'I3 a reap that left the slot clean is still announced to the next holder, with the reap''s backup' ($out -match 'still held' -and $out -match [regex]::Escape($reapRef) -and "$($tkC[0].ref)" -eq $reapRef) "$out :: $($tkC | ConvertTo-Json -Compress)"
+  # I4: ... and only once: owner-C releases clean and leases again.
+  $lC = ReadLease $lf
+  $null = AQ unlease -Repo $la.path -LeaseId $lC.leaseId -Reason 'clean release'
+  $tkBefore = @(Takeovers).Count
+  $out = AQ lease -Purpose 'work C clean re-lease' -Slot task-1
+  Check 'I4 that reap is not announced again on the next clean lease' (@(Takeovers).Count -eq $tkBefore -and $out -notmatch 'still held') "before=$tkBefore after=$(@(Takeovers).Count) :: $out"
 } finally { Pop-Location; Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 if ($fail) { "FAILED $fail"; exit 1 } else { 'ALL OK'; exit 0 }

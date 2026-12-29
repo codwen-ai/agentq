@@ -240,6 +240,8 @@ $script:AqGlobalInputGlobs = @(
     'ps/bin/agentq-gate-cache.ps1'         # ADR 0019: whether the gate runs at all for this content
     'ps/bin/agentq-secret-filter.ps1'      # 2026-12-28 P0: the engine and every snapshot writer load it at start, and
                                            # most entries above name those tools, not this module - so run everything
+    'ps/bin/agentq-json-lib.ps1'           # 2026-12-29: the same shape - the engine (via agentq-msgs.ps1) and every jobs
+                                           # tool (via agentq-jobs-lib.ps1) load it at start
     # DELIBERATELY NOT HERE (measured 2026-12-16): `ps/install.ps1`. It was listed as a global AND
     # declared scoped below ('install' = ps/**, 'script scope' = ps/**, 'install wiring' = ps/install.ps1),
     # so the global won and ANY change touching the installer widened to all 70 suites - a measured
