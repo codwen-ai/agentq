@@ -20,7 +20,7 @@ $env:FAKE_GATE_LOG = Join-Path $tmp 'gates.log'
 $env:FAKE_GATE_TREE_LOG = Join-Path $tmp 'gate-trees.log'
 $env:FAKE_GATE_GATE_TREE_LOG = Join-Path $tmp 'gate-claimed.log'
 $env:FAKE_GATE_ATTEST = '1'
-$fakeVars = 'FAKE_GATE_MOVE_FOR', 'FAKE_GATE_MOVE_TO', 'FAKE_GATE_ATTEST_FOR', 'FAKE_GATE_ATTEST_TREE', 'FAKE_GATE_EXIT64_FOR', 'FAKE_GATE_HOLD', 'FAKE_GATE_REFLOG_DROP_FOR', 'FAKE_GATE_BOUNCE_FOR'
+$fakeVars = 'FAKE_GATE_MOVE_FOR', 'FAKE_GATE_MOVE_TO', 'FAKE_GATE_ATTEST_FOR', 'FAKE_GATE_ATTEST_TREE', 'FAKE_GATE_EXIT64_FOR', 'FAKE_GATE_HOLD', 'FAKE_GATE_REFLOG_DROP_FOR', 'FAKE_GATE_BOUNCE_FOR', 'FAKE_GATE_SPAWN_FOR', 'FAKE_GATE_SPAWN_FILE'
 foreach ($v in @($fakeVars) + @('AGENTQ_LAND_NO_PREGATE', 'AGENTQ_NO_GREEN', 'AGENTQ_WHERE', 'AGENTQ_GATE_TREE', 'AGENTQ_NO_GATE_DIRECT', 'FAKE_GATE_ENV_LOG')) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
 $env:GIT_AUTHOR_NAME = 't'; $env:GIT_AUTHOR_EMAIL = 't@t'; $env:GIT_COMMITTER_NAME = 't'; $env:GIT_COMMITTER_EMAIL = 't@t'
 New-Item -ItemType Directory -Force $tmp | Out-Null
@@ -276,6 +276,20 @@ try {
   $endOk = [bool]($done4.Count -eq 1 -and $decl.Count -and (JTime $decl[-1].until) -gt (JTime $done4[0].ts))
   Check 'W1c the holder re-declared its direct gate while it ran (>= 3 declarations for a 40 s gate at 0.5 min)' ($decl.Count -ge 3) "declarations=$($decl.Count): $(($decl | ForEach-Object { "$((JTime $_.ts).ToString('HH:mm:ss.fff'))..$((JTime $_.until).ToString('HH:mm:ss.fff'))" }) -join ' ')"
   Check 'W1c ... with no gap, and still fresh when the gate ended (the reaper never saw it lapse)' ($decl.Count -ge 2 -and $gaps.Count -eq 0 -and $endOk) "gaps=$($gaps -join '; ') endOk=$endOk done=$(@($done4 | ForEach-Object { (JTime $_.ts).ToString('HH:mm:ss.fff') }) -join ',')"
+  # W1d (AGENTQ r3's review). The hop's `agentq run` puts the gate tree in a kill-on-close job object, so what a gate
+  # leaves behind (a hung gcloud or pwsh of the cloud client) dies with it. The direct gate must keep that: a detached
+  # grandchild of the gate is gone once the gate has ended.
+  WriteCfg (',"landGateDirect":{"repo":true}' + $wrapCfg)
+  $spawnFile = Join-Path $tmp 'w5-spawn.log'
+  $lw5 = Slot 'w5'; Commit $lw5 'w5.txt' 'w5' 'w5'
+  $o = WithEnv @{ AGENTQ_LAND_NO_PREGATE = '1'; FAKE_GATE_SPAWN_FOR = '^land gate w5$'; FAKE_GATE_SPAWN_FILE = $spawnFile } { LandFrom $lw5.path @('-Branch', 'w5', '-Purpose', 'land w5') }
+  Check 'W1d the direct gate lands w5' ($code -eq 0 -and (Remote 'w5.txt') -eq 'w5' -and @(Ev 'land-gate-direct' | Where-Object { "$($_.purpose)" -eq 'land gate w5' }).Count -eq 1) $o
+  $sp = @(Get-Content -LiteralPath $spawnFile -ErrorAction SilentlyContinue | ForEach-Object { $x = $_ -split '\|'; [pscustomobject]@{ pid = [int]$x[0]; start = [DateTime]::Parse($x[1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal) } })
+  $alive = @(foreach ($s in $sp) { $p = Get-Process -Id $s.pid -ErrorAction SilentlyContinue; if ($p -and [math]::Abs(($p.StartTime.ToUniversalTime() - $s.start).TotalSeconds) -lt 2) { $s.pid } })
+  foreach ($a in $alive) { Stop-Process -Id $a -Force -ErrorAction SilentlyContinue }
+  Check 'W1d the gate''s detached grandchild died with the gate (kill-on-close job, as with the hop)' ($sp.Count -eq 1 -and $alive.Count -eq 0) "spawned=$($sp.Count) still alive after the land: $($alive -join ',')"
+  $d5 = @(Ev 'land-gate-direct-done' | Where-Object { "$($_.purpose)" -eq 'land gate w5' })
+  Check 'W1d land-gate-direct-done carries the job''s accounting (processes and CPU seconds of the gate tree)' ($d5.Count -eq 1 -and [int]"$($d5[0].jobProcs)" -ge 2 -and "$($d5[0].jobCpuSec)" -ne '') ($d5 | ConvertTo-Json -Compress)
   $gateCmd = 'pnpm land:gate'
   WriteCfg
 

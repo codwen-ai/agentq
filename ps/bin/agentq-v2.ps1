@@ -4978,6 +4978,15 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName, [stri
       # link/class (the command is not the land's gate ticket). Set on the child's environment only; this process's
       # is untouched. Inherited std handles: the output reaches the land's stdout exactly as before.
       $gp = $null
+      # The hop's `agentq run` runs the gate tree in a kill-on-close job object (agentq-jobobject-lib.ps1, weight 9 for a
+      # land gate), so whatever the gate leaves behind - a hung gcloud or pwsh of the cloud client - dies with it (AGENTQ
+      # r3's W1 review). The direct gate gets its own: assigned right after the start (a pwsh child spawns nothing for
+      # hundreds of ms), closed when the gate ends. Best effort, like the hop's; AGENTQ_NO_JOBOBJ=1 skips it.
+      $gj = $null
+      if ($env:AGENTQ_NO_JOBOBJ -ne '1' -and $IsWindows) {
+        $libJ = Join-Path $PSScriptRoot 'agentq-jobobject-lib.ps1'
+        if (Test-Path -LiteralPath $libJ) { . $libJ; $gj = New-AgentqJob 9 }
+      }
       try {
         $psi = [Diagnostics.ProcessStartInfo]::new([Environment]::ProcessPath)
         foreach ($a in @('-NoProfile', '-File', $rb, '-Root', $dir, '-Purpose', $purpose, '-Command', "$Gate")) { $psi.ArgumentList.Add("$a") }
@@ -4985,9 +4994,15 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName, [stri
         $psi.Environment['AGENTQ_PLACEMENT'] = 'local'
         [void]$psi.Environment.Remove('AGENTQ_GATE_FOR'); [void]$psi.Environment.Remove('AGENTQ_GATE_CLASS')
         $gp = [Diagnostics.Process]::Start($psi)
+        if ($gj -and -not $gj.error -and -not [AgentQ.JobObj]::AssignProcessToJobObject($gj.job, $gp.Handle)) {
+          $gj.error = "AssignProcessToJobObject win32 $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+          [void][AgentQ.JobObj]::CloseHandle($gj.job)
+        }
       } catch {
+        if ($gj -and -not $gj.error) { [void][AgentQ.JobObj]::CloseHandle($gj.job); $gj.error = 'the gate did not start' }
         Write-Journal @{ event = 'land-gate-direct-skipped'; resource = "land:$repoName"; ticket = "$($script:LandTicketId)"; purpose = $purpose; gate = "$Gate"; why = "the direct gate could not start ($($_.Exception.Message)); the verify hop runs it"; repo = $repoName }
       }
+      if ($gj -and $gj.error -and $gp) { Write-Journal @{ event = 'jobobj-failed'; resource = "land:$repoName"; reason = "$($gj.error)"; purpose = $purpose; repo = $repoName } }
       if ($gp) {
         # No verify ticket vouches for this holder now, so its declaration must stay fresh while the gate lives (the
         # stall reaper reads it): re-declared every gateDeclareMin/3, each still bounded by gateDeclareMin. A holder
@@ -5002,7 +5017,10 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName, [stri
         $gp.WaitForExit()
         $global:LASTEXITCODE = $gp.ExitCode
         $ranDirect = $true
-        Write-Journal @{ event = 'land-gate-direct-done'; resource = "land:$repoName"; ticket = "$($script:LandTicketId)"; purpose = $purpose; exit = $gp.ExitCode; sec = [int][math]::Round($sw.Elapsed.TotalSeconds); redeclared = $redeclared; holderPid = $PID; repo = $repoName }
+        # The job's accounting (every process of the gate tree, and their CPU), read before the close kills what is left.
+        $js = $null
+        if ($gj -and -not $gj.error) { $js = Get-AgentqJobStats $gj.job; [void][AgentQ.JobObj]::CloseHandle($gj.job) }
+        Write-Journal @{ event = 'land-gate-direct-done'; resource = "land:$repoName"; ticket = "$($script:LandTicketId)"; purpose = $purpose; exit = $gp.ExitCode; sec = [int][math]::Round($sw.Elapsed.TotalSeconds); redeclared = $redeclared; holderPid = $PID; jobProcs = $(if ($js) { $js.procs } else { $null }); jobCpuSec = $(if ($js) { $js.cpuSec } else { $null }); repo = $repoName }
       }
     }
     if (-not $ranDirect -and $viaVerify) {

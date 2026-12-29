@@ -235,7 +235,9 @@ What leaves the lock (one ticket each, red-first, before/after CPU-s and seconds
 - **W1, the `verify:<repo>` hop of an IN-LOCK gate.** The holder already serialises on `land:<repo>`; the verify
   ticket only adds a pwsh start and a queue. That queue can hold the lock behind an agent's own cloud gate in
   `verify:codai`: 0.51 h/day (1 d), 53.6 h over 7 d, max 42 min. Instead the holder calls `run-build.ps1` directly,
-  which already short-circuits its own build ticket through `AGENTQ_HELD`.
+  which already short-circuits its own build ticket through `AGENTQ_HELD`. The direct gate keeps what the hop's
+  `agentq run` gave its tree: a kill-on-close job object (weight 9), so a detached leftover of the gate (a hung gcloud or
+  pwsh of the cloud client) dies when the gate ends, and `land-gate-direct-done` records the job's process count and CPU.
 - **W2, member choice outside the lock.** The autoscaler keeps a warm claim and a live-member snapshot, instead of
   `-ListLive` inside the gate (seen: "ListLive timed out after 90 s").
 - **W3, the cloud client in-process.** The wrapper's inner `agentq run -Where cloud` (the 4th pwsh) becomes a
