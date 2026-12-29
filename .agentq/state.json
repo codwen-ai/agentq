@@ -1,5 +1,5 @@
 {
-  "exportedAt": "2026-12-29T23:32:02.644Z",
+  "exportedAt": "2026-12-29T23:47:02.838Z",
   "plans": [
     {
       "goal": "kodwen-5: complete curriculum gaps (KB-28 synthetic-stem-sympy + SFT corpus v1), run SFT v1 on TPU, prepare kodwen-5-xxx adapter, land competitor research",
@@ -27,6 +27,13 @@
       "next": [],
       "sessionId": "cc7c4704-04fb-4701-b087-5d3f7040e673",
       "updatedAt": "2026-12-26T12:18:37.719Z",
+      "version": 1
+    },
+    {
+      "goal": "Azure K5 training lane: GPU SKU x region inventory on subscription 70ddad5d renamed Codwen Training, quotas, SKU+region decision, measurement baselines",
+      "next": [],
+      "sessionId": "f52549bc-4643-4110-a554-bbd416882ecb",
+      "updatedAt": "2026-12-29T23:34:12.087Z",
       "version": 1
     }
   ],
