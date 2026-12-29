@@ -137,6 +137,10 @@ $map = [ordered]@{
     # ($PSScriptRoot), and both dot-source <bin>\azure-common.ps1, so the three travel together with their suites.
     'devcloud\azure-estate.ps1' = 'bin\azure-estate.ps1'; 'devcloud\azure-common.ps1' = 'bin\azure-common.ps1'; 'devcloud\az-provision.ps1' = 'bin\az-provision.ps1'
     'tests\test-azure-estate.ps1' = 'bin\test-azure-estate.ps1'; 'tests\test-agentq-cloud-azure.ps1' = 'bin\test-agentq-cloud-azure.ps1'
+    # 2026-12-29: `queue janitor` joined gateSuites.agentq (73f) with no entry here, so the installed gate could not
+    # run it ('install wiring' red). The suite reads its rules from the janitor's source, so the two travel together;
+    # the scheduled task still runs the shared clone's copy.
+    'devcloud\queue-janitor.ps1' = 'bin\queue-janitor.ps1'; 'tests\test-queue-janitor.ps1' = 'bin\test-queue-janitor.ps1'
   # 2026-11-25: the verb/-All/hint suite was missing here AND in run-all.ps1, so the install gate could not
   # run it even though the installed tree is where the hint must work. Paired with the run-all.ps1 entries
   # in this same slice - 'install wiring' pins the two.
