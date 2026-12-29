@@ -1724,7 +1724,12 @@ function Update-CloudLive([string]$repoName) {
       try {
         $p = [Diagnostics.Process]::Start($psi)
         $outTask = $p.StandardOutput.ReadToEndAsync(); $null = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit([int]($cfg.timeoutSec * 1000))) { try { $p.Kill($true) } catch { }; $rec.error = "-ListLive timed out after $($cfg.timeoutSec) s" }
+        if (-not $p.WaitForExit([int]($cfg.timeoutSec * 1000))) {
+          # CreateNoWindow = the probe owns a console: Stop-ProcessTree never leaves an orphan on a dead one (ADR 0040)
+          $ptLib = Join-Path $PSScriptRoot 'agentq-proctree-lib.ps1'
+          try { if (Test-Path -LiteralPath $ptLib) { . $ptLib; $null = Stop-ProcessTree -Id $p.Id } else { $p.Kill($true) } } catch { try { $p.Kill($true) } catch { } }
+          $rec.error = "-ListLive timed out after $($cfg.timeoutSec) s"
+        }
         else {
           $raw = "$($outTask.Result)"
           $j = $null; try { $j = ($raw.Trim() -split "`r?`n" | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1) | ConvertFrom-Json } catch { }
