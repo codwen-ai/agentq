@@ -107,6 +107,8 @@ $map = [ordered]@{
   'bin\job-run.ps1' = 'bin\job-run.ps1'; 'bin\jobs.ps1' = 'bin\jobs.ps1'; 'tests\test-jobs.ps1' = 'bin\test-jobs.ps1'
   # 2026-12-29: tree kills that never leave an orphan on a dead console (jobs, run-build, run-all, reapers)
   'bin\agentq-proctree-lib.ps1' = 'bin\agentq-proctree-lib.ps1'
+  # 2026-12-29: one-batch reads of the job registry and the message store (dot-sourced by agentq-jobs-lib, agentq-msgs)
+  'bin\agentq-json-lib.ps1' = 'bin\agentq-json-lib.ps1'
   # 2026-12-17: the "finished recently" notice suite; paired with the run-all.ps1 entry in
   # the same slice ('install wiring' pins every suite's -File to this map, and rejects an untracked key).
   'tests\test-jobs-since.ps1' = 'bin\test-jobs-since.ps1'
@@ -838,10 +840,16 @@ if (-not $SkipTests) {
       $holder = $null
       if (Test-Path -LiteralPath $gateMarker) { try { $holder = Get-Content -LiteralPath $gateMarker -Raw | ConvertFrom-Json } catch { $holder = $null } }
       $waitMin = Get-InstallGateWaitMin
-      # BEFORE the wait, never after it: 45 min of silence is how three installs were left looking healthy.
-      Format-InstallGateWait -WaitMin $waitMin -Holder $holder
+      # A free gate is taken at once and says nothing about waiting: the line below used to print on EVERY install,
+      # gate free or not, and on a free gate it read "no holder published a marker (an older install, or the holder
+      # died)" - an incident report for the normal case (2026-12-29).
       $t0 = Get-Date
-      $gotGate = $gate.WaitOne($waitMin * 60 * 1000)
+      $gotGate = $gate.WaitOne(0)
+      if (-not $gotGate) {
+        # BEFORE the wait, never after it: 45 min of silence is how three installs were left looking healthy.
+        Format-InstallGateWait -WaitMin $waitMin -Holder $holder
+        $gotGate = $gate.WaitOne($waitMin * 60 * 1000)
+      }
       $waitedSec = [int]((Get-Date) - $t0).TotalSeconds
       if ($gotGate) {
         if ($waitedSec -ge 5) { "install gate acquired after $waitedSec s of waiting" }

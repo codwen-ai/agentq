@@ -68,10 +68,13 @@ function Show-List {
   $cut = [DateTime]::UtcNow.AddHours(-24)
   $cloudRepos = @()
   $views = @(foreach ($j in Get-AllJobs) {
-      $v = Get-JobView $j
       if ("$($j['repo'])" -and "$($j['placement'])" -like 'cloud:*') { $cloudRepos += "$($j['repo'])" }
       $end = ConvertTo-JobUtc $j['endedAt']; $st = ConvertTo-JobUtc $j['startedAt']
       $ref = if ($end) { $end } else { $st }
+      # A row STORED as done/failed/killed keeps that state in its view (Get-JobView probes only running/starting
+      # rows), so an old one is dropped before its view is computed: ~1,800 of 2,400 rows on 2026-12-29.
+      if (-not $All -and "$($j['state'])" -in 'done', 'failed', 'killed' -and $ref -and $ref -lt $cut) { continue }
+      $v = Get-JobView $j
       if (-not $All -and $v.state -notin 'running', 'suspect', 'starting', 'dead' -and $ref -and $ref -lt $cut) { continue }
       $v
     })

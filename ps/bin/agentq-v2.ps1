@@ -2689,9 +2689,20 @@ function Invoke-Lease {
       # Nothing unique left in the dir (the reclaim/expire that preceded us already saved it) is NOT
       # "nothing to report": the slot history holds the ref that path recorded, so the take-over is still
       # announced and points at the exact backup. Without this the common case - a stale reclaim - stayed silent.
+      # ONLY the end of the PREVIOUS tenancy counts (2026-12-29): the rows after the slot's last grant (`lease`) or
+      # last announcement (`takeover-backup`), and only a lease that ended UNDER its holder (expire/break/reap) - an
+      # `unlease` is the holder's own release. The old filter took the newest foreign row ANYWHERE in the last 20, so
+      # one real take-over (agentq/task-1, 2026-12-28 23:35) was re-announced - journal, history, a notice to the
+      # previous holder - on every later lease of that slot: 7 times in 10 h, each over a slot released clean.
       if (-not $prevRef) {
-        $h = @(Get-SlotHistory $repo.Name $l.slot 20 | Where-Object { (P $_ 'holder') -and (P $_ 'holder') -ne "$Session" })
-        if ($h.Count -and (P $h[-1] 'ref')) { $prevRef = "$(P $h[-1] 'ref')" }
+        $hist = @(Get-SlotHistory $repo.Name $l.slot 20)
+        $since = [Collections.Generic.List[object]]::new()
+        for ($hi = $hist.Count - 1; $hi -ge 0; $hi--) {
+          if ((P $hist[$hi] 'event' '') -in 'lease', 'takeover-backup') { break }
+          $since.Insert(0, $hist[$hi])
+        }
+        $h = @($since | Where-Object { (P $_ 'event' '') -in 'lease-expire', 'lease-break', 'lease-reap' -and (P $_ 'holder') -and (P $_ 'holder') -ne "$Session" -and (P $_ 'ref') })
+        if ($h.Count) { $prevRef = "$(P $h[-1] 'ref')" }
       }
       if ($prevRef) { Publish-SlotTakeover $repo.Name $l.slot $prevRef $l.leaseId $l.path @(P $l 'prevChats' @()) }
     }

@@ -343,9 +343,14 @@ try {
   #    protocol, not cosmetics - a line BEFORE the wait, a cap in minutes, the holder marker, and the
   #    marker removed on the way out. The suite installs with -SkipTests, so the block is pinned by text
   #    (the same shape as 7e).
-  $waitIdx = $text.IndexOf('$gotGate = $gate.WaitOne(')
+  $tryIdx = $text.IndexOf('$gotGate = $gate.WaitOne(0)')
+  $waitIdx = $text.IndexOf('$gotGate = $gate.WaitOne($waitMin')
   $sayIdx = $text.IndexOf('Format-InstallGateWait -WaitMin')
   Check '8a the waiter says it is waiting BEFORE it waits' (($waitIdx -gt 0) -and ($sayIdx -gt 0) -and ($sayIdx -lt $waitIdx))
+  # 2026-12-29: the line printed on every install, gate free or not ("no holder published a marker ... or the holder
+  # died" on a free gate). A free gate is now taken by an immediate try, and only a gate that is HELD is announced.
+  $tryBlock = if ($tryIdx -gt 0 -and $waitIdx -gt $tryIdx) { $text.Substring($tryIdx, $waitIdx - $tryIdx) } else { '' }
+  Check '8h a free gate is taken at once and prints no waiting line' (($tryIdx -gt 0) -and ($tryIdx -lt $sayIdx) -and ($tryBlock -match 'if \(-not \$gotGate\) \{\s*(#[^\n]*\n\s*)*Format-InstallGateWait'))
   Check '8b the wait is capped in minutes, not 45 of them' (($text -match 'Get-InstallGateWaitMin') -and (-not ($text -match '\$gate\.WaitOne\(45 \* 60 \* 1000\)')))
   $capFn = [regex]::Match($text, '(?s)function Get-InstallGateWaitMin \{.*?\n\}').Value
   Check '8c the cap is 12 min and can never drop under 3 (pure helper)' (($capFn -match '\$CapMin = 12') -and ($capFn -match 'if \(\$CapMin -lt 3\) \{ return 3 \}'))

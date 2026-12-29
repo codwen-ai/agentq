@@ -2,6 +2,7 @@
 # Dot-source it. Registry = <coord>/jobs/<id>.json, <coord> = $env:AGENTQ_HOME or ~/.codai/coord, so the
 # agentq-sync daemon mirrors it next to tickets/leases. Every write is mutex-guarded and atomic.
 # Function names are prefixed (Job*) so dot-sourcing never shadows a caller's own helpers.
+. (Join-Path $PSScriptRoot 'agentq-json-lib.ps1')
 
 function Get-JobCoordRoot { if ($env:AGENTQ_HOME) { $env:AGENTQ_HOME } else { Join-Path (Join-Path $HOME '.codai') 'coord' } }
 function Get-JobDir {
@@ -74,10 +75,15 @@ $script:JobRowCache = @{}
 # `agentq status`) leaves each older file unparsed. Every write is an atomic rename of a file written just then, so a
 # row whose endedAt lies inside a window was written inside it. Measured 2026-12-29: 2,358 rows (3 days) took 8.5 s
 # to parse - 12 of `agentq status`'s 19 s - for the 22 written in the last 45 min.
+# The files still to parse are read in ONE batch (Read-AqJsonFiles): one Read-Job per file was 7.0 s of the 10 s of a
+# `jobs list` over 2,401 rows (2026-12-29), and a row that is not JSON - a file of NUL bytes left by a hard reset - cost
+# 300 ms of Read-Job retries on every read. Such a row is skipped, as before, and is simply never cached.
 function Get-AllJobs([Nullable[datetime]]$ModifiedSinceUtc = $null) {
   $files = @([IO.DirectoryInfo]::new((Get-JobDir)).GetFiles('*.json') | Sort-Object Name)
   $seen = [Collections.Generic.HashSet[string]]::new()
-  $out = [Collections.Generic.List[object]]::new()
+  $order = [Collections.Generic.List[object]]::new()
+  $todo = [Collections.Generic.List[object]]::new()
+  $todoPaths = [Collections.Generic.List[string]]::new()
   foreach ($f in $files) {
     # A dot-leading name in this directory is never a job row: Win32 globbing matches it against
     # `*.json` (the first cursor version, `.seen-<session>.json`, would have parsed as a job whose only
@@ -88,14 +94,19 @@ function Get-AllJobs([Nullable[datetime]]$ModifiedSinceUtc = $null) {
     if ($null -ne $ModifiedSinceUtc -and $f.LastWriteTimeUtc -lt $ModifiedSinceUtc) { continue }
     $stamp = "$($f.LastWriteTimeUtc.Ticks):$($f.Length)"
     $c = $script:JobParseCache[$k]
-    if (-not $c -or $c.stamp -ne $stamp) {
-      $j = Read-Job $f.BaseName
-      if (-not $j) { $script:JobParseCache.Remove($k); continue }
-      $c = @{ stamp = $stamp; job = $j }
-      $script:JobParseCache[$k] = $c
-    }
-    $out.Add($c.job.Clone())
+    if (-not $c -or $c.stamp -ne $stamp) { $c = @{ stamp = $stamp; job = $null; path = $k }; $todo.Add($c); $todoPaths.Add($k) }
+    $order.Add($c)
   }
+  if ($todo.Count) {
+    $parsed = Read-AqJsonFiles $todoPaths.ToArray() -DateKindString
+    for ($i = 0; $i -lt $todo.Count; $i++) {
+      $c = $todo[$i]
+      if ($parsed[$i] -is [hashtable]) { $c.job = $parsed[$i]; $script:JobParseCache[$c.path] = $c }
+      else { $script:JobParseCache.Remove($c.path) }
+    }
+  }
+  $out = [Collections.Generic.List[object]]::new()
+  foreach ($c in $order) { if ($c.job) { $out.Add($c.job.Clone()) } }
   foreach ($k in @($script:JobParseCache.Keys)) { if (-not $seen.Contains($k)) { $script:JobParseCache.Remove($k) } }
   @($out)
 }
@@ -325,7 +336,11 @@ function Get-JobView([hashtable]$j, [double]$stallMin = 5) {
   $ended = ConvertTo-JobUtc $j['endedAt']
   $log = "$($j['log'])"
   $lastOut = $null
-  if ($log -and (Test-Path -LiteralPath $log)) { $lastOut = (Get-Item -LiteralPath $log).LastWriteTimeUtc }
+  # One FileInfo instead of Test-Path + Get-Item (two cmdlets per row; this runs for every row a reader shows).
+  if ($log) {
+    if ([IO.Path]::IsPathFullyQualified($log)) { $fi = [IO.FileInfo]::new($log); if ($fi.Exists) { $lastOut = $fi.LastWriteTimeUtc } }
+    elseif (Test-Path -LiteralPath $log) { $lastOut = (Get-Item -LiteralPath $log).LastWriteTimeUtc }
+  }
   $state = "$($j['state'])"
   $exit = $j['exitCode']
   $deadCause = $null; $deadEvidence = $null

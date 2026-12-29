@@ -694,6 +694,41 @@ $aqNames = [regex]::Match((Get-Content -LiteralPath $aq -Raw), '(?m)^\$script:Ag
 $jlNames = [regex]::Match((Get-Content -LiteralPath (Join-Path $Bin 'agentq-jobs-lib.ps1') -Raw), '(?m)^\$script:JobHostNamesDefault = (@\(.*\))').Groups[1].Value
 Check 'ADR 0026: the jobs host-name list equals agentq.ps1 AgentHostNames' ($aqNames -and $aqNames -eq $jlNames) "agentq=$aqNames jobs=$jlNames"
 & pwsh -NoProfile -File $jobs kill $live.id | Out-Null
+# (h) the registry is read in ONE batch (2026-12-29): one Read-Job per file was 7.0 s of the 10 s of a `jobs list` over
+#     2,401 rows, and a file of NUL bytes left by a hard reset cost 300 ms of Read-Job retries on every read. COUNTED, not
+#     timed: ConvertFrom-Json is shadowed by a counting function (a function wins the command lookup, as Add-Type in (f2)),
+#     so the library's parses are counted - one per FILE before (41 for this fixture, retries included), now one per batch
+#     plus one per file strict JSON rejects. Every row must still come back on its own file, as a per-file parse gave it.
+$homeKeep = $env:AGENTQ_HOME
+$env:AGENTQ_HOME = Join-Path $tmp 'coord-batch'
+$bjDir = Get-JobDir
+for ($i = 1; $i -le 30; $i++) {
+  $bid = 'b{0:d2}' -f $i
+  [IO.File]::WriteAllText((Join-Path $bjDir "$bid.json"), (@{ id = $bid; n = $i; state = 'done'; startedAt = '2026-12-29T01:00:00Z' } | ConvertTo-Json -Compress))
+}
+# damaged rows between the good ones, in name order: NUL bytes, a trailing comma, a comment tail (Newtonsoft reads that one)
+[IO.File]::WriteAllBytes((Join-Path $bjDir 'b05x.json'), [byte[]]::new(64))
+[IO.File]::WriteAllText((Join-Path $bjDir 'b10x.json'), '{"id":"b10x","n":-1,"state":"done"},')
+[IO.File]::WriteAllText((Join-Path $bjDir 'b20x.json'), '{"id":"b20x","n":20.5,"state":"done"} /* tail */')
+$oracle = @(Get-ChildItem -LiteralPath $bjDir -Filter '*.json' -File | Sort-Object Name | ForEach-Object {
+    try { $bo = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json -AsHashtable -DateKind String; if ($bo -is [hashtable]) { "$($bo['id'])" } } catch { } })
+$script:cfjCalls = 0
+function ConvertFrom-Json {
+  $script:cfjCalls++
+  if ($MyInvocation.ExpectingInput) { $input | Microsoft.PowerShell.Utility\ConvertFrom-Json @args } else { Microsoft.PowerShell.Utility\ConvertFrom-Json @args }
+}
+try {
+  $brows = @(Get-AllJobs); $firstCalls = $script:cfjCalls
+  $script:cfjCalls = 0
+  $null = @(Get-AllJobs); $secondCalls = $script:cfjCalls
+} finally { Remove-Item Function:\ConvertFrom-Json -ErrorAction SilentlyContinue; $env:AGENTQ_HOME = $homeKeep }
+$bids = @($brows | ForEach-Object { "$($_['id'])" })
+Check '2026-12-29: a batch read returns exactly the rows a per-file parse returns, in name order' ($bids.Count -eq 31 -and ($bids -join ',') -eq ($oracle -join ',')) "batch=$($bids -join ',') oracle=$($oracle -join ',')"
+$shifted = @($brows | Where-Object { "$($_['id'])" -match '^b(\d\d)$' -and [int]$_['n'] -ne [int]$Matches[1] })
+Check '2026-12-29: no row lands on another file (a damaged file shifts nothing)' ($shifted.Count -eq 0 -and @($brows | Where-Object { $_['id'] -eq 'b20x' -and [double]$_['n'] -eq 20.5 }).Count -eq 1) "shifted=$(($shifted | ForEach-Object { "$($_['id'])=$($_['n'])" }) -join ',')"
+Check '2026-12-29: dates stay strings, as Read-Job returned them (-DateKind String)' (@($brows | Where-Object { $_['id'] -eq 'b01' -and $_['startedAt'] -is [string] }).Count -eq 1)
+Check '2026-12-29: 33 registry files cost one batch parse plus one per strict-JSON reject (<= 4), not one per file' ($firstCalls -ge 1 -and $firstCalls -le 4) "ConvertFrom-Json calls=$firstCalls"
+Check '2026-12-29: a second read parses only the two files that never parse - once each, no retries (good rows come from the cache)' ($secondCalls -le 2) "ConvertFrom-Json calls=$secondCalls"
 
 # --- ADR 0041: job-start -SurviveRestart - OPT-IN, outside the caller's job object, bounded, killable ---------------
 # Measured 2026-12-29: the 07:20 app restart killed a 40-min gate job - every tool shell is in a kill-on-close job object
