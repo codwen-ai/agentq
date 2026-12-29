@@ -1,11 +1,18 @@
 {
-  "exportedAt": "2026-12-29T23:17:02.666Z",
+  "exportedAt": "2026-12-29T23:32:02.644Z",
   "plans": [
     {
       "goal": "kodwen-5: complete curriculum gaps (KB-28 synthetic-stem-sympy + SFT corpus v1), run SFT v1 on TPU, prepare kodwen-5-xxx adapter, land competitor research",
       "next": [],
       "sessionId": "332d6e35-63ea-47a7-a006-4b555bae538d",
       "updatedAt": "2026-12-26T22:22:20.917Z",
+      "version": 1
+    },
+    {
+      "goal": "Read-only inventory: standardisation + agent-platform layer (standard, agentq, adoption matrix, gaps, recommendation candidates)",
+      "next": [],
+      "sessionId": "3c108f5f-579e-476b-8711-7c57fc9b4607",
+      "updatedAt": "2026-12-29T23:20:00.822Z",
       "version": 1
     },
     {
