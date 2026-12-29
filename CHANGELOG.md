@@ -6,6 +6,31 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`0xc0000142` at the source: agentq's tree kills no longer strand processes on a dead console; Start-Process of a
+  `.ps1` (gcloud.ps1 opening in Notepad) and the remaining gcloud-ssh/PuTTY forms are blocked (2026-12-29, ADR 0040).**
+  - Symptom: `Application Error (0xc0000142)` boxes all day long (222 on 12-28 by the System log's Application Popup
+    records), and `gcloud.ps1` opening in Notepad "very often" while agents worked.
+  - Cause: (1) a console host is the PPID child of its console's owner, so `taskkill /T` / `Process.Kill($true)`
+    killed the host while an ORPHAN on that console (parent already gone) lived on; everything it started failed
+    in kernelbase's console connect. Reproduced: `taskkill /T` of a hidden pwsh that ran `cmd /c start /b pwsh`
+    left that pwsh alive on a dead console. (2) `Start-Process gcloud` resolves to the SDK's `gcloud.ps1`
+    (Application|ExternalScript lookup) and ShellExecute OPENS a .ps1 with its association - Notepad - so the
+    tunnel never started (codai `release-chain.ps1` and dozens of agent tunnel scripts). (3) The incident tunnel
+    scripts used `Start-Process -FilePath 'gcloud' -ArgumentList @(...,'--','-N',...,'-o',...)`, which the
+    first gcloud-ssh rule (text only) did not see.
+  - Fix: `Stop-ProcessTree` (`ps/bin/agentq-proctree-lib.ps1`) kills the PPID tree (start-time checked) plus every
+    client of a console the tree owns, never the console hosts themselves, never the caller; run-build WEDGED-HARD,
+    `jobs kill`, run-all, reap-terminals, term-interrupt, nudge-parallel and five bounded-call timeouts use it.
+    The guard judges REAL invocations from the PowerShell AST (never a word inside a string): it blocks a
+    Start-Process/Invoke-Item whose target is or resolves to a `.ps1`, and a gcloud ssh whose words carry an
+    OpenSSH `-o` or no `--command` (the GUI putty.exe), also as a Start-Process array, through a variable, after
+    `--`, and inside a `-File`/`& x.ps1` script it is asked to run. The console-flash catcher (v9) judges only a
+    host-written console-host value (v8 logged processes caught mid-connect as dead), remembers each console host's
+    owner, and logs `DEADCONSOLE` with `hostOwner`/`hostOwnerCmd`/`hostGoneAt`/`vanishedWithHost`. The same
+    launcher fix as below now also runs in vmui (`e646e919`, 53 tasks) and codai.
+  - Suites: `guard` (+18 cases, 2 mutations), `jobs` (a job's orphan is stopped by `jobs kill`),
+    `console flash catcher` (an unconnected client is not a dead console).
+
 - **The modal dialogs agents raised on the owner's screen: `hidden-run.vbs`'s WSH error, `gcloud ssh`'s PuTTY error,
   and the evidence for the `0xc0000142` boxes (2026-12-29).**
   - Symptom: `Windows Script Host ... hidden-run.vbs Line 30 ... The system cannot find the file specified`,

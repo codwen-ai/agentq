@@ -661,7 +661,12 @@ function Start-Logged([string]$Exe, [string[]]$Argv, [string]$Log) {
   [Diagnostics.Process]::Start($psi)
 }
 function Stop-Logged($Proc) {
-  if ($isWin) { & taskkill.exe /T /F /PID $Proc.Id 2>&1 | Out-Null; return }
+  if ($isWin) {
+    # Stop-ProcessTree: a suite that owns a console of its own must not leave an orphan on a dead one
+    $ptLib = @((Join-Path $PSScriptRoot 'agentq-proctree-lib.ps1'), (Join-Path $PSScriptRoot '..\bin\agentq-proctree-lib.ps1')) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($ptLib) { . $ptLib; $null = Stop-ProcessTree -Id $Proc.Id } else { & taskkill.exe /T /F /PID $Proc.Id 2>&1 | Out-Null }
+    return
+  }
   # Killing the direct child is not enough: a suite spawns pwsh -> node -> a toolchain, so signal the
   # GROUP when there is one and always signal the child as the backstop.
   & /bin/sh -c "kill -KILL -$($Proc.Id) 2>/dev/null; kill -KILL $($Proc.Id) 2>/dev/null" 2>&1 | Out-Null

@@ -442,6 +442,23 @@ Start-Sleep -Milliseconds 800
 $reg4 = Get-Content (Join-Path $env:AGENTQ_HOME "jobs\$($o4.id).json") -Raw | ConvertFrom-Json
 $alive = @(@($reg4.pid) + $kids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
 Check 'jobs kill kills the whole tree and marks killed' ($reg4.state -eq 'killed' -and $alive.Count -eq 0) "state=$($reg4.state) alive=$($alive -join ',')"
+# 2026-12-29: an ORPHAN on the job's console - `cmd /c start /b` leaves one, its parent cmd exits at once - is not in
+# the PPID tree. `taskkill /T` killed the runner AND its console host and left the orphan alive on a dead console,
+# where every program it started failed with 0xc0000142 (a modal "Application Error" under a task tree).
+if ($env:OS -eq 'Windows_NT') {
+  $orphPs = Join-Path $tmp 'orph.ps1'; Set-Content -LiteralPath $orphPs -Value 'Start-Sleep 300'
+  $o8 = (& pwsh -NoProfile -File $start -Label 'unit orphan' -Command "cmd /c start /b pwsh -NoProfile -File $orphPs; 'launched'; Start-Sleep 120" -Cwd $cwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+  $orph = $null
+  for ($i = 0; $i -lt 60 -and -not $orph; $i++) { Start-Sleep -Milliseconds 500; $orph = Get-CimInstance Win32_Process -Filter "Name='pwsh.exe'" | Where-Object { "$($_.CommandLine)".Contains($orphPs) } | Select-Object -First 1 }
+  $isOrphan = $orph -and -not (Get-Process -Id ([int]$orph.ParentProcessId) -ErrorAction SilentlyContinue)
+  Check 'fixture: the job left an orphan (its parent already exited)' ([bool]$isOrphan) "orphan=$(if ($orph) { "$($orph.ProcessId) parent $($orph.ParentProcessId)" } else { 'none' })"
+  if ($isOrphan) {
+    & pwsh -NoProfile -File $jobs kill $o8.id | Out-Null
+    $gone = $false
+    for ($i = 0; $i -lt 10 -and -not $gone; $i++) { Start-Sleep -Milliseconds 500; $gone = -not (Get-Process -Id ([int]$orph.ProcessId) -ErrorAction SilentlyContinue) }
+    Check 'jobs kill also stops an orphan on the job''s console (no dead console left behind)' $gone "orphan $($orph.ProcessId) still alive"
+  }
+}
 
 # --- jobs kill argument forms: -JobId, positional, several ids, comma list, bad flag, bad id ---------
 function Run-Jobs([string[]]$a) {

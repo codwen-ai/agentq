@@ -148,7 +148,8 @@ if (-not $WhatIf -and $reap.Count) {
   $sig = Start-Process -FilePath 'pwsh' -ArgumentList $sigArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $sigLog
   try {
     if (-not $sig.WaitForExit($SignalTimeoutSec * 1000)) {
-      & taskkill.exe /PID $sig.Id /T /F 2>&1 | Out-Null
+      $ptLib = Join-Path $PSScriptRoot 'agentq-proctree-lib.ps1'
+      if (Test-Path -LiteralPath $ptLib) { . $ptLib; $null = Stop-ProcessTree -Id $sig.Id } else { & taskkill.exe /PID $sig.Id /T /F 2>&1 | Out-Null }
       if ($Json) { } else { Write-Output ("console-signal exceeded {0}s (pid {1}) - killed it, continuing to grace/force" -f $SignalTimeoutSec, $sig.Id) }
     }
   } finally {

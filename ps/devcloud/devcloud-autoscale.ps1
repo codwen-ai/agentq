@@ -868,7 +868,12 @@ if ($All -and $Apply -and -not $Demand) {
       if (-not (Test-Path -LiteralPath $mapDir)) { New-Item -ItemType Directory -Force $mapDir | Out-Null }
       [IO.File]::WriteAllText($stamp, [DateTime]::UtcNow.ToString('o'))
       $ep = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', "`"$estTool`"", 'tick', '-Apply', '-ConfigPath', "`"$ConfigPath`"") -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $mapDir 'azure-estate.log') -RedirectStandardError (Join-Path $mapDir 'azure-estate.err')
-      if (-not $ep.WaitForExit(600000)) { try { $ep.Kill($true) } catch {}; Warn 'autoscale: azure estate tick killed after 10 min' }
+      if (-not $ep.WaitForExit(600000)) {
+        # the tick owns a hidden console: Stop-ProcessTree never leaves an orphan on a dead one
+        $ptLib = @((Join-Path $PSScriptRoot 'agentq-proctree-lib.ps1'), (Join-Path $PSScriptRoot '..\bin\agentq-proctree-lib.ps1')) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        try { if ($ptLib) { . $ptLib; $null = Stop-ProcessTree -Id $ep.Id } else { $ep.Kill($true) } } catch { try { $ep.Kill($true) } catch {} }
+        Warn 'autoscale: azure estate tick killed after 10 min'
+      }
       elseif ($ep.ExitCode -ne 0) { Warn "autoscale: azure estate tick exit $($ep.ExitCode) (see $mapDir\azure-estate.err)" }
     }
   }

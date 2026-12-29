@@ -134,7 +134,12 @@ function Get-DaemonRecord([string]$name) {
   try {
     $p = [Diagnostics.Process]::Start($psi)
     $outT = $p.StandardOutput.ReadToEndAsync(); $null = $p.StandardError.ReadToEndAsync()
-    if (-not $p.WaitForExit(60000)) { try { $p.Kill($true) } catch { }; $p.Dispose(); return $null }
+    if (-not $p.WaitForExit(60000)) {
+      # CreateNoWindow = the child owns a console: Stop-ProcessTree never leaves an orphan on a dead one
+      $ptLib = Join-Path $PSScriptRoot 'agentq-proctree-lib.ps1'
+      try { if (Test-Path -LiteralPath $ptLib) { . $ptLib; $null = Stop-ProcessTree -Id $p.Id } else { $p.Kill($true) } } catch { try { $p.Kill($true) } catch { } }
+      $p.Dispose(); return $null
+    }
     try { $p.WaitForExit() } catch { }
     $text = "$($outT.GetAwaiter().GetResult())"
     $p.Dispose()

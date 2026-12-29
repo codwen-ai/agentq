@@ -1354,29 +1354,202 @@ function Test-GcloudSshPutty([string]$text) {
   }
   $false
 }
+# Second pass (2026-12-29): the text rule above sees only the `--ssh-flag` forms written on one command line, and
+# the incident scripts mostly used others - `Start-Process -FilePath 'gcloud' -ArgumentList @('compute','tpus',
+# 'tpu-vm','ssh',...,'--','-N','-L',...,'-o','ExitOnForwardFailure=yes')` (k5r3/serve-eval*, ks33-run/eval-*),
+# the `-- -o` form, and tunnels with no -o at all (no --command = the GUI putty.exe window anyway).
+# Test-GcloudSshWords judges the WORDS gcloud receives, taken from the PowerShell AST of a REAL invocation (a
+# direct call, or a Start-Process of gcloud), so a string such as `Write-Output "SSH: gcloud compute ssh ..."` -
+# printed by a dozen codai launchers - is never taken for a call. '?' = a word that is not literal; '??' = an
+# unresolved SPLAT, which may hide a --command, so the no-command half is not judged then.
+function Test-GcloudSshWords([object[]]$w) {
+  $w = @($w | ForEach-Object { "$_".Trim().Trim([char]34, [char]39) })
+  $i = 0
+  while ($i -lt $w.Count -and $w[$i] -match '^--[\w-]+=') { $i++ }
+  if ($i -lt $w.Count -and $w[$i] -in @('alpha', 'beta')) { $i++ }
+  $grp = (@($w | Select-Object -Skip $i -First 4) -join ' ').ToLowerInvariant()
+  if ($grp -notmatch '^(compute (tpus (tpu-vm )?)?ssh|cloud-shell ssh)( |$)') { return $false }
+  $dd = [array]::IndexOf($w, '--')
+  $own = if ($dd -ge 0) { @($w | Select-Object -First $dd) } else { $w }
+  $impl = if ($dd -ge 0) { @($w | Select-Object -Skip ($dd + 1)) } else { @() }
+  if (@($own | Where-Object { $_ -match '^(?i)(--help|-h|--dry-run)$' }).Count -gt 0) { return $false }
+  $flags = @(for ($k = 0; $k -lt $own.Count; $k++) {
+      if ($own[$k] -match '^(?i)--ssh-flag=(.*)$') { $Matches[1] } elseif ($own[$k] -eq '--ssh-flag' -and ($k + 1) -lt $own.Count) { $own[$k + 1] } })
+  # an OpenSSH -o option: PuTTY rejects every one (putty.exe with a MODAL, plink on stderr)
+  if (@(@($flags) + @($impl) | Where-Object { "$_".Trim().Trim([char]34, [char]39) -match '^-o' }).Count -gt 0) { return $true }
+  # no --command: gcloud starts the GUI putty.exe - a window over every app, a MODAL on any option it rejects
+  if (@($own | Where-Object { $_ -match '^(?i)--command(=|$)' }).Count -eq 0 -and @($own | Where-Object { $_ -eq '??' }).Count -eq 0) { return $true }
+  return $false
+}
+# The words an argument AST hands its callee. A variable resolves through its literal assignments in the same text
+# (the last `=` before the use, plus the `+=` after it); anything else is '?' ('??' for an unresolved splat).
+# $depth counts variable hops only (a cycle guard) - the AST itself is finite.
+function Get-AstWords($node, $root, [int]$depth = 0) {
+  if ($null -eq $node -or $depth -gt 4) { return @('?') }
+  switch ($node.GetType().Name) {
+    'StringConstantExpressionAst' { return @($node.Value) }
+    'ExpandableStringExpressionAst' { return @($node.Value) }
+    'ConstantExpressionAst' { return @("$($node.Value)") }
+    'CommandParameterAst' { return @($node.Extent.Text) }
+    'ArrayLiteralAst' { return @($node.Elements | ForEach-Object { Get-AstWords $_ $root $depth }) }
+    'ArrayExpressionAst' { return @($node.SubExpression.Statements | ForEach-Object { Get-AstWords $_ $root $depth }) }
+    'ParenExpressionAst' { return @(Get-AstWords $node.Pipeline $root $depth) }
+    'CommandExpressionAst' { return @(Get-AstWords $node.Expression $root $depth) }
+    'PipelineAst' {
+      if ($node.PipelineElements.Count -eq 1 -and $node.PipelineElements[0] -is [System.Management.Automation.Language.CommandExpressionAst]) { return @(Get-AstWords $node.PipelineElements[0] $root $depth) }
+      return @('?')
+    }
+    'VariableExpressionAst' {
+      $vn = "$($node.VariablePath.UserPath)".ToLowerInvariant(); $at = $node.Extent.StartOffset
+      $ix = Get-AsgIndex $root
+      $asg = @(if ($ix.ContainsKey($vn)) { $ix[$vn] | Where-Object { $_.Extent.StartOffset -lt $at } })
+      $vw = $null
+      foreach ($a in $asg) {
+        $aw = @(Get-AstWords $a.Right $root ($depth + 1))
+        if ("$($a.Operator)" -eq 'PlusEquals' -and $null -ne $vw) { $vw = @($vw) + $aw } else { $vw = $aw }
+      }
+      if ($null -eq $vw) { if ($node.Splatted) { return @('??') } else { return @('?') } }
+      return @($vw)
+    }
+    default { return @('?') }
+  }
+}
+# Variable name -> its assignments in document order, built once per parsed text (a 1000-line script resolving a
+# variable per gcloud call otherwise re-walks the whole tree each time: 557 ms measured on peft-l1.ps1).
+$script:AsgRoot = $null; $script:AsgIndex = @{}
+function Get-AsgIndex($root) {
+  if (-not [object]::ReferenceEquals($script:AsgRoot, $root)) {
+    $ix = @{}
+    foreach ($a in @($root.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] }, $true))) {
+      $k = "$($a.Left.VariablePath.UserPath)".ToLowerInvariant()
+      if (-not $ix.ContainsKey($k)) { $ix[$k] = [System.Collections.Generic.List[object]]::new() }
+      $ix[$k].Add($a)
+    }
+    $script:AsgIndex = $ix; $script:AsgRoot = $root
+  }
+  return $script:AsgIndex
+}
+# What a literal Start-Process -FilePath runs: a .ps1 it names, or the .ps1 a bare name resolves to - Start-Process
+# looks the name up as Application|ExternalScript first, and `gcloud` resolves to the SDK's gcloud.ps1 (2026-12-29).
+$script:StartPs1Cache = @{}
+function Resolve-StartPs1([string]$fp) {
+  $p = "$fp".Trim().Trim([char]34, [char]39)
+  if (-not $p -or $p -match '[$`?*]') { return $null }
+  if ($p -match '(?i)\.ps1$') { return $p }
+  if ($p -match '\.[A-Za-z0-9]{1,4}$') { return $null }
+  if (-not $script:StartPs1Cache.ContainsKey($p)) {
+    $hit = $null
+    try { $hit = Get-Command -Name $p -CommandType Application, ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { $hit = $null }
+    $script:StartPs1Cache[$p] = if ($hit -and "$($hit.CommandType)" -eq 'ExternalScript') { "$($hit.Source)" } else { '' }
+  }
+  if ($script:StartPs1Cache[$p]) { return $script:StartPs1Cache[$p] }
+  return $null
+}
+function Get-GuardAst([string]$text) {
+  if (-not $text) { return $null }
+  try { $tk = $null; $er = $null; return [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tk, [ref]$er) } catch { return $null }
+}
+function Get-StartProcessBinding($c) {
+  try { return [System.Management.Automation.Language.StaticParameterBinder]::BindCommand($c, $true) } catch { return $null }
+}
+# One AST pass over a command or a script: gcloud ssh invocations PuTTY would turn into a window/modal (.Putty), a
+# Start-Process/Invoke-Item of a .ps1 that ShellExecute OPENS instead of running (.Ps1), and the .ps1 scripts the
+# text runs (.Scripts: pwsh -File x.ps1, & x.ps1, Start-Process pwsh -ArgumentList '-File','x.ps1').
+function Get-SpawnFindings([string]$text) {
+  $res = @{ Putty = $null; Ps1 = $null; Scripts = @() }
+  $root = Get-GuardAst $text
+  if (-not $root) { return $res }
+  foreach ($c in @($root.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+    $name = "$($c.GetCommandName())"
+    if (-not $name) { continue }
+    $leaf = ($name -replace '^.*[\\/]', '').ToLowerInvariant()
+    if ($leaf -match '\.ps1$') { $res.Scripts += $name; continue }
+    if ($leaf -match '^gcloud(\.cmd|\.ps1)?$') {
+      $w = @($c.CommandElements | Select-Object -Skip 1 | ForEach-Object { Get-AstWords $_ $root })
+      if (-not $res.Putty -and (Test-GcloudSshWords $w)) { $res.Putty = $c.Extent.Text }
+      continue
+    }
+    if ($leaf -match '^(pwsh|powershell)(\.exe)?$') {
+      $w = @($c.CommandElements | Select-Object -Skip 1 | ForEach-Object { Get-AstWords $_ $root })
+      for ($k = 0; $k -lt $w.Count - 1; $k++) { if ("$($w[$k])" -match '^(?i)-(f|file)$') { $res.Scripts += "$($w[$k + 1])"; break } }
+      continue
+    }
+    if ($leaf -in @('invoke-item', 'ii')) {
+      foreach ($e in @($c.CommandElements | Select-Object -Skip 1)) {
+        if ($e -is [System.Management.Automation.Language.CommandParameterAst]) { continue }
+        foreach ($x in @(Get-AstWords $e $root)) { if (-not $res.Ps1 -and "$x" -match '(?i)\.ps1$') { $res.Ps1 = @{ verb = 'Invoke-Item'; file = "$x"; ps1 = "$x" } } }
+      }
+      continue
+    }
+    if ($leaf -notin @('start-process', 'saps', 'start')) { continue }
+    $b = Get-StartProcessBinding $c
+    if (-not $b -or -not $b.BoundParameters.ContainsKey('FilePath')) { continue }
+    $fpw = @(Get-AstWords $b.BoundParameters['FilePath'].Value $root)
+    if ($fpw.Count -ne 1) { continue }
+    $fp = "$($fpw[0])"
+    $fleaf = ($fp -replace '^.*[\\/]', '').ToLowerInvariant()
+    $aw = @()
+    if ($b.BoundParameters.ContainsKey('ArgumentList')) {
+      $aw = @(Get-AstWords $b.BoundParameters['ArgumentList'].Value $root)
+      # one string is one command line
+      if ($aw.Count -eq 1) { $aw = @("$($aw[0])" -split '\s+' | Where-Object { $_ }) }
+    }
+    if ($fleaf -match '^gcloud(\.cmd|\.ps1)?$' -and -not $res.Putty -and (Test-GcloudSshWords $aw)) { $res.Putty = $c.Extent.Text }
+    if ($fleaf -match '^(pwsh|powershell)(\.exe)?$') {
+      for ($k = 0; $k -lt $aw.Count - 1; $k++) { if ("$($aw[$k])" -match '^(?i)-(f|file)$') { $res.Scripts += "$($aw[$k + 1])"; break } }
+    }
+    if (-not $res.Ps1) { $ps1 = Resolve-StartPs1 $fp; if ($ps1) { $res.Ps1 = @{ verb = 'Start-Process'; file = $fp; ps1 = $ps1 } } }
+  }
+  return $res
+}
+function Deny-GcloudSshPutty {
+  [Console]::Error.WriteLine('BLOCKED by guard-command hook: on Windows `gcloud compute ssh` / `gcloud compute tpus tpu-vm ssh` ALWAYS runs the Cloud SDK''s bundled PuTTY (from its own bin\sdk folder - PATH is never consulted). PuTTY rejects OpenSSH -o options, and without --command gcloud opens the GUI putty.exe, which pops a MODAL "PuTTY Command Line Error" (or a GUI host-key prompt) over every app.')
+  [Console]::Error.WriteLine('Tunnel: IAP forwarder + Windows OpenSSH (E:\gh\vmui\infra\devcloud\mac\mac-gce.ps1 does exactly this):')
+  [Console]::Error.WriteLine('  gcloud compute start-iap-tunnel <vm> 22 --local-host-port=localhost:<p> --zone <z> --project <proj>    (hidden: job-start.ps1)')
+  [Console]::Error.WriteLine('  & "$env:WINDIR\System32\OpenSSH\ssh.exe" -N -p <p> -i "$HOME\.ssh\google_compute_engine" -o ExitOnForwardFailure=yes -L <l>:localhost:<r> <user>@127.0.0.1')
+  [Console]::Error.WriteLine('A VM port with no ssh at all: gcloud compute start-iap-tunnel <vm> <remotePort> --local-host-port=localhost:<localPort>. A TPU VM: OpenSSH straight to its IP with the same -i key. Host keys: gcloud''s own --strict-host-key-checking flag, never --ssh-flag=-o... A remote command: gcloud compute ssh <vm> --command "<cmd>" (plink, no window).')
+  Signal-Blocked 'gcloud ssh runs PuTTY on Windows'
+  Deny-Exit -HardBlock -HardBlockNote 'gcloud ssh on Windows is PuTTY: OpenSSH -o flags / no --command pop a PuTTY window or modal - use start-iap-tunnel + OpenSSH'
+}
+# ---- Start-Process of a .ps1 opens NOTEPAD (2026-12-29, owner: "gcloud.ps1 opens in Notepad very often") --------
+# Start-Process resolves a bare name as Application|ExternalScript, and the Cloud SDK ships gcloud.ps1 beside
+# gcloud.cmd, so `Start-Process gcloud ...` resolves to gcloud.ps1 and hands it to ShellExecute, which OPENS it with
+# the .ps1 association (Store Notepad here, which ignores -WindowStyle Hidden): the tunnel never starts and Notepad
+# pops over every app. With -NoNewWindow/-Redirect* it is CreateProcess instead, which cannot start a .ps1 at all.
+# Sources found: codai scripts/training/k3t1/release-chain.ps1 and dozens of agent scratch tunnel scripts.
+function Deny-StartPs1($f) {
+  $base = [IO.Path]::GetFileNameWithoutExtension("$($f.ps1)")
+  $dir = ''; try { $dir = Split-Path -Parent "$($f.ps1)" } catch { $dir = '' }
+  [Console]::Error.WriteLine("BLOCKED by guard-command hook: $($f.verb) '$($f.file)' starts $($f.ps1) - $($f.verb) hands a .ps1 to ShellExecute, which OPENS it with the .ps1 file association (Notepad on this machine) instead of running it: the program never starts and an editor window pops over every app (with -NoNewWindow or -Redirect* it fails to start instead).")
+  if ($dir -and (Test-Path -LiteralPath (Join-Path $dir "$base.cmd"))) { [Console]::Error.WriteLine("Start its .cmd shim instead:  Start-Process -WindowStyle Hidden -PassThru (Get-Command $base.cmd).Source -ArgumentList ...") }
+  [Console]::Error.WriteLine("A script: Start-Process -WindowStyle Hidden pwsh -ArgumentList '-NoProfile','-File','<script>.ps1',...   or call it directly: & $base ...   (background work with a log: job-start.ps1)")
+  Signal-Blocked 'Start-Process of a .ps1 opens Notepad'
+  Deny-Exit -HardBlock -HardBlockNote 'a .ps1 handed to ShellExecute opens in Notepad instead of running - start the .cmd shim or pwsh -File'
+}
 $isWinGuard = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
-if ($cmd -and $isWinGuard -and $cmd -match '(?i)gcloud|-File\s') {
+if ($cmd -and $isWinGuard -and $cmd -match '(?i)gcloud|-File\s|\.ps1\b|Start-Process|\bsaps\b|\bstart\b|Invoke-Item|\bii\b') {
   $gsText = ($cmd -replace '`\s*[\r\n]+', ' ')
   $gsBodies = @($gsText)
-  foreach ($fm in @([regex]::Matches($gsText, '(?i)-File\s+(?:"([^"]+\.ps1)"|''([^'']+\.ps1)''|(\S+\.ps1))') | Select-Object -First 3)) {
-    $gsPath = "$($fm.Groups[1].Value)$($fm.Groups[2].Value)$($fm.Groups[3].Value)"
+  $gsFind = Get-SpawnFindings $cmd
+  $gsFinds = @($gsFind)
+  $gsPaths = @([regex]::Matches($gsText, '(?i)-File\s+(?:"([^"]+\.ps1)"|''([^'']+\.ps1)''|(\S+\.ps1))') | ForEach-Object { "$($_.Groups[1].Value)$($_.Groups[2].Value)$($_.Groups[3].Value)" })
+  $gsPaths = @(@(@($gsPaths) + @($gsFind.Scripts) | Where-Object { $_ -and $_ -notmatch '^[?]+$' } | Select-Object -Unique) | Select-Object -First 3)
+  foreach ($gsPath in $gsPaths) {
     try {
       if ((Test-Path -LiteralPath $gsPath -PathType Leaf) -and (Get-Item -LiteralPath $gsPath).Length -le 262144) {
+        $gsSrc = [IO.File]::ReadAllText($gsPath)
+        $gsFinds += Get-SpawnFindings $gsSrc
         # comment lines out first (a script may DOCUMENT the anti-pattern), then join backtick continuations
-        $gsBodies += ((([IO.File]::ReadAllText($gsPath) -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n") -replace '`\s*[\r\n]+', ' '
+        $gsBodies += ((($gsSrc -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n") -replace '`\s*[\r\n]+', ' '
       }
     } catch { }
   }
   foreach ($gsBody in $gsBodies) {
-    if (Test-GcloudSshPutty $gsBody) {
-      [Console]::Error.WriteLine('BLOCKED by guard-command hook: on Windows `gcloud compute ssh` / `gcloud compute tpus tpu-vm ssh` ALWAYS runs the Cloud SDK''s bundled PuTTY (from its own bin\sdk folder - PATH is never consulted). PuTTY rejects OpenSSH -o options, and without --command gcloud opens the GUI putty.exe, which pops a MODAL "PuTTY Command Line Error" (or a GUI host-key prompt) over every app.')
-      [Console]::Error.WriteLine('Tunnel: IAP forwarder + Windows OpenSSH (E:\gh\vmui\infra\devcloud\mac\mac-gce.ps1 does exactly this):')
-      [Console]::Error.WriteLine('  gcloud compute start-iap-tunnel <vm> 22 --local-host-port=localhost:<p> --zone <z> --project <proj>    (hidden: job-start.ps1)')
-      [Console]::Error.WriteLine('  & "$env:WINDIR\System32\OpenSSH\ssh.exe" -N -p <p> -i "$HOME\.ssh\google_compute_engine" -o ExitOnForwardFailure=yes -L <l>:localhost:<r> <user>@127.0.0.1')
-      [Console]::Error.WriteLine('A VM port with no ssh at all: gcloud compute start-iap-tunnel <vm> <remotePort> --local-host-port=localhost:<localPort>. A TPU VM: OpenSSH straight to its IP with the same -i key. Host keys: gcloud''s own --strict-host-key-checking flag, never --ssh-flag=-o...')
-      Signal-Blocked 'gcloud ssh runs PuTTY on Windows'
-      Deny-Exit -HardBlock -HardBlockNote 'gcloud ssh on Windows is PuTTY: OpenSSH -o flags / a -N tunnel pop a modal PuTTY dialog - use start-iap-tunnel + OpenSSH'
-    }
+    if (Test-GcloudSshPutty $gsBody) { Deny-GcloudSshPutty }
+  }
+  foreach ($gsAst in $gsFinds) {
+    if ($gsAst.Putty) { Deny-GcloudSshPutty }
+    if ($gsAst.Ps1) { Deny-StartPs1 $gsAst.Ps1 }
   }
 }
 

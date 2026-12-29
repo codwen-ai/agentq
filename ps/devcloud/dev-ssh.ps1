@@ -264,8 +264,10 @@ function Invoke-Try([string[]]$sshArgs, [int]$CapSec) {
   $killed = $false
   if (-not $exited) {
     $killed = $true
-    # kill ONLY our own child tree (cmd/python/plink/IAP tunnel); never a foreign process
-    try { $p.Kill($true) } catch { try { $p.Kill() } catch { } }
+    # kill ONLY our own child tree (cmd/python/plink/IAP tunnel); never a foreign process. The child owns a
+    # console (CreateNoWindow): Stop-ProcessTree also stops orphans on it and never kills the host under them.
+    $ptLib = @((Join-Path $PSScriptRoot 'agentq-proctree-lib.ps1'), (Join-Path $PSScriptRoot '..\bin\agentq-proctree-lib.ps1')) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    try { if ($ptLib) { . $ptLib; $null = Stop-ProcessTree -Id $p.Id } else { $p.Kill($true) } } catch { try { $p.Kill($true) } catch { try { $p.Kill() } catch { } } }
     [void]$p.WaitForExit(10000)
   }
   [void]$tOut.Wait(8000); [void]$tErr.Wait(8000)

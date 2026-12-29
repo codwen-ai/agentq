@@ -71,6 +71,14 @@
 # So each sample records deskKB/heapKB (real heap use) and deadCon, every console client found on a dead or
 # recycled host is logged ONCE as kind=DEADCONSOLE (command line + parent chain), and APPERROR candidates
 # carry host/hostOk (and pHost/pHostOk for the parent).
+# v9 (2026-12-29): the console-host field's low bits say who wrote it (1 = a console host, 2 = the kernel's
+# creation-time value = the CREATOR's pid, held until the client connects), so DeadConsoles judges host-written
+# values only and skips clients younger than 10 s - v8 logged processes caught mid-connect as dead (their
+# "host" was their live creator). Every console host the 2 s poll sees is remembered with its owner and the
+# owner's command line; when one vanishes, the moment and the processes that vanished with it are kept, the
+# dead-console check runs within 10 s, and DEADCONSOLE says hostOwner/hostOwnerCmd/hostGoneAt/vanishedWithHost -
+# whose console died, when, and in which kill. APPERROR candidates carry hostState/pHostState (none/live/dead/
+# unconnected - the blocked child of a failed console connect is 'unconnected').
 param(
     [int]$PollSec = 2,
     [int]$SweepSec = 1,
@@ -197,38 +205,70 @@ public static class FlashCatcher {
     // v8 (2026-12-29): the console host of a process (ProcessConsoleHostProcess = 49; the low two bits are
     // flags). 0 = no console (DETACHED_PROCESS), -1 = not readable. The kernel never clears it, so a host
     // that died leaves its clients pointing at a dead (or recycled) pid - the dead-console state.
+    // v9: the low bits say WHO wrote the value (measured 2026-12-29): 1 = a console host (the value is its pid);
+    // 2 = the kernel's initial value at creation = the CREATOR's pid, kept until the client connects (a suspended
+    // client never does; one failing its console connect keeps it). v8 ignored them and logged every process
+    // caught while connecting as a DEADCONSOLE whose "host" was its live creator (7 at 02:24:36, all children of
+    // copilotapphost.exe; a 0.56 s old cmd.exe of devcloud-autoscale at 02:26:36).
     [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int cls, out IntPtr val, int len, out int ret);
-    public static long ConsoleHostPid(int pid) {
+    public static long ConsoleHostRaw(int pid) {
         IntPtr h = OpenProcess(0x1000, false, pid);
         if (h == IntPtr.Zero) return -1;
-        try { IntPtr v; int r; if (NtQueryInformationProcess(h, 49, out v, IntPtr.Size, out r) != 0) return -1; return v.ToInt64() & ~3L; }
+        try { IntPtr v; int r; if (NtQueryInformationProcess(h, 49, out v, IntPtr.Size, out r) != 0) return -1; return v.ToInt64(); }
         finally { CloseHandle(h); }
     }
-    // Console clients whose host is gone: { pid, hostPid } per process. Only the named console programs are
-    // judged - for a GUI process the same field holds its creator's pid, which proves nothing. A recycled
-    // host pid is caught by start time: a live host never starts long after a client that uses it.
-    public static List<long[]> DeadConsoles(string[] names) {
+    public static long ConsoleHostPid(int pid) { long r = ConsoleHostRaw(pid); return r < 0 ? r : (r & ~3L); }
+    // Console clients whose host is gone: { pid, hostPid, clientStartTicks } per process. Only the named console
+    // programs are judged, only a HOST-written value (flag 1) can name a dead host, and a client younger than
+    // minAgeSec is skipped. A recycled host pid is caught by start time: a live host never starts long after a
+    // client that uses it.
+    public static List<long[]> DeadConsoles(string[] names, int minAgeSec) {
         var want = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
         var procs = System.Diagnostics.Process.GetProcesses();
         var byId = new Dictionary<int, System.Diagnostics.Process>();
         foreach (var p in procs) byId[p.Id] = p;
         var res = new List<long[]>();
+        DateTime now = DateTime.Now;
         foreach (var p in procs) {
             string n; try { n = p.ProcessName + ".exe"; } catch { continue; }
             if (!want.Contains(n)) continue;
-            long host = ConsoleHostPid(p.Id);
+            DateTime st; try { st = p.StartTime; } catch { continue; }
+            if ((now - st).TotalSeconds < minAgeSec) continue;
+            long raw = ConsoleHostRaw(p.Id);
+            if (raw <= 0 || (raw & 1) == 0) continue;
+            long host = raw & ~3L;
             if (host <= 0) continue;
-            bool ok = false;
+            bool dead = false;
             System.Diagnostics.Process hp;
-            if (byId.TryGetValue((int)host, out hp)) {
-                string hn = ""; try { hn = hp.ProcessName.ToLowerInvariant(); } catch { }
-                if (hn == "conhost" || hn == "openconsole" || hn == "windowsterminal") {
-                    try { ok = hp.StartTime <= p.StartTime.AddSeconds(120); } catch { ok = true; }
-                }
+            if (!byId.TryGetValue((int)host, out hp)) dead = true;
+            else {
+                // a host-written value naming anything but a console host is a recycled pid; a console host that
+                // started long after the client is another console's (a host starts with or just after its client)
+                string hn = ""; try { hn = hp.ProcessName.ToLowerInvariant(); } catch { hn = ""; }
+                if (hn != "" && hn != "conhost" && hn != "openconsole" && hn != "windowsterminal") dead = true;
+                else { try { dead = hp.StartTime > st.AddSeconds(120); } catch { dead = false; } }
             }
-            if (!ok) { bool alive = false; try { alive = !p.HasExited; } catch { alive = true; } if (alive) res.Add(new long[] { p.Id, host }); }
+            if (!dead) continue;
+            bool alive = false; try { alive = !p.HasExited; } catch { alive = true; }
+            if (alive) res.Add(new long[] { p.Id, host, st.Ticks });
         }
         return res;
+    }
+    // v9: a process's command line straight from the kernel (ProcessCommandLineInformation = 60) - used for the
+    // OWNER of every new console host, so a host that later dies under live clients names whose console it was.
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int cls, IntPtr buf, int len, out int ret);
+    public static string CmdLine(int pid) {
+        IntPtr h = OpenProcess(0x1000, false, pid);
+        if (h == IntPtr.Zero) return null;
+        IntPtr buf = Marshal.AllocHGlobal(65536);
+        try {
+            int ret;
+            if (NtQueryInformationProcess(h, 60, buf, 65536, out ret) != 0) return null;
+            int len = Marshal.ReadInt16(buf) & 0xffff;
+            IntPtr s = Marshal.ReadIntPtr(buf, IntPtr.Size);
+            if (s == IntPtr.Zero || len == 0) return "";
+            return Marshal.PtrToStringUni(s, len / 2);
+        } finally { Marshal.FreeHGlobal(buf); CloseHandle(h); }
     }
     // Committed KB of this process's view of its desktop heap ({ committedKB, heapKB }; committedKB -1 when the
     // view is not found). Every GUI-connected process maps the WHOLE heap read-only and the commit state is the
@@ -276,7 +316,54 @@ $consoleNames = 'pwsh.exe','powershell.exe','cmd.exe','node.exe','conhost.exe','
 $hosts = 'WindowsTerminal.exe','OpenConsole.exe','conhost.exe'
 # v8: console programs judged by the dead-console probe (GUI programs are excluded - see DeadConsoles)
 $deadConNames = [string[]]@('pwsh.exe','powershell.exe','cmd.exe','node.exe','python.exe','python3.exe','py.exe','git.exe','ssh.exe','sh.exe','bash.exe','mutagen.exe','turbo.exe','pnpm.exe','cargo.exe','go.exe','plink.exe','uv.exe','deno.exe','bun.exe')
+$deadMinAgeSec = 10
 $script:deadSeen = @{}
+# v9: every console host the 2 s poll sees is remembered with its OWNER (the process that created the console - a
+# conhost/OpenConsole is that process's child) and the owner's command line; when a host vanishes, the poll keeps
+# the moment and every process that vanished in the same 2 s (a tree kill takes them together, and their parents
+# name the killer's context). A DEADCONSOLE record then says whose console died, when, and with what.
+$script:hostInfo = @{}
+$script:hostGone = @{}
+$script:prevRows = @{}
+$script:lastHostVanish = [datetime]::MinValue
+$script:lastDeadCheck = [datetime]::MinValue
+$script:lastGonePrune = [datetime]::MinValue
+function Update-ConsoleHosts($rows, [datetime]$now) {
+    $cur = @{}
+    foreach ($r in $rows) { $cur[[int]$r.Pid] = $r }
+    foreach ($r in $rows) {
+        if ($r.Name -notin 'conhost', 'openconsole') { continue }
+        if ($script:hostInfo.ContainsKey([int]$r.Pid)) { continue }
+        $o = $cur[[int]$r.Ppid]
+        $oc = ''
+        if ($o) { try { $oc = "$([FlashCatcher]::CmdLine([int]$o.Pid))" } catch { $oc = '' } }
+        if ($oc.Length -gt 200) { $oc = $oc.Substring(0, 200) }
+        $chain = @(); $x = [int]$r.Ppid
+        for ($i = 0; $i -lt 5 -and $x -gt 0 -and $cur.ContainsKey($x); $i++) { $q = $cur[$x]; $chain += "$($q.Name):$($q.Pid)"; $x = [int]$q.Ppid }
+        $script:hostInfo[[int]$r.Pid] = @{ start = $r.Start; owner = $(if ($o) { "$($o.Name):$($o.Pid)" } else { "?:$($r.Ppid)" }); ownerCmd = $oc; ownerChain = ($chain -join ' <- ') }
+    }
+    if ($script:prevRows.Count) {
+        $goneRows = @(foreach ($k in $script:prevRows.Keys) { if (-not $cur.ContainsKey($k)) { $script:prevRows[$k] } })
+        $goneHosts = @($goneRows | Where-Object { $_.Name -in 'conhost', 'openconsole' })
+        if ($goneHosts.Count) {
+            $vanished = @($goneRows | Where-Object { $_.Name -notin 'conhost', 'openconsole' } | Select-Object -First 40 | ForEach-Object { "$($_.Name):$($_.Pid)<-$($_.Ppid)" })
+            foreach ($h in $goneHosts) {
+                $info = $script:hostInfo[[int]$h.Pid]
+                $script:hostGone[[int]$h.Pid] = @{ t = $now; start = $h.Start; info = $info; vanished = $vanished }
+                $script:hostInfo.Remove([int]$h.Pid)
+            }
+            $script:lastHostVanish = $now
+        }
+    }
+    $script:prevRows = $cur
+    # a dead-console check runs within 10 s of every vanish and the sample every 120 s, so an hour of history is
+    # plenty; pruned every 5 min (never per poll - at this machine's conhost churn that would walk ~10k keys/2 s)
+    if (($now - $script:lastGonePrune).TotalMinutes -ge 5) {
+        $script:lastGonePrune = $now
+        $cut = $now.AddHours(-1)
+        foreach ($k in @($script:hostGone.Keys)) { if ($script:hostGone[$k].t -lt $cut) { $script:hostGone.Remove($k) } }
+    }
+}
 function Get-ChainText($map, [int]$x) {
     $o = @()
     for ($i = 0; $i -lt 8 -and $x -gt 0 -and $map.ContainsKey($x); $i++) {
@@ -299,8 +386,16 @@ function Write-DeadConsoles($dead) {
         $script:deadSeen["$($d[0])|$($d[1])"] = $true
         $q = $map[[int]$d[0]]
         $c = if ($q) { "$($q.CommandLine)" } else { '' }; if ($c.Length -gt 220) { $c = $c.Substring(0, 220) }
+        $cst = [datetime]::MinValue; try { $cst = [datetime]::new([long]$d[2]) } catch { }
+        # the remembered host is this client's only if it started before the client (pids are recycled)
+        $g = $script:hostGone[[int]$d[1]]
+        if ($g -and $g.start -and $cst -ne [datetime]::MinValue -and $g.start -gt $cst.AddSeconds(120)) { $g = $null }
         J ([ordered]@{ ts=(Get-Date -Format o); kind='DEADCONSOLE'; pid=[int]$d[0]; name=$(if ($q) { "$($q.Name)" } else { '' }); host=[int]$d[1]
-            created=$(if ($q -and $q.CreationDate) { $q.CreationDate.ToString('o') } else { '' }); cmd=$c; chain=(Get-ChainText $map ([int]$d[0])) })
+            created=$(if ($q -and $q.CreationDate) { $q.CreationDate.ToString('o') } else { '' }); ageSec=$(if ($cst -ne [datetime]::MinValue) { [int]((Get-Date) - $cst).TotalSeconds } else { -1 })
+            cmd=$c; chain=(Get-ChainText $map ([int]$d[0]))
+            hostGoneAt=$(if ($g) { $g.t.ToString('o') } else { '' }); hostOwner=$(if ($g -and $g.info) { $g.info.owner } else { '' })
+            hostOwnerCmd=$(if ($g -and $g.info) { $g.info.ownerCmd } else { '' }); hostOwnerChain=$(if ($g -and $g.info) { $g.info.ownerChain } else { '' })
+            vanishedWithHost=$(if ($g) { @($g.vanished) } else { @() }) })
     }
 }
 $pausePath = Join-Path $PSScriptRoot 'console-hide.pause'
@@ -315,7 +410,7 @@ $script:lastRes = $null
 $lastSample = (Get-Date)
 
 [FlashCatcher]::Install() | Out-Null
-J ([ordered]@{ ts=(Get-Date -Format o); kind='start'; ver=8; pid=$PID; pollSec=$PollSec; sweepSec=$SweepSec; nearSec=$NearSec; hide=$(if ($NoHide) { 'off' } elseif (Test-Path $pausePath) { 'paused' } else { 'on' }) })
+J ([ordered]@{ ts=(Get-Date -Format o); kind='start'; ver=9; pid=$PID; pollSec=$PollSec; sweepSec=$SweepSec; nearSec=$NearSec; hide=$(if ($NoHide) { 'off' } elseif (Test-Path $pausePath) { 'paused' } else { 'on' }) })
 
 # Heartbeat: the ensure script (scheduled every 15 min) decides on THIS file's freshness instead of
 # scanning process command lines - a scan cannot tell this script from its own ensure/job wrappers,
@@ -416,14 +511,24 @@ function Invoke-FlashBatch($items) {
                     $cutC = (Get-Date).AddSeconds(-15)
                     # v8: each candidate and its parent carry their console host and whether it is alive -
                     # a child that inherited a dead console is what fails in kernelbase with 0xc0000142.
+                    # v9: hostState = none (no console) / live / dead / unconnected (the field still holds the
+                    # CREATOR - the blocked child of a failed console connect looks exactly like this).
                     $hostState = {
                         param([int]$x)
                         # only console programs are judged: for a GUI process the field holds its creator's pid
-                        if (-not $map.ContainsKey($x) -or ("$($map[$x].Name)" -notin $deadConNames)) { return @($null, $null) }
-                        $hp = [long]-1
-                        try { $hp = [FlashCatcher]::ConsoleHostPid($x) } catch { }
-                        $ok = ($hp -eq 0) -or ($hp -gt 0 -and $map.ContainsKey([int]$hp) -and ("$($map[[int]$hp].Name)" -in 'conhost.exe','OpenConsole.exe','WindowsTerminal.exe'))
-                        return @($hp, $ok)
+                        if (-not $map.ContainsKey($x) -or ("$($map[$x].Name)" -notin $deadConNames)) { return @($null, $null, $null) }
+                        $raw = [long]-1
+                        try { $raw = [FlashCatcher]::ConsoleHostRaw($x) } catch { }
+                        $hp = if ($raw -ge 0) { $raw -band [long]-4 } else { [long]-1 }
+                        $st = 'dead'
+                        if ($raw -lt 0) { $st = 'unreadable' }
+                        elseif ($hp -eq 0) { $st = 'none' }
+                        elseif (($raw -band 1) -eq 0) { $st = 'unconnected' }
+                        elseif ($map.ContainsKey([int]$hp) -and ("$($map[[int]$hp].Name)" -in 'conhost.exe','OpenConsole.exe','WindowsTerminal.exe')) {
+                            $st = 'live'
+                            try { if ($map[[int]$hp].CreationDate -gt $map[$x].CreationDate.AddSeconds(120)) { $st = 'dead' } } catch { }
+                        }
+                        return @($hp, ($st -ne 'dead'), $st)
                     }
                     $cands = @(foreach ($p in $map.Values) {
                         if ("$($p.Name)" -ne $exe) { continue }
@@ -431,7 +536,7 @@ function Invoke-FlashBatch($items) {
                         $cmd = "$($p.CommandLine)"; if ($cmd.Length -gt 220) { $cmd = $cmd.Substring(0, 220) }
                         $hs = & $hostState ([int]$p.ProcessId)
                         $phs = & $hostState ([int]$p.ParentProcessId)
-                        [ordered]@{ pid = $p.ProcessId; ppid = $p.ParentProcessId; cmd = $cmd; chain = (& $chainOf ([int]$p.ProcessId)); host = $hs[0]; hostOk = $hs[1]; pHost = $phs[0]; pHostOk = $phs[1] }
+                        [ordered]@{ pid = $p.ProcessId; ppid = $p.ParentProcessId; cmd = $cmd; chain = (& $chainOf ([int]$p.ProcessId)); host = $hs[0]; hostOk = $hs[1]; hostState = $hs[2]; pHost = $phs[0]; pHostOk = $phs[1]; pHostState = $phs[2] }
                     })
                 }
                 $cutR = (Get-Date).AddSeconds(-3)
@@ -615,11 +720,19 @@ try {
                         $seq++
                     }
                 }
+                try { Update-ConsoleHosts $fastPoll $now } catch { }
             }
             $lastPoll = $now
             $cut = $now.AddSeconds(-60)
             while ($ring.Count -gt 0 -and $ring[0].t -lt $cut) { $ring.RemoveAt(0) }
             if ($ring.Count -gt 400) { $ring.RemoveRange(0, $ring.Count - 400) }
+            # v9: a console host vanished in the last minute -> look for the clients it left behind now (every 10 s at
+            # most), while the vanish record still names its owner, instead of at the next 120 s sample
+            if (($now - $script:lastHostVanish).TotalSeconds -le 60 -and ($now - $script:lastDeadCheck).TotalSeconds -ge 10) {
+                $script:lastDeadCheck = $now
+                $dead = @(); try { $dead = @([FlashCatcher]::DeadConsoles($deadConNames, $deadMinAgeSec)) } catch { }
+                if ($dead.Count -gt 0) { Write-DeadConsoles $dead }
+            }
         }
 
         $batch = $null
@@ -635,7 +748,7 @@ try {
                 $so = [FlashCatcher]::SessionObjects()
                 # v8: the desktop heap's REAL use and the dead-console count (see header)
                 $dh = @(-1, 0); try { $dh = [FlashCatcher]::DesktopHeap() } catch { }
-                $dead = @(); try { $dead = @([FlashCatcher]::DeadConsoles($deadConNames)) } catch { }
+                $dead = @(); try { $dead = @([FlashCatcher]::DeadConsoles($deadConNames, $deadMinAgeSec)) } catch { }
                 $script:lastRes = [ordered]@{ ts = (Get-Date -Format o); procs = $procs.Count; threads = $threads; handles = $handles; user = $so[0]; gdi = $so[1]; inaccessible = ($procs.Count - $so[2]); deskKB = $dh[0]; heapKB = $dh[1]; deadCon = $dead.Count }
                 J ([ordered]@{ kind='sample'; procs=$script:lastRes.procs; threads=$script:lastRes.threads; handles=$script:lastRes.handles; user=$script:lastRes.user; gdi=$script:lastRes.gdi; deskKB=$dh[0]; heapKB=$dh[1]; deadCon=$dead.Count })
                 if ($dead.Count -gt 0) { Write-DeadConsoles $dead }

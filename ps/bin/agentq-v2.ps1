@@ -5624,7 +5624,12 @@ function Test-LandPushVerdict([string]$repoName, [string]$dir, [string]$tree) {
   try {
     $p = [Diagnostics.Process]::Start($psi)
     $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
-    if (-not $p.WaitForExit(120000)) { try { $p.Kill($true) } catch {}; return @{ ok = $false; why = "the verdict check did not answer within 120 s: $line" } }
+    if (-not $p.WaitForExit(120000)) {
+      # CreateNoWindow = the check owns a console: Stop-ProcessTree never leaves an orphan on a dead one
+      $ptLib = Join-Path $PSScriptRoot 'agentq-proctree-lib.ps1'
+      try { if (Test-Path -LiteralPath $ptLib) { . $ptLib; $null = Stop-ProcessTree -Id $p.Id } else { $p.Kill($true) } } catch { try { $p.Kill($true) } catch {} }
+      return @{ ok = $false; why = "the verdict check did not answer within 120 s: $line" }
+    }
     $p.WaitForExit()
     $said = @("$($so.Result)`n$($se.Result)" -split "`r?`n" | Where-Object { "$_".Trim() } | Select-Object -First 3) -join ' | '
     $r = @{ ok = ($p.ExitCode -eq 0); why = $(if ($said) { $said } else { "exit $($p.ExitCode)" }) }

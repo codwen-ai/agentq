@@ -101,7 +101,34 @@ else {
   if ($dh[1] -le 0) { Write-Host 'SKIP desktop heap: this process has no desktop' }
   else { Check 'DesktopHeap reads a committed size inside the configured heap' ($dh[0] -gt 0 -and $dh[0] -le $dh[1]) "committed=$($dh[0]) heap=$($dh[1])" }
   $names = [string[]]@('pwsh.exe')
-  Check 'a live console client is not reported dead' (@($F::DeadConsoles($names) | Where-Object { $_[0] -eq $PID }).Count -eq 0) ''
+  Check 'a live console client is not reported dead' (@($F::DeadConsoles($names, 0) | Where-Object { $_[0] -eq $PID }).Count -eq 0) ''
+  Check 'CmdLine reads a command line from the kernel' ("$($F::CmdLine($PID))" -match '(?i)pwsh') "got: $($F::CmdLine($PID))"
+  # v9: a client that has not connected yet holds its CREATOR's pid (flag 2) - a suspended one never connects.
+  # Its creator is alive and is no console host; v8 reported exactly this as a dead console.
+  $suspType = 'SuspT' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+  Add-Type -TypeDefinition (@'
+using System; using System.Runtime.InteropServices;
+public static class SUSPTYPE {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct SI { public int cb; public string r, d, t; public int x, y, xs, ys, xc, yc, fa, fl; public short sw, r2; public IntPtr r3, hi, ho, he; }
+  [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr hp, ht; public int pid, tid; }
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateProcessW(string app, System.Text.StringBuilder cmd, IntPtr pa, IntPtr ta, bool inh, uint flags, IntPtr env, string cwd, ref SI si, out PI pi);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint c);
+  static IntPtr last;
+  public static int Start(string cmd) { var si = new SI(); si.cb = Marshal.SizeOf(typeof(SI)); PI pi; if (!CreateProcessW(null, new System.Text.StringBuilder(cmd), IntPtr.Zero, IntPtr.Zero, false, 0x4, IntPtr.Zero, null, ref si, out pi)) return -1; last = pi.hp; CloseHandle(pi.ht); return pi.pid; }
+  public static void Kill() { if (last != IntPtr.Zero) { TerminateProcess(last, 1); CloseHandle(last); last = IntPtr.Zero; } }
+}
+'@).Replace('SUSPTYPE', $suspType)
+  $S = $suspType -as [type]
+  $sp = $S::Start("$env:SystemRoot\System32\cmd.exe /c exit")
+  try {
+    if ($sp -le 0) { Write-Host 'SKIP unconnected-client probe: could not create a suspended process' }
+    else {
+      $raw = $F::ConsoleHostRaw($sp)
+      Check 'a suspended client holds its creator''s pid with flag 2' (($raw -band 3) -eq 2 -and ($raw -band [long]-4) -eq $PID) ('raw=0x{0:x} me={1}' -f $raw, $PID)
+      Check 'an unconnected client is not reported dead (v9)' (@($F::DeadConsoles([string[]]@('cmd.exe'), 0) | Where-Object { $_[0] -eq $sp }).Count -eq 0) ''
+    }
+  } finally { $S::Kill() }
   $victim = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 60' -WindowStyle Hidden -PassThru
   try {
     $vh = 0; $vhp = $null
@@ -114,12 +141,13 @@ else {
     if (-not $vhp -or $vhp.Name -notin 'conhost.exe', 'OpenConsole.exe' -or [int]$vhp.ParentProcessId -ne $victim.Id) {
       Write-Host "SKIP dead-console probe: the victim's console host is not its own (host=$vh $($vhp.Name))"
     } else {
-      Check 'the victim is not dead before its host is killed' (@($F::DeadConsoles($names) | Where-Object { $_[0] -eq $victim.Id }).Count -eq 0) ''
+      Check 'the victim is not dead before its host is killed' (@($F::DeadConsoles($names, 0) | Where-Object { $_[0] -eq $victim.Id }).Count -eq 0) ''
       Stop-Process -Id $vh -Force
       $hit = $false
-      for ($i = 0; $i -lt 10 -and -not $hit; $i++) { Start-Sleep -Milliseconds 300; $hit = @($F::DeadConsoles($names) | Where-Object { $_[0] -eq $victim.Id -and $_[1] -eq $vh }).Count -eq 1 }
+      for ($i = 0; $i -lt 10 -and -not $hit; $i++) { Start-Sleep -Milliseconds 300; $hit = @($F::DeadConsoles($names, 0) | Where-Object { $_[0] -eq $victim.Id -and $_[1] -eq $vh }).Count -eq 1 }
       Check 'a client whose console host was killed stays alive' (-not $victim.HasExited) ''
       Check 'DeadConsoles names that client and its dead host' $hit "victim=$($victim.Id) host=$vh"
+      Check 'a client younger than minAgeSec is not judged yet' (@($F::DeadConsoles($names, 3600) | Where-Object { $_[0] -eq $victim.Id }).Count -eq 0) ''
     }
   } finally { Stop-Process -Id $victim.Id -Force -ErrorAction SilentlyContinue }
 }

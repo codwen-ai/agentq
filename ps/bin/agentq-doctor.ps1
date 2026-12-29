@@ -740,7 +740,9 @@ function Test-DoctorGitAutosync {
     return
   }
   if (-not $proc.WaitForExit($timeoutSec * 1000)) {
-    try { $proc.Kill($true) } catch { }
+    # CreateNoWindow = the child owns a console: Stop-ProcessTree never leaves an orphan on a dead one
+    $ptLib = Join-Path $PSScriptRoot 'agentq-proctree-lib.ps1'
+    try { if (Test-Path -LiteralPath $ptLib) { . $ptLib; $null = Stop-ProcessTree -Id $proc.Id } else { $proc.Kill($true) } } catch { try { $proc.Kill($true) } catch { } }
     try { $proc.WaitForExit(5000) | Out-Null } catch { }
     $proc.Dispose()
     Add-DoctorRow 'git-autosync' 'warn' '' "git-autosync -Doctor did not finish within $timeoutSec s (killed): it may be wedged" 'run it by hand: pwsh -NoProfile -File "<git-autosync.ps1>" -Doctor'

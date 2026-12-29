@@ -97,13 +97,45 @@ if ($isWinT) {
   Set-Content -LiteralPath $tunPs1 -Value ("'y' | & $gc compute tpus tpu-vm ssh n --zone z --quiet ``" + "`n" + "    '--ssh-flag=-N' '--ssh-flag=-oExitOnForwardFailure=yes'")
   $docPs1 = Join-Path $fx 'doc.ps1'
   Set-Content -LiteralPath $docPs1 -Value ("# never: $gc compute ssh vm --ssh-flag=-oX=y`n& $gc compute start-iap-tunnel vm 22 --local-host-port=localhost:2222")
-  $cases['gcloud ssh with an OpenSSH -o flag blocked'] = @{ cmd = "$gc compute ssh vm --zone z --tunnel-through-iap --ssh-flag=-N --ssh-flag=-oExitOnForwardFailure=yes"; block = $true; rule = 'gcloud-ssh-putty' }
-  $cases['gcloud ssh -N tunnel (GUI putty) blocked'] = @{ cmd = "$gc compute ssh vm --ssh-flag=-N --ssh-flag=`"-L 8080:localhost:8080`""; block = $true; rule = 'gcloud-ssh-putty' }
-  $cases['gcloud tpu-vm ssh inside a -File script blocked'] = @{ cmd = "pwsh -NoProfile -File `"$tunPs1`""; block = $true; rule = 'gcloud-ssh-putty' }
+  $arrPs1 = Join-Path $fx 'arr.ps1'
+  Set-Content -LiteralPath $arrPs1 -Value ("`$t = Start-Process -FilePath '$gc.cmd' -WindowStyle Hidden -PassThru -ArgumentList @(`n  'compute', 'ssh', `$vm,`n  '--', '-N', '-L', '1:localhost:2')")
+  $sayPs1 = Join-Path $fx 'say.ps1'
+  Set-Content -LiteralPath $sayPs1 -Value ("Write-Output `"SSH  : $gc compute ssh `$Name --project `$P --zone `$z --tunnel-through-iap`"")
+  # 'gcloud-ssh-putty' = the TEXT rule alone (a call it reads through `cmd /c`); 'gcloud-ssh-ast' = the AST rule
+  # alone (Start-Process arrays, `-- -o`, no --command); 'gcloud-ssh-any' = both, so no single mutation frees it.
+  $cases['gcloud ssh with an OpenSSH -o flag blocked'] = @{ cmd = "$gc compute ssh vm --zone z --tunnel-through-iap --ssh-flag=-N --ssh-flag=-oExitOnForwardFailure=yes"; block = $true; rule = 'gcloud-ssh-any' }
+  $cases['gcloud ssh -N tunnel (GUI putty) blocked'] = @{ cmd = "$gc compute ssh vm --ssh-flag=-N --ssh-flag=`"-L 8080:localhost:8080`""; block = $true; rule = 'gcloud-ssh-any' }
+  $cases['gcloud tpu-vm ssh inside a -File script blocked'] = @{ cmd = "pwsh -NoProfile -File `"$tunPs1`""; block = $true; rule = 'gcloud-ssh-any' }
+  $cases['gcloud ssh -o through cmd /c blocked'] = @{ cmd = "cmd /c $gc compute ssh vm --zone z --ssh-flag=-oExitOnForwardFailure=yes --command ls"; block = $true; rule = 'gcloud-ssh-putty' }
+  $cases['gcloud ssh -N tunnel through cmd /c blocked'] = @{ cmd = "cmd /c $gc compute ssh vm --ssh-flag=-N --ssh-flag=`"-L 8080:localhost:8080`""; block = $true; rule = 'gcloud-ssh-putty' }
+  $cases['gcloud ssh tunnel as a Start-Process array (-- -N -o) blocked'] = @{ cmd = "Start-Process -FilePath '$gc.cmd' -WindowStyle Hidden -PassThru -ArgumentList @('compute','tpus','tpu-vm','ssh',`$n,'--zone','z','--','-N','-L','8090:localhost:8090','-o','ExitOnForwardFailure=yes')"; block = $true; rule = 'gcloud-ssh-ast' }
+  $cases['gcloud ssh with no --command (GUI putty) blocked'] = @{ cmd = "& $gc compute ssh vm --zone z --tunnel-through-iap"; block = $true; rule = 'gcloud-ssh-ast' }
+  $cases['gcloud ssh -o after -- blocked'] = @{ cmd = "$gc compute ssh vm --zone z --command ls -- -o ExitOnForwardFailure=yes"; block = $true; rule = 'gcloud-ssh-ast' }
+  $cases['gcloud ssh args from a variable (Start-Process) blocked'] = @{ cmd = "`$ta = @('compute','ssh','vm','--ssh-flag=-N'); Start-Process -FilePath '$gc.cmd' -WindowStyle Hidden -ArgumentList `$ta"; block = $true; rule = 'gcloud-ssh-ast' }
+  $cases['gcloud ssh Start-Process array inside a -File script blocked'] = @{ cmd = "pwsh -NoProfile -File `"$arrPs1`""; block = $true; rule = 'gcloud-ssh-ast' }
   $cases['gcloud ssh --command allowed'] = @{ cmd = "$gc compute ssh vm --zone z --command `"uname -a`""; block = $false; rule = '' }
+  $cases['gcloud ssh --dry-run allowed'] = @{ cmd = "$gc compute ssh vm --zone z --dry-run"; block = $false; rule = '' }
+  $cases['gcloud ssh with an unresolved splat allowed'] = @{ cmd = "& $gc compute ssh `$vm @sshArgs"; block = $false; rule = '' }
   $cases['gcloud start-iap-tunnel allowed'] = @{ cmd = "$gc compute start-iap-tunnel vm 22 --local-host-port=localhost:2222 --zone z"; block = $false; rule = '' }
   $cases['OpenSSH with -o allowed'] = @{ cmd = '& "C:\Windows\System32\OpenSSH\ssh.exe" -N -o ExitOnForwardFailure=yes -L 1:localhost:2 u@127.0.0.1'; block = $false; rule = '' }
   $cases['a -File script that only documents the pattern allowed'] = @{ cmd = "pwsh -NoProfile -File `"$docPs1`""; block = $false; rule = '' }
+  $cases['a -File script that only PRINTS a gcloud ssh line allowed'] = @{ cmd = "pwsh -NoProfile -File `"$sayPs1`""; block = $false; rule = '' }
+  # Start-Process of a .ps1 opens Notepad (2026-12-29): zzaqps1tool resolves to a .ps1 first, like gcloud does.
+  $psBin = Join-Path $fx 'psbin'
+  New-Item -ItemType Directory -Force $psBin | Out-Null
+  Set-Content -LiteralPath (Join-Path $psBin 'zzaqps1tool.ps1') -Value 'exit 0'
+  Set-Content -LiteralPath (Join-Path $psBin 'zzaqps1tool.cmd') -Value '@exit /b 0'
+  $env:PATH = "$psBin;$env:PATH"
+  $npdPs1 = Join-Path $fx 'npd.ps1'
+  Set-Content -LiteralPath $npdPs1 -Value "`$t = Start-Process -PassThru -WindowStyle Hidden zzaqps1tool -ArgumentList @('compute', 'start-iap-tunnel', `$Node, '8000')"
+  $cases['Start-Process of a name that resolves to a .ps1 blocked'] = @{ cmd = "Start-Process -WindowStyle Hidden -PassThru -FilePath 'zzaqps1tool' -ArgumentList @('a','b')"; block = $true; rule = 'startproc-ps1' }
+  $cases['saps of a positional name resolving to a .ps1 blocked'] = @{ cmd = "saps -PassThru -WindowStyle Hidden zzaqps1tool -ArgumentList 'a','b'"; block = $true; rule = 'startproc-ps1' }
+  $cases['Start-Process of an explicit .ps1 blocked'] = @{ cmd = "Start-Process -WindowStyle Hidden '.\deploy.ps1'"; block = $true; rule = 'startproc-ps1' }
+  $cases['Invoke-Item of a .ps1 blocked'] = @{ cmd = 'Invoke-Item .\deploy.ps1'; block = $true; rule = 'startproc-ps1' }
+  $cases['a -File script whose Start-Process resolves to a .ps1 blocked'] = @{ cmd = "pwsh -NoProfile -File `"$npdPs1`""; block = $true; rule = 'startproc-ps1' }
+  $cases['Start-Process of the .cmd shim allowed'] = @{ cmd = "Start-Process -WindowStyle Hidden -PassThru -FilePath 'zzaqps1tool.cmd' -ArgumentList 'a'"; block = $false; rule = '' }
+  $cases['Start-Process of (Get-Command x.cmd).Source allowed'] = @{ cmd = "Start-Process -WindowStyle Hidden (Get-Command zzaqps1tool.cmd).Source -ArgumentList 'a'"; block = $false; rule = '' }
+  $cases['Start-Process pwsh -File allowed'] = @{ cmd = "Start-Process -WindowStyle Hidden pwsh -ArgumentList '-NoProfile','-File','x.ps1'"; block = $false; rule = '' }
 }
 foreach ($k in $cases.Keys) {
   $c = $cases[$k]
@@ -267,7 +299,11 @@ $mutations = [ordered]@{
   'wmic-hide'      = @('if ($wmicM.Success) {', 'if ($false) {')
   'nested-hide'    = @('if ($ncM.Success) {', 'if ($false) {')
 }
-if ($isWinT) { $mutations['gcloud-ssh-putty'] = @('if (Test-GcloudSshPutty $gsBody) {', 'if ($false) {') }
+if ($isWinT) {
+  $mutations['gcloud-ssh-putty'] = @('if (Test-GcloudSshPutty $gsBody) {', 'if ($false) {')
+  $mutations['gcloud-ssh-ast'] = @('if ($gsAst.Putty) {', 'if ($false) {')
+  $mutations['startproc-ps1'] = @('if ($gsAst.Ps1) {', 'if ($false) {')
+}
 foreach ($m in $mutations.Keys) {
   $from, $to = $mutations[$m]
   $n = ([regex]::Matches($src, [regex]::Escape($from))).Count

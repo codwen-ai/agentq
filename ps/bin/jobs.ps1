@@ -115,6 +115,10 @@ function Show-Job {
 }
 
 function Stop-Tree([int]$procId) {
+  # the job runner owns its hidden console: Stop-ProcessTree also stops orphans on it and never kills the console
+  # host under them (a plain `taskkill /T` left them on a dead console -> 0xc0000142 for all they start)
+  $ptLib = Join-Path $PSScriptRoot 'agentq-proctree-lib.ps1'
+  if (Test-Path -LiteralPath $ptLib) { . $ptLib; return @(Stop-ProcessTree -Id $procId) }
   $out = & taskkill.exe /T /F /PID $procId 2>&1
   @($out | ForEach-Object { "$_" })
 }

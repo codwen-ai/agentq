@@ -101,6 +101,8 @@ $map = [ordered]@{
   # background jobs: bounded wait + registry (mirrored by agentq-sync)
   'bin\agentq-jobs-lib.ps1' = 'bin\agentq-jobs-lib.ps1'; 'bin\wait-job.ps1' = 'bin\wait-job.ps1'; 'bin\job-start.ps1' = 'bin\job-start.ps1'
   'bin\job-run.ps1' = 'bin\job-run.ps1'; 'bin\jobs.ps1' = 'bin\jobs.ps1'; 'tests\test-jobs.ps1' = 'bin\test-jobs.ps1'
+  # 2026-12-29: tree kills that never leave an orphan on a dead console (jobs, run-build, run-all, reapers)
+  'bin\agentq-proctree-lib.ps1' = 'bin\agentq-proctree-lib.ps1'
   # 2026-12-17: the "finished recently" notice suite; paired with the run-all.ps1 entry in
   # the same slice ('install wiring' pins every suite's -File to this map, and rejects an untracked key).
   'tests\test-jobs-since.ps1' = 'bin\test-jobs-since.ps1'

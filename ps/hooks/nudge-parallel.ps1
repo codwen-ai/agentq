@@ -182,7 +182,10 @@ if ($repo) {
         $res = [pscustomobject]@{ Out = ($o + $e); Code = $p.ExitCode }
       }
       else {
-        & taskkill.exe /T /F /PID $p.Id *> $null
+        # CreateNoWindow = the checker owns a console: Stop-ProcessTree spares its host for any orphan on it
+        $ptLib = Join-Path $PSScriptRoot '..\bin\agentq-proctree-lib.ps1'
+        if (Test-Path -LiteralPath $ptLib) { try { . $ptLib; $null = Stop-ProcessTree -Id $p.Id } catch { & taskkill.exe /T /F /PID $p.Id *> $null } }
+        else { & taskkill.exe /T /F /PID $p.Id *> $null }
       }
       $p.Dispose()
     } catch { $res = $null }

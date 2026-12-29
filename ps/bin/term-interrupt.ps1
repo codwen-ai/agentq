@@ -77,10 +77,14 @@ function Step([string]$name, [scriptblock]$act) {
   return (-not $left.Count)
 }
 $sig = { param($s, $t) $a = @('-NoProfile', '-File', $SignalTool, '-Pids', "$ShellPid", '-Signal', $s); if ($t) { $a += @('-Type', $t) } else { $a += '-NoExit' }; & pwsh @a 2>&1 }
+$ptLib = Join-Path $PSScriptRoot 'agentq-proctree-lib.ps1'
+if (Test-Path -LiteralPath $ptLib) { . $ptLib }
+# a child's own console (Start-Process -WindowStyle Hidden ...) keeps its host while an orphan still uses it
+function Stop-ChildTree([int]$id) { if (Get-Command Stop-ProcessTree -ErrorAction SilentlyContinue) { $null = Stop-ProcessTree -Id $id } else { & taskkill.exe /T /F /PID $id 2>&1 | Out-Null } }
 $done = (Step 'ctrl+c' { & $sig 'CtrlC' $null }) -or
         (Step 'answer prompt (Y)' { & $sig 'None' 'Y' }) -or
         (Step 'ctrl+break' { & $sig 'CtrlBreak' $null }) -or
-        (Step 'kill children' { foreach ($c in @(Get-Work (Get-Procs)) | Where-Object { [int]$_.ParentProcessId -eq $ShellPid }) { & taskkill.exe /T /F /PID ([int]$c.ProcessId) 2>&1 | Out-Null; "killed $($c.ProcessId):$($c.Name)" } })
+        (Step 'kill children' { foreach ($c in @(Get-Work (Get-Procs)) | Where-Object { [int]$_.ParentProcessId -eq $ShellPid }) { Stop-ChildTree ([int]$c.ProcessId); "killed $($c.ProcessId):$($c.Name)" } })
 if ($KillShell -and -not $WhatIf) {
   & $sig 'CtrlC' 'exit' | Out-Null
   $deadline = (Get-Date).AddSeconds($StepSec); while ((Alive $ShellPid) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }

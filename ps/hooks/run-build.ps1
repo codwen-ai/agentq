@@ -792,7 +792,12 @@ try {
         $hardWedged = $true
         "=== WEDGED-HARD: silent AND idle $heldMin min after the WEDGED marker - terminating the process tree (pid $($proc.Id)) and exiting 124 so the agentq ticket is released" | Add-Content $logPath -Encoding UTF8
         Write-Host "WEDGED-HARD: no output and no CPU for $heldMin min past the WEDGED marker - terminating pid $($proc.Id) (exit 124) to release the agentq ticket" -ForegroundColor Red
-        try { & taskkill.exe /T /F /PID $proc.Id *> $null } catch { }
+        # Stop-ProcessTree, not `taskkill /T`: the build's cmd OWNS its (hidden) console, and a tree kill took that
+        # console's host down while orphans on it (daemons, `start /b` children) lived on - every program they
+        # started afterwards failed with 0xc0000142 (agentq-proctree-lib.ps1).
+        $ptLib = Join-Path $PSScriptRoot '..\bin\agentq-proctree-lib.ps1'
+        if (Test-Path -LiteralPath $ptLib) { try { . $ptLib; $null = Stop-ProcessTree -Id $proc.Id } catch { try { & taskkill.exe /T /F /PID $proc.Id *> $null } catch { } } }
+        else { try { & taskkill.exe /T /F /PID $proc.Id *> $null } catch { } }
         if (-not $proc.HasExited) { try { $proc.Kill() } catch { } }
       }
     }
