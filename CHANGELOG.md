@@ -941,6 +941,23 @@ scripts/ci/cloud-gate-verdict.mjs verify --tree {tree}`), run in the land slot, 
 
 ### Added
 
+- **A job can ask to outlive an app restart: `job-start -SurviveRestart` (2026-12-29, ADR 0041, owner's choice:
+  opt-in, hard-bounded, visible, stoppable).**
+  - Measured: the 07:20 app restart killed a 40-min-old gate job. Every tool shell is in a kill-on-close job object
+    without breakaway, and a runner inherits it (ADR 0026).
+  - How: with `-SurviveRestart` the runner is created through WMI (`wscript` + `hidden-run.vbs --wait`, the caller's
+    environment block passed verbatim), outside that job object. It records its own pid and holds its tree in a
+    kill-on-close job of its own.
+  - Bound: `-MaxMin` (default max(30, 3 x ExpectedMin), at most 1440). A watchdog stops the tree at the deadline:
+    `killed`, exit 124, `killReason: max-run`. A runner that cannot arm its bound refuses to run. `-MaxMin` also
+    bounds an ordinary job.
+  - Visible and stoppable: `jobs list` shows `RUNNING[survive, stops in Nm]`. `jobs kill <id>` stops one job and
+    `jobs kill -SurviveRestart` stops all of them (closing the app no longer does).
+  - Off by default. When the escape is unavailable (WMI, not Windows, `AGENTQ_JOB_NO_ESCAPE=1`), the job runs the
+    ordinary way with a warning.
+  - Suite `jobs`: 20 new checks. The decisive one starts a job inside a kill-on-close job and closes that job: the
+    ordinary job dies, the `-SurviveRestart` one finishes with the caller's environment.
+
 - **The in-lock cloud-gate wrapper can run without the `verify:<repo>` hop (2026-12-28, ADR 0038 W1, AGENTQ-PERF
   7dde91d2, reviewed by AGENTQ r3).** `landGateDirect.<repo>` (default off; `AGENTQ_NO_GATE_DIRECT=1` turns it off for
   one call): an in-lock gate that IS the repo's `landGateCloud` wrapper, placed local, runs `run-build.ps1` directly

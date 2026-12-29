@@ -69,6 +69,9 @@ Only the first two say nothing about the work. Measured on 2026-12-26:
    would let a job outlive an app restart, but kill-on-close without breakaway is the app's chosen cleanup policy, and
    escaping it would be a bypass of host containment. Work that must survive a restart lives in the cloud with its own
    max-run and self-delete.
+   *Amended by ADR 0041 (owner, 2026-12-29):* still rejected as the DEFAULT. A single job may opt in with
+   `job-start -SurviveRestart`. It is created through WMI, holds its tree in a kill-on-close job of its own, carries a
+   hard max-run (at most 24 h), shows in `jobs list` and stops with `jobs kill <id>` / `jobs kill -SurviveRestart`.
 
 ## Consequences
 

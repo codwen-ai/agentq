@@ -351,7 +351,7 @@ while ($true) {
     if ($st -in 'done', 'failed', 'killed') {
       $code = $j['exitCode']
       if ($st -eq 'done') { Say "DONE: job $JobId finished (exit $code)"; Add-WakeRecord $JobId 'done' $sw.Elapsed.TotalSeconds $maxS (Get-WaitEndedUtc); Read-JobTail $Log 5 | ForEach-Object { Write-Output "  $_" }; exit 0 }
-      Say "FAILED: job $JobId $st$(if ($null -ne $code) { " (exit $code)" })"; Add-WakeRecord $JobId 'failed' $sw.Elapsed.TotalSeconds $maxS (Get-WaitEndedUtc); Read-JobTail $Log 15 | ForEach-Object { Write-Output "  $_" }; exit 1
+      Say "FAILED: job $JobId $st$(if ($null -ne $code) { " (exit $code)" })$(if ($j['killReason'] -eq 'max-run') { " - its hard bound: max-run $($j['maxMin']) min (ADR 0041)" })"; Add-WakeRecord $JobId 'failed' $sw.Elapsed.TotalSeconds $maxS (Get-WaitEndedUtc); Read-JobTail $Log 15 | ForEach-Object { Write-Output "  $_" }; exit 1
     }
   }
   if ($Log) {
@@ -392,7 +392,7 @@ while ($true) {
         Start-Sleep -Milliseconds 300
         $j = Read-Job $JobId; $st = if ($j) { "$($j['state'])" } else { '' }
         if ($st -eq 'done') { Say "DONE: job $JobId finished (exit $($j['exitCode']))"; Add-WakeRecord $JobId 'done' $sw.Elapsed.TotalSeconds $maxS (Get-WaitEndedUtc); exit 0 }
-        if ($st -in 'failed', 'killed') { Say "FAILED: job $JobId $st (exit $($j['exitCode']))"; Add-WakeRecord $JobId 'failed' $sw.Elapsed.TotalSeconds $maxS (Get-WaitEndedUtc); Read-JobTail $Log 15 | ForEach-Object { Write-Output "  $_" }; exit 1 }
+        if ($st -in 'failed', 'killed') { Say "FAILED: job $JobId $st (exit $($j['exitCode']))$(if ($j['killReason'] -eq 'max-run') { " - its hard bound: max-run $($j['maxMin']) min (ADR 0041)" })"; Add-WakeRecord $JobId 'failed' $sw.Elapsed.TotalSeconds $maxS (Get-WaitEndedUtc); Read-JobTail $Log 15 | ForEach-Object { Write-Output "  $_" }; exit 1 }
         $le = Get-JobLogExit $Log
         if ($null -ne $le) { if ($le -eq 0) { Say "DONE: EXIT=0 in log"; exit 0 }; Say "FAILED: EXIT=$le in log"; exit 1 }
         Say "FAILED: job process is gone without an EXIT marker (DEAD)"

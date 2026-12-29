@@ -37,6 +37,9 @@ $b = "$env:USERPROFILE\.copilot\bin"
 # start (hidden own console, stdin = empty file, log <cwd>\.copilot-tmp\jobs\<id>.log, ends with EXIT=<n> + DONE)
 pwsh -NoProfile -File "$b\job-start.ps1" -Label 'web typecheck' -Command 'pnpm --filter web typecheck' -Cwd E:\gh\codai -ExpectedMin 8
 pwsh -NoProfile -File "$b\job-start.ps1" -Label gate -File .copilot-tmp\gate.ps1 -ExpectedMin 20 arg1 'arg two'
+# a run that must outlive an app restart (ADR 0041, opt-in): outside the app's job object, hard-bounded by -MaxMin
+# (default max(30, 3 x ExpectedMin), at most 1440); stop it with jobs.ps1 kill <id> or kill -SurviveRestart
+pwsh -NoProfile -File "$b\job-start.ps1" -Label 'full gate' -File ps\tests\run-all.ps1 -ExpectedMin 60 -SurviveRestart -Parallel 8
 
 # bounded wait (exit 0 DONE, 1 FAILED, 2 STALLED + diagnostics, 3 TIMEOUT = still running)
 pwsh -NoProfile -File "$b\wait-job.ps1" -JobId <id>
@@ -50,6 +53,7 @@ pwsh -NoProfile -File "$b\wait-job.ps1" -Pid <n>
 pwsh -NoProfile -File "$b\jobs.ps1" list [-All] [-Json]
 pwsh -NoProfile -File "$b\jobs.ps1" show <id> [-Tail 30]
 pwsh -NoProfile -File "$b\jobs.ps1" kill <id>
+pwsh -NoProfile -File "$b\jobs.ps1" kill -SurviveRestart       # every running -SurviveRestart job (closing the app does not)
 pwsh -NoProfile -File "$b\jobs.ps1" prune [-Days 7]
 pwsh -NoProfile -File "$b\jobs.ps1" orphans [-Kill]
 ```

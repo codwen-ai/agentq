@@ -202,6 +202,11 @@ function Get-JobDeathCause([hashtable]$j, $lastOut = $null) {
     return [ordered]@{ cause = 'host-reboot'; evidence = "the machine booted at $($boot.ToString('yyyy-MM-ddTHH:mm:ss'))Z, after the job started at $($started.ToString('yyyy-MM-ddTHH:mm:ss'))Z" }
   }
   $quiet = if ($lastOut) { ([datetime]$lastOut).ToUniversalTime() } elseif ($started) { $started } else { $null }
+  # ADR 0041: a -SurviveRestart job ran OUTSIDE its host's job object, so its host's exit is never the cause - and a
+  # newer host is no evidence either (surviving that restart is the point). Only the reboot above names it.
+  if ($j['survive'] -eq $true) {
+    return [ordered]@{ cause = 'unknown'; evidence = 'the runner is gone without an EXIT line; it ran outside its agent host''s job object (-SurviveRestart), so a host exit or app restart did not stop it (a crash, OOM or a manual kill)' }
+  }
   $hp = 0; try { $hp = [int]$j['hostPid'] } catch { }
   if ($hp -gt 0) {
     $hn = "$($j['hostName'])"
@@ -364,6 +369,8 @@ function Get-JobView([hashtable]$j, [double]$stallMin = 5) {
     lastOutputAgeMin = $(if ($lastOut) { [math]::Round(($now - $lastOut).TotalMinutes, 1) } else { $null })
     log = $log; pid = $j['pid']; startedAt = $j['startedAt']; endedAt = $j['endedAt']
     deadCause = $deadCause; deadEvidence = $deadEvidence
+    # ADR 0041 (not in the hub's contract row, Get-JobsForSync): outside the app's job object, and its hard bound
+    survive = ($j['survive'] -eq $true); deadlineAt = $j['deadlineAt']; killReason = $j['killReason']
   }
 }
 

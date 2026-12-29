@@ -95,6 +95,12 @@ against `git hash-object <file>` for a local ref). A failed read must REFUSE the
 - Cloud: `agentq run -Resource build -Where cloud -Ws <ws> -Repo <slot> -- <cmd>` (only committed files reach the
   VM). Local builds go through `run-build.ps1`. Long commands: `job-start.ps1` with `-ExpectedMin`, then
   `wait-job.ps1` (<= 10 min, DONE/STALLED/TIMEOUT) only when everything else depends on it.
+- A job dies with its agent host by default: an app restart kills every job its sessions started (ADR 0026). A run
+  that must outlive one - a 40-80 min full gate - takes `job-start -SurviveRestart` (ADR 0041, OPT-IN per job). It
+  runs outside the app's job object, hard-bounded by `-MaxMin` (default max(30, 3 x ExpectedMin), at most 1440), and
+  `jobs list` shows it as `RUNNING[survive, stops in Nm]`. Closing the app no longer stops it:
+  `jobs.ps1 kill <id>` or `jobs.ps1 kill -SurviveRestart` (all of them) does. `AGENTQ_JOB_NO_ESCAPE=1` turns the
+  escape off machine-wide.
 - `agentq help` / `agentq help <verb>` is the index of all verbs; `agentq note -Message '...'` leaves a handoff or
   a freeze other agents must see.
 

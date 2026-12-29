@@ -695,6 +695,134 @@ $jlNames = [regex]::Match((Get-Content -LiteralPath (Join-Path $Bin 'agentq-jobs
 Check 'ADR 0026: the jobs host-name list equals agentq.ps1 AgentHostNames' ($aqNames -and $aqNames -eq $jlNames) "agentq=$aqNames jobs=$jlNames"
 & pwsh -NoProfile -File $jobs kill $live.id | Out-Null
 
+# --- ADR 0041: job-start -SurviveRestart - OPT-IN, outside the caller's job object, bounded, killable ---------------
+# Measured 2026-12-29: the 07:20 app restart killed a 40-min gate job - every tool shell is in a kill-on-close job object
+# without breakaway (ADR 0026) and a runner inherits it. ADR 0026 rejected escaping by default; the owner chose an opt-in
+# per job, with a hard max-run, visible in `jobs list`, stoppable one by one or all at once.
+if ($IsWindows) {
+  function Read-SurvRow([string]$id) { try { Get-Content (Join-Path $env:AGENTQ_HOME "jobs\$id.json") -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
+  function Wait-SurvRow([string]$id, [scriptblock]$cond, [int]$sec = 40) {
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $r = $null
+    do { $r = Read-SurvRow $id; if ($r -and (& $cond $r)) { return $r }; Start-Sleep -Milliseconds 200 } while ($sw.Elapsed.TotalSeconds -lt $sec)
+    $r
+  }
+  # the job's command runs in a pwsh that is a direct child of the runner (its console host is not)
+  function Wait-SurvChild([int]$runner, [int]$sec = 40) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    do { $k = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$runner" -ErrorAction SilentlyContinue | Where-Object Name -eq 'pwsh.exe' | ForEach-Object { [int]$_.ProcessId }); if ($k.Count) { return $k }; Start-Sleep -Milliseconds 200 } while ($sw.Elapsed.TotalSeconds -lt $sec)
+    @()
+  }
+  function Wait-SurvGone([int[]]$ids, [int]$sec = 10) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    do { $alive = @($ids | Where-Object { $_ -gt 0 -and (Get-Process -Id $_ -ErrorAction SilentlyContinue) }); if (-not $alive.Count) { return $true }; Start-Sleep -Milliseconds 200 } while ($sw.Elapsed.TotalSeconds -lt $sec)
+    $false
+  }
+  # (a) THE property: a job started from INSIDE a kill-on-close job object without breakaway - the app's tool shell,
+  #     modelled by agentq-jobobject.ps1, the only holder of its job handle - outlives that job's close (what an app
+  #     restart does), while an ordinary job started next to it dies with it. Both hold until this suite releases them.
+  $survRelA = Join-Path $tmp 'surv-a.release'; $survRelB = Join-Path $tmp 'surv-b.release'; $survIds = Join-Path $tmp 'surv-ids.txt'
+  $env:AQ_SURVIVE_SENTINEL = 'sentinel-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+  $env:AQ_SURV_CMD_A = '"sentinel=$env:AQ_SURVIVE_SENTINEL"; "home=$env:AGENTQ_HOME"; $t = [Diagnostics.Stopwatch]::StartNew(); while (-not (Test-Path -LiteralPath ''' + $survRelA + ''') -and $t.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }; "released A"'
+  $env:AQ_SURV_CMD_B = '$t = [Diagnostics.Stopwatch]::StartNew(); while (-not (Test-Path -LiteralPath ''' + $survRelB + ''') -and $t.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }; "released B"'
+  $survHost = Join-Path $tmp 'surv-host.ps1'
+  $hostBody = @'
+$a = (& pwsh -NoProfile -File '__START__' -Label 'survive a' -Command $env:AQ_SURV_CMD_A -Cwd '__CWD__' -ExpectedMin 1 -MaxMin 3 -SurviveRestart -Json) | ConvertFrom-Json
+$b = (& pwsh -NoProfile -File '__START__' -Label 'contained b' -Command $env:AQ_SURV_CMD_B -Cwd '__CWD__' -ExpectedMin 1 -MaxMin 3 -Json) | ConvertFrom-Json
+[IO.File]::WriteAllText('__IDS__', "$($a.id) $($b.id)")
+Start-Sleep 120
+'@
+  [IO.File]::WriteAllText($survHost, $hostBody.Replace('__START__', $start).Replace('__CWD__', $cwd).Replace('__IDS__', $survIds))
+  $holder = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "`"$(Join-Path $Bin 'agentq-jobobject.ps1')`"", '-Shell', 'pwsh', '-Command', "`"& '$survHost'`"" -WindowStyle Hidden -PassThru
+  $ids = @(); $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ($ids.Count -ne 2 -and $sw.Elapsed.TotalSeconds -lt 90 -and -not $holder.HasExited) { Start-Sleep -Milliseconds 250; if (Test-Path -LiteralPath $survIds) { $ids = @("$(Get-Content -LiteralPath $survIds -Raw)".Trim() -split '\s+' | Where-Object { $_ }) } }
+  Check 'fixture: a -SurviveRestart job and an ordinary one were started from inside a kill-on-close job object' ($ids.Count -eq 2) "ids=$($ids -join ',') holderExited=$($holder.HasExited)"
+  if ($ids.Count -eq 2) {
+    $sa = Wait-SurvRow $ids[0] { param($r) $r.runnerScope }
+    $sb = Wait-SurvRow $ids[1] { param($r) [int]$r.pid -gt 0 }
+    $sak = Wait-SurvChild ([int]$sa.pid)
+    Check 'ADR 0041: the -SurviveRestart runner records its own pid, outside any job object, its tree held in a kill-on-close job of its own' ($sa.survive -eq $true -and $sa.escape -eq 'wmi' -and $sa.runnerScope -eq 'none' -and $sa.runnerJob -eq 'kill-on-close' -and [int]$sa.pid -gt 0 -and [int]$sa.pid -ne [int]$sa.launcherPid -and $sa.deadlineAt) (($sa | Select-Object pid, launcherPid, survive, escape, runnerScope, runnerJob, deadlineAt | ConvertTo-Json -Compress))
+    Stop-Process -Id $holder.Id -Force
+    $bGone = Wait-SurvGone @([int]$sb.pid)
+    $aAlive = [bool](Get-Process -Id ([int]$sa.pid) -ErrorAction SilentlyContinue) -and $sak.Count -and [bool](Get-Process -Id $sak[0] -ErrorAction SilentlyContinue)
+    Check 'ADR 0041: closing the caller''s kill-on-close job kills the ordinary job and NOT the -SurviveRestart one (runner and command alive)' ($bGone -and $aAlive) "ordinary runner gone=$bGone; survive runner+command alive=$aAlive"
+    Set-Content -LiteralPath $survRelA -Value 'go'
+    $r = Run-Wait @('-JobId', $ids[0], '-EveryS', '0.3', '-MaxSec', '60')
+    $la = "$(Get-Content -LiteralPath $sa.log -Raw)"
+    Check 'ADR 0041: the surviving job finishes its work after that close (done, exit 0)' ($r.code -eq 0 -and $la -match 'released A' -and $la -match '(?m)^EXIT=0' -and (Read-SurvRow $ids[0]).state -eq 'done') "code=$($r.code) $($r.out)"
+    Check 'ADR 0041: the escaped runner runs with the CALLER''s environment (a sentinel and AGENTQ_HOME), not the logon one' ($sa.escape -eq 'wmi' -and $la -match [regex]::Escape("sentinel=$env:AQ_SURVIVE_SENTINEL") -and $la -match [regex]::Escape("home=$env:AGENTQ_HOME")) "escape=$($sa.escape) :: $la"
+    $jsv = @(Get-Content -LiteralPath (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -ErrorAction SilentlyContinue | Where-Object { $_ -match '"event":"job-survive"' } | ForEach-Object { $_ | ConvertFrom-Json -DateKind String } | Where-Object { $_.job -eq $ids[0] })
+    Check 'ADR 0041: job-start journals ONE job-survive line (escape, bound), ts ISO-8601 UTC' ($jsv.Count -eq 1 -and $jsv[0].survive -eq $true -and $jsv[0].escape -eq 'wmi' -and $jsv[0].deadlineAt -and "$($jsv[0].ts)" -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$') (($jsv | ConvertTo-Json -Compress))
+  }
+  if (-not $holder.HasExited) { Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue }
+  Set-Content -LiteralPath $survRelB -Value 'end'
+  Remove-Item Env:AQ_SURV_CMD_A, Env:AQ_SURV_CMD_B -ErrorAction SilentlyContinue
+  # (b) the hard bound stops a -SurviveRestart job BY ITSELF: killed, exit 124, killReason max-run, nothing left running
+  $m5 = (& pwsh -NoProfile -File $start -Label 'survive max-run' -Command '"m5"; Start-Sleep 120; "never"' -Cwd $cwd -ExpectedMin 1 -MaxMin 0.05 -SurviveRestart -Json) | ConvertFrom-Json
+  $r = Run-Wait @('-JobId', $m5.id, '-EveryS', '0.3', '-MaxSec', '90')
+  $f5 = Read-SurvRow $m5.id; $l5 = "$(Get-Content -LiteralPath $m5.log -Raw)"
+  Check 'ADR 0041: the hard bound stops a -SurviveRestart job by itself: killed, exit 124, killReason max-run' ($f5.survive -eq $true -and $f5.state -eq 'killed' -and $f5.exitCode -eq 124 -and $f5.killReason -eq 'max-run' -and $l5 -match 'max-run of 0\.05 min reached' -and $l5 -notmatch '(?m)^never') "state=$($f5.state) exit=$($f5.exitCode) reason=$($f5.killReason) :: $l5"
+  Check 'ADR 0041: wait-job names the hard bound' ($r.code -eq 1 -and $r.out -match 'hard bound: max-run') "code=$($r.code) $($r.out)"
+  Check 'ADR 0041: nothing of a bound-stopped job keeps running (runner and launcher gone)' (Wait-SurvGone @([int]$f5.pid, [int]$f5.launcherPid)) "runner=$($f5.pid) launcher=$($f5.launcherPid)"
+  # (c) -MaxMin also bounds an ORDINARY job when it is given
+  $m6 = (& pwsh -NoProfile -File $start -Label 'ordinary max-run' -Command '"m6"; Start-Sleep 120; "never"' -Cwd $cwd -ExpectedMin 1 -MaxMin 0.05 -Json) | ConvertFrom-Json
+  $r = Run-Wait @('-JobId', $m6.id, '-EveryS', '0.3', '-MaxSec', '90')
+  $f6 = Read-SurvRow $m6.id
+  Check 'ADR 0041: -MaxMin bounds an ordinary job too (killed, 124, max-run; it never escaped)' ($f6.survive -ne $true -and $f6.state -eq 'killed' -and $f6.exitCode -eq 124 -and $f6.killReason -eq 'max-run') "state=$($f6.state) exit=$($f6.exitCode) reason=$($f6.killReason) survive=$($f6.survive)"
+  # (d) visible and stoppable: jobs list marks it; jobs kill <id> stops runner + command; a runner killed ALONE takes its
+  #     tree with it (its own kill-on-close job); jobs kill -SurviveRestart stops every running one and nothing else
+  $k1 = (& pwsh -NoProfile -File $start -Label 'survive kill one' -Command '"k1"; Start-Sleep 120' -Cwd $cwd -ExpectedMin 1 -MaxMin 3 -SurviveRestart -Json) | ConvertFrom-Json
+  $k2 = (& pwsh -NoProfile -File $start -Label 'survive kill all a' -Command '"k2"; Start-Sleep 120' -Cwd $cwd -ExpectedMin 1 -MaxMin 3 -SurviveRestart -Json) | ConvertFrom-Json
+  $k3 = (& pwsh -NoProfile -File $start -Label 'survive kill all b' -Command '"k3"; Start-Sleep 120' -Cwd $cwd -ExpectedMin 1 -MaxMin 3 -SurviveRestart -Json) | ConvertFrom-Json
+  $k4 = (& pwsh -NoProfile -File $start -Label 'survive runner alone' -Command '"k4"; Start-Sleep 120' -Cwd $cwd -ExpectedMin 1 -MaxMin 3 -SurviveRestart -Json) | ConvertFrom-Json
+  $kc = (& pwsh -NoProfile -File $start -Label 'ordinary bystander' -Command '"kc"; Start-Sleep 120' -Cwd $cwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+  $kr = @{}; foreach ($k in $k1, $k2, $k3, $k4) { $row = Wait-SurvRow $k.id { param($r) $r.runnerScope }; $kr[$k.id] = @{ row = $row; kids = @(Wait-SurvChild ([int]$row.pid)) } }
+  $lt = (& pwsh -NoProfile -File $jobs list) -join "`n"
+  Check 'ADR 0041: jobs list marks a -SurviveRestart job with its bound' ($lt -match "$([regex]::Escape($k1.id))\s.*RUNNING\[survive, stops in \d+m\]" -and $lt -notmatch "$([regex]::Escape($kc.id))\s.*survive") $lt
+  $sh = (Run-Jobs @('show', $k1.id)).out
+  Check 'ADR 0041: jobs show says it survives an app restart and how to stop it' ($sh -match 'survive: outside the app''s job object' -and $sh -match "jobs\.ps1 kill $([regex]::Escape($k1.id))") $sh
+  & pwsh -NoProfile -File $jobs kill $k1.id | Out-Null
+  $g1 = Wait-SurvGone (@([int]$kr[$k1.id].row.pid) + @($kr[$k1.id].kids))
+  Check 'ADR 0041: jobs kill <id> stops a -SurviveRestart runner and its command' ($kr[$k1.id].kids.Count -and $g1 -and (Read-SurvRow $k1.id).state -eq 'killed') "kids=$($kr[$k1.id].kids -join ',') gone=$g1 state=$((Read-SurvRow $k1.id).state)"
+  Stop-Process -Id ([int]$kr[$k4.id].row.pid) -Force
+  $g4 = Wait-SurvGone @($kr[$k4.id].kids)
+  Check 'ADR 0041: a -SurviveRestart runner killed ALONE takes its command with it (the runner''s own kill-on-close job)' ($kr[$k4.id].kids.Count -and $g4) "command pids=$($kr[$k4.id].kids -join ',') gone=$g4"
+  $ka = Run-Jobs @('kill', '-SurviveRestart')
+  $g23 = Wait-SurvGone (@([int]$kr[$k2.id].row.pid, [int]$kr[$k3.id].row.pid) + @($kr[$k2.id].kids) + @($kr[$k3.id].kids))
+  $kcRow = Read-SurvRow $kc.id
+  $kcAlive = [bool](Get-Process -Id ([int]$kcRow.pid) -ErrorAction SilentlyContinue)
+  Check 'ADR 0041: jobs kill -SurviveRestart stops every running -SurviveRestart job and no other' ($ka.code -eq 0 -and $g23 -and $kcAlive -and (Read-SurvRow $k2.id).state -eq 'killed' -and (Read-SurvRow $k3.id).state -eq 'killed' -and $ka.out -notmatch [regex]::Escape($kc.id)) "code=$($ka.code) gone=$g23 bystanderAlive=$kcAlive :: $($ka.out)"
+  $ka2 = Run-Jobs @('kill', '-SurviveRestart')
+  Check 'ADR 0041: jobs kill -SurviveRestart with none running says so (exit 0)' ($ka2.code -eq 0 -and $ka2.out -match 'no running -SurviveRestart job') "code=$($ka2.code) $($ka2.out)"
+  & pwsh -NoProfile -File $jobs kill $kc.id | Out-Null
+  # (e) defaults and refusals: the default bound is max(30, 3 x ExpectedMin); -MaxMin over 24 h is refused; with the
+  #     escape switched off the job runs the ordinary way, says so on stderr, records why - and keeps its bound
+  $d1 = (& pwsh -NoProfile -File $start -Label 'survive default bound' -Command '"d1"' -Cwd $cwd -ExpectedMin 20 -SurviveRestart -Json) | ConvertFrom-Json
+  $d2 = (& pwsh -NoProfile -File $start -Label 'survive floor bound' -Command '"d2"' -Cwd $cwd -ExpectedMin 1 -SurviveRestart -Json) | ConvertFrom-Json
+  $f1 = Read-SurvRow $d1.id; $f2 = Read-SurvRow $d2.id
+  $span1 = ((ConvertTo-JobUtc $f1.deadlineAt) - (ConvertTo-JobUtc $f1.startedAt)).TotalMinutes
+  Check 'ADR 0041: the default bound of a -SurviveRestart job is max(30, 3 x ExpectedMin)' ($f1.maxMin -eq 60 -and [math]::Abs($span1 - 60) -lt 0.1 -and $f2.maxMin -eq 30) "maxMin=$($f1.maxMin) span=$span1 floor=$($f2.maxMin)"
+  $badOut = @(& pwsh -NoProfile -File $start -Label 'too long' -Command '"x"' -Cwd $cwd -MaxMin 2000 2>&1 | ForEach-Object { "$_" })
+  Check 'ADR 0041: -MaxMin above 1440 (24 h) is refused (exit 2)' ($LASTEXITCODE -eq 2 -and ($badOut -join ' ') -match 'MaxMin') "exit=$LASTEXITCODE $($badOut -join ' ')"
+  $env:AGENTQ_JOB_NO_ESCAPE = '1'
+  $neOut = @(& pwsh -NoProfile -File $start -Label 'survive switched off' -Command '"ne"' -Cwd $cwd -ExpectedMin 1 -SurviveRestart -Json 2>&1 | ForEach-Object { "$_" })
+  Remove-Item Env:AGENTQ_JOB_NO_ESCAPE
+  $neJson = $neOut | Where-Object { $_ -match '^\{' } | Select-Object -Last 1 | ConvertFrom-Json
+  $fne = Read-SurvRow $neJson.id
+  Check 'ADR 0041: AGENTQ_JOB_NO_ESCAPE=1 runs a -SurviveRestart job the ordinary way, warns, records why and keeps the bound' ($neJson.survive -eq $false -and $fne.survive -eq $false -and $fne.surviveRequested -eq $true -and $fne.escape -match 'AGENTQ_JOB_NO_ESCAPE' -and $fne.maxMin -eq 30 -and ($neOut -join ' ') -match 'NOT applied') "$($neOut -join ' | ') :: $(($fne | Select-Object survive, surviveRequested, escape, maxMin | ConvertTo-Json -Compress))"
+  # (f) a dead -SurviveRestart job is never blamed on its host, and an ownerless one is not an orphan (by design)
+  $env:AGENTQ_JOB_BOOT_AT = [DateTime]::UtcNow.AddDays(-2).ToString('o')
+  $c = Get-JobDeathCause @{ startedAt = [DateTime]::UtcNow.AddMinutes(-30).ToString('o'); hostPid = 999999; hostStart = 1; hostName = 'copilot'; jobScope = 'kill-on-close'; survive = $true } ([DateTime]::UtcNow.AddMinutes(-29))
+  Remove-Item Env:AGENTQ_JOB_BOOT_AT
+  Check 'ADR 0041: a dead -SurviveRestart job is cause unknown, never host-exit (it ran outside its host''s job object)' ($c.cause -eq 'unknown' -and $c.evidence -match 'SurviveRestart') "$($c.cause): $($c.evidence)"
+  $selfTicks = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+  foreach ($pl in @(@{ id = 'surv-ownerless'; survive = $true }, @{ id = 'plain-ownerless'; survive = $false })) {
+    @{ id = $pl.id; label = $pl.id; command = 'x'; cwd = $cwd; pid = $PID; pidStart = $selfTicks; log = (Join-Path $cwd "$($pl.id).log"); expectedMin = 60; startedAt = [DateTime]::UtcNow.ToString('o'); state = 'running'; ownerPid = 999999; host = 'h'; survive = $pl.survive } | ConvertTo-Json | Set-Content (Join-Path $env:AGENTQ_HOME "jobs\$($pl.id).json")
+  }
+  $orph = @((& pwsh -NoProfile -File $jobs orphans -Json) | ConvertFrom-Json | Where-Object { $_.kind -eq 'job-ownerless' } | ForEach-Object name)
+  Check 'ADR 0041: jobs orphans does not report a -SurviveRestart job whose owner is gone (an ordinary one still is)' ($orph -notcontains 'surv-ownerless' -and $orph -contains 'plain-ownerless') "ownerless=$($orph -join ',')"
+  foreach ($pid0 in 'surv-ownerless', 'plain-ownerless') { Remove-Item -LiteralPath (Join-Path $env:AGENTQ_HOME "jobs\$pid0.json") -Force -ErrorAction SilentlyContinue }
+}
+
 # --- agentq-sync payload carries jobs[] in the contract shape ---------------------------------------
 # Regression 2026-11-25: a stored state outside the gateway vocabulary ('stopped', hand-written into
 # jobs/*.json by an older tool) used to be pushed verbatim; the gateway rejected the WHOLE push and the

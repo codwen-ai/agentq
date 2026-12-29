@@ -2,11 +2,14 @@
 jobs — inspect and manage background jobs registered by job-start.ps1.
 
   jobs.ps1 list [-All] [-Json]   id, label, state, runtime, expected, last-output age, log
-                                 (finished jobs older than 24 h hidden unless -All)
+                                 (finished jobs older than 24 h hidden unless -All). A job started with
+                                 job-start -SurviveRestart reads RUNNING[survive, stops in <n>m] (ADR 0041).
   jobs.ps1 show <id> [-Tail 30]  registry json + computed state + log tail
   jobs.ps1 kill <id> [<id>...]   taskkill /T /F each job's process tree; state killed.
                                  an id may be positional, named (-JobId <id> / -Id <id>), several at
                                  once, or one comma/space separated value
+  jobs.ps1 kill -SurviveRestart  kill EVERY running job started with -SurviveRestart (they outlive an app
+                                 restart, so closing the app does not stop them - this does)
   jobs.ps1 prune [-Days 7]       delete finished/dead/killed entries older than -Days
   jobs.ps1 reap [-WhatIf] [-Json]  reconcile the registry: a job still `running`/`starting` whose pid is
                                  dead or was recycled is marked `dead` (+ endedAt, reapedBy). A live job is
@@ -23,7 +26,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
 . (Join-Path $PSScriptRoot 'agentq-jobs-lib.ps1')
 
-$Verb = 'list'; $Targets = [Collections.Generic.List[string]]::new(); $All = $false; $Json = $false; $Kill = $false; $WhatIf = $false; $Days = 7; $Tail = 30
+$Verb = 'list'; $Targets = [Collections.Generic.List[string]]::new(); $All = $false; $Json = $false; $Kill = $false; $WhatIf = $false; $Days = 7; $Tail = 30; $SurviveAll = $false
 # A job id may be given positionally (jobs.ps1 kill <id>), named (-JobId <id> / -Id <id>), several at
 # once, or as one comma/space separated value. Every id lands in $Targets; the single-id verb (show)
 # requires exactly one, the multi-id verb (kill) iterates them all.
@@ -39,16 +42,26 @@ while ($i -lt $argv.Count) {
     'json' { $Json = $true }
     'kill' { $Kill = $true }
     'whatif' { $WhatIf = $true }
+    'surviverestart' { $SurviveAll = $true }
+    'survive' { $SurviveAll = $true }
     'days' { $i++; if ($i -ge $argv.Count) { throw 'jobs: -Days needs a value' }; $Days = [double]$argv[$i] }
     'tail' { $i++; if ($i -ge $argv.Count) { throw 'jobs: -Tail needs a value' }; $Tail = [int]$argv[$i] }
     'id' { $i++; if ($i -ge $argv.Count) { throw 'jobs: -Id/-JobId needs a value' }; Add-JobTarget "$($argv[$i])" }
     'jobid' { $i++; if ($i -ge $argv.Count) { throw 'jobs: -Id/-JobId needs a value' }; Add-JobTarget "$($argv[$i])" }
     default {
       if ($a -notlike '-*') { Add-JobTarget $a }
-      else { throw "jobs: unknown argument '$a' (accepted: -All, -Json, -Kill, -WhatIf, -Days <n>, -Tail <n>, -Id <id>, -JobId <id>)" }
+      else { throw "jobs: unknown argument '$a' (accepted: -All, -Json, -Kill, -WhatIf, -SurviveRestart, -Days <n>, -Tail <n>, -Id <id>, -JobId <id>)" }
     }
   }
   $i++
+}
+
+# ADR 0041: how long until a -SurviveRestart job's hard bound stops it.
+function Format-JobStopsIn($deadlineAt) {
+  $d = ConvertTo-JobUtc $deadlineAt
+  if (-not $d) { return 'no bound' }
+  $m = [math]::Ceiling(($d - [DateTime]::UtcNow).TotalMinutes)
+  if ($m -le 0) { 'stopping now' } else { "stops in ${m}m" }
 }
 
 function Show-List {
@@ -70,7 +83,7 @@ function Show-List {
   }
   $views | ForEach-Object {
     [pscustomobject]@{
-      id = $_.id; label = $_.label; state = $_.state.ToUpperInvariant() + $(if ($null -ne $_.exitCode -and $_.state -ne 'running') { "($($_.exitCode))" }) + $(if ($_.state -eq 'dead' -and $_.deadCause) { "[$($_.deadCause)]" })
+      id = $_.id; label = $_.label; state = $_.state.ToUpperInvariant() + $(if ($null -ne $_.exitCode -and $_.state -ne 'running') { "($($_.exitCode))" }) + $(if ($_.state -eq 'dead' -and $_.deadCause) { "[$($_.deadCause)]" }) + $(if ($_.killReason) { "[$($_.killReason)]" }) + $(if ($_.survive -and $_.state -in 'running', 'suspect') { "[survive, $(Format-JobStopsIn $_.deadlineAt)]" })
       runMin = $_.runtimeMin; expMin = $_.expectedMin; quietMin = $_.lastOutputAgeMin; log = $_.log
     }
   } | Format-Table -AutoSize | Out-String -Width 260
@@ -110,6 +123,11 @@ function Show-Job {
   $j | ConvertTo-Json -Depth 5
   "computed: state=$($v.state) runtime=$($v.runtimeMin)m expected=$($v.expectedMin)m lastOutput=$($v.lastOutputAgeMin)m ago"
   if ($v.state -eq 'dead' -and $v.deadCause) { "cause: $($v.deadCause) - $($v.deadEvidence)$(if (Test-JobHostCause $v.deadCause) { ' - not a verdict on the work: re-run it' })" }
+  if ($v.killReason -eq 'max-run') { "killed by its hard bound: max-run $($j['maxMin']) min, deadline $($j['deadlineAt'])" }
+  if ($j['surviveRequested'] -eq $true) {
+    if ($v.survive) { "survive: outside the app's job object (escape $($j['escape']), runner scope $($j['runnerScope']), tree held in $($j['runnerJob'])); an app restart does not stop it - $(if ($v.state -in 'running', 'suspect') { "$(Format-JobStopsIn $j['deadlineAt']) (deadline $($j['deadlineAt'])); stop it now: jobs.ps1 kill $($j['id'])" } else { "deadline was $($j['deadlineAt'])" })" }
+    else { "survive: requested but NOT applied ($($j['escape'])) - it lives and dies with its agent host" }
+  }
   "--- tail $Tail ($($j['log']))"
   Read-JobTail "$($j['log'])" $Tail | ForEach-Object { "  $_" }
 }
@@ -149,6 +167,14 @@ function Stop-RemoteCloudJob([string]$LogPath) {
 }
 
 function Invoke-Kill {
+  # ADR 0041: -SurviveRestart adds every RUNNING job started with -SurviveRestart - the one-command stop for work that an
+  # app restart no longer stops. A computed-dead row is left to the reapers (its pid is gone).
+  if ($SurviveAll) {
+    foreach ($sj in @(Get-AllJobs | Where-Object { $_['survive'] -eq $true -and "$($_['state'])" -in 'running', 'starting' })) {
+      if (Test-JobPidAlive ([int]$sj['pid']) $sj['pidStart']) { Add-JobTarget "$($sj['id'])" }
+    }
+    if (-not $script:Targets.Count) { 'no running -SurviveRestart job'; return }
+  }
   $targets = @(Get-Targets)   # resolve every id first, so a bad id aborts before killing anything
   foreach ($j in $targets) {
     $procId = [int]$j['pid']
@@ -209,7 +235,8 @@ function Invoke-Orphans {
   foreach ($j in Get-AllJobs) {
     $v = Get-JobView $j
     if ($v.state -eq 'dead') { $rows += [pscustomobject]@{ kind = 'job-dead'; pid = [int]$j['pid']; name = $j['id']; started = "$($j['startedAt'])"; what = "$($j['label']) -> $($j['log'])" } }
-    elseif ($v.state -in 'running', 'suspect' -and -not (Test-JobPidAlive ([int]$j['ownerPid']) $null)) {
+    elseif ($v.state -in 'running', 'suspect' -and $j['survive'] -ne $true -and -not (Test-JobPidAlive ([int]$j['ownerPid']) $null)) {
+      # (a -SurviveRestart job outlives its owner by design, ADR 0041: it is bounded by its max-run, not by its owner)
       $rows += [pscustomobject]@{ kind = 'job-ownerless'; pid = [int]$j['pid']; name = $j['id']; started = "$($j['startedAt'])"; what = "$($j['label']) (owner pid $($j['ownerPid']) gone; still $($v.state))" }
     }
   }

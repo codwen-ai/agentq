@@ -94,6 +94,8 @@ function Import-JobObjType {
 #  - JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: when its last handle closes (its owner exits, dies, or closes it), every process
 #    left in it dies (orphaned vitest/node/tsc trees kept CPU and file locks after a holder was killed);
 #  - weight-based CPU rate (1..9): lane-weighted share when the machine is saturated (land gate highest).
+#    Weight 0 = no CPU rate at all: a job object that only bounds lifetime (job-run -SurviveRestart, ADR 0041) must not
+#    cap the weighted `agentq run` jobs nested inside it - a nested job's share is a share of its parent's.
 # Returns @{ job; weightApplied; error } (job = IntPtr.Zero with the error; never throws).
 function New-AgentqJob([int]$Weight) {
   try {
@@ -104,9 +106,12 @@ function New-AgentqJob([int]$Weight) {
     $ext = New-Object AgentQ.JobObj+EXTENDED_LIMIT
     $basic = $ext.Basic; $basic.LimitFlags = [uint32]$J::LIMIT_KILL_ON_JOB_CLOSE; $ext.Basic = $basic
     if (-not [AgentQ.JobObj]::Set[AgentQ.JobObj+EXTENDED_LIMIT]($job, $J::ClassExtendedLimit, $ext)) { $J::CloseHandle($job) | Out-Null; return @{ job = [IntPtr]::Zero; weightApplied = $false; error = "ExtendedLimit win32 $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" } }
-    $rate = New-Object AgentQ.JobObj+CPU_RATE
-    $rate.ControlFlags = $J::CPU_ENABLE -bor $J::CPU_WEIGHT_BASED; $rate.Value = [uint32][math]::Max(1, [math]::Min(9, $Weight))
-    $w = [AgentQ.JobObj]::Set[AgentQ.JobObj+CPU_RATE]($job, $J::ClassCpuRate, $rate)
+    $w = $false
+    if ($Weight -gt 0) {
+      $rate = New-Object AgentQ.JobObj+CPU_RATE
+      $rate.ControlFlags = $J::CPU_ENABLE -bor $J::CPU_WEIGHT_BASED; $rate.Value = [uint32][math]::Min(9, $Weight)
+      $w = [AgentQ.JobObj]::Set[AgentQ.JobObj+CPU_RATE]($job, $J::ClassCpuRate, $rate)
+    }
     @{ job = $job; weightApplied = $w; error = '' }
   } catch { @{ job = [IntPtr]::Zero; weightApplied = $false; error = "$($_.Exception.Message)" } }
 }
