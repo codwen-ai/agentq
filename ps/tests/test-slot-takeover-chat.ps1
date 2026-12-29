@@ -87,6 +87,12 @@ try {
   $tk = LastTakeover
   Check 'A4 journalled: holderChats + byChat + sameChat=false' ($tk.Count -eq 1 -and (($tk[0].holderChats -join ',') -match 'chat-1') -and "$($tk[0].byChat)" -eq 'chat-2' -and $tk[0].sameChat -eq $false) ($tk | ConvertTo-Json -Compress)
   Check 'A5 holderSession is still recorded (the SLO and the recover suite read it)' ("$($tk[0].holderSession)" -eq 'owner-A') ($tk | ConvertTo-Json -Compress)
+  # 2026-12-29 (live, agentq/task-1): the notice the take-over leaves for the previous holder's SESSION is read by the
+  # chat that now HOLDS the slot too - and it said "your lease <the taker's own id> ended ... Do not write to that slot
+  # again". The taker chat must read it as its own re-lease; nothing may tell it to abandon the lease it holds.
+  $laA = ReadLease $lf
+  $st = AQ note -Message 'the taker chat reads its notices'
+  Check 'A6 the taker chat reads the take-over as its own re-lease, never "your lease <its id> ended"' ($st -match 'NOTICE lease-takeover: you re-leased repo/task-1' -and $st -match [regex]::Escape($laA.leaseId) -and $st -notmatch 'Do not write to that slot again' -and $st -notmatch "NOTICE your lease $([regex]::Escape($laA.leaseId))") $st
 
   # ---- B. the SAME chat re-leasing its own slot is NOT told (the noise the suppression exists for)
   $env:AGENTQ_SESSION = $same2
@@ -133,11 +139,13 @@ try {
   $out = AQ lease -Purpose 'work B' -Slot task-1
   Check 'E1 cross-session still says "another session"' ($out -match 'still held another session') $out
   Check 'E2 and still names the previous holder' ($out -match 'last holder: owner-A') $out
+  $leB = ReadLease $lf
 
   # ---- F. the previous holder is notified on its next call (the notice channel, unchanged)
   $env:AGENTQ_SESSION = 'owner-A'
   $st = AQ note -Message 'holder A is back'
   Check 'F1 the displaced holder is notified' ($st -match 'NOTICE your lease' -and $st -match 'lease-takeover') $st
+  Check 'F2 the displaced holder is not handed the TAKER''s lease id as "your lease"; the taker is named as such' ($st -notmatch "NOTICE your lease $([regex]::Escape($leB.leaseId))" -and $st -match "taken over by lease $([regex]::Escape($leB.leaseId))") $st
 
   # ---- G. a RE-LEASE of a slot the caller is ALREADY working in must NOT wipe its uncommitted work
   # (2026-12-16). `Initialize-Slot` reset every leased slot it was handed with `checkout -f --detach` +

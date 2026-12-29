@@ -461,11 +461,12 @@ function Renew-ForSession {
 # System mode: the notice is for ANOTHER user, so it goes next to the lease (leases/<repo>, group r-<repo>)
 # where that user's agentq finds it; the user store would only ever be read by the writer.
 function Get-NoticeDirs { if ($SystemMode) { @(Get-ChildItem -LiteralPath $LDir -Directory -ErrorAction SilentlyContinue | ForEach-Object FullName) } else { @(Join-Path $Root 'notices') } }
-function Add-LeaseNotice($l, [string]$event, [string]$why, [string]$ref) {
+function Add-LeaseNotice($l, [string]$event, [string]$why, [string]$ref, [hashtable]$extra = @{}) {
   try {
     $nd = if ($SystemMode) { Join-Path $LDir "$($l.repo)" } else { Join-Path $Root 'notices' }
     if (-not (Test-Path -LiteralPath $nd)) { New-Item -ItemType Directory -Force $nd | Out-Null }
     $n = [ordered]@{ ts = (Iso (Now)); event = $event; repo = $l.repo; slot = $l.slot; leaseId = (P $l 'leaseId'); purpose = (P $l 'purpose'); branch = (P $l 'branch'); reason = $why; ref = $ref; by = $Session }
+    foreach ($k in $extra.Keys) { $n[$k] = $extra[$k] }
     $nf = if ($SystemMode) { 'notice-' + (Safe "$(P $l 'session')") + '.jsonl' } else { (Safe "$(P $l 'session')") + '.jsonl' }
     [IO.File]::AppendAllText((Join-Path $nd $nf), (($n | ConvertTo-Json -Compress) + "`n"), [Text.UTF8Encoding]::new($false))
   } catch {}
@@ -505,8 +506,26 @@ function Show-LeaseNotices {
         continue
       }
       $restore = if ($n.ref) { " Unsaved state is in $($n.ref): git diff --binary <base> $($n.ref) --output=x.patch, then git apply --3way x.patch in a NEW lease." } else { ' Nothing unsaved was in it.' }
+      # 2026-12-29: a take-over notice carries the TAKER's lease id (Publish-SlotTakeover knows no other), and the slot's
+      # history names the previous holder by SESSION. Read as "your lease <id> ended ... Do not write to that slot again",
+      # it told a session that had just re-leased its own earlier slot to abandon the live lease it now held.
+      if ("$($n.event)" -eq 'lease-takeover') {
+        $tl = if ("$($n.byLease)") { "$($n.byLease)" } else { "$($n.leaseId)" }
+        if ("$($n.by)" -eq "$Session") {
+          $saved = if ($n.ref) { "it was backed up BEFORE the reset to $($n.ref)" } else { 'nothing unsaved was in it' }
+          $cc = ''; try { $cc = "$(Get-CurrentChatId)" } catch { }
+          if ($cc -and "$($n.byChat)" -eq $cc) {
+            [Console]::Error.WriteLine("agentq: NOTICE lease-takeover: you re-leased $($n.repo)/$($n.slot) (lease $tl) over unsaved work an earlier holder left in it; $saved. The slot is yours - keep working in it.")
+          } else {
+            [Console]::Error.WriteLine("agentq: NOTICE lease-takeover: this session re-leased $($n.repo)/$($n.slot) (lease $tl$(if ("$($n.byChat)") { ", chat $($n.byChat)" })) over unsaved work an earlier holder left in it; $saved. The chat holding lease $tl keeps working there. Any OTHER chat that was working in $($n.repo)/$($n.slot) must not write to it again$(if ($n.ref) { " - restore its work into a slot it holds: agentq recover -Repo $($n.repo) -Ref $($n.ref) -To <your slot> -Apply" }).")
+          }
+          continue
+        }
+      }
       $after = if ($liveQ) { " Your uncommitted work is STILL IN THAT TREE and the slot is QUARANTINED for you - no other lease will be handed it. Take it back AS IT IS from this session before you write to it again: agentq lease -Repo $($n.repo) -Slot $($n.slot) -Purpose '<why>'." } else { ' Do not write to that slot again.' }
-      [Console]::Error.WriteLine("agentq: NOTICE your lease $($n.leaseId) on $($n.repo)/$($n.slot) ('$($n.purpose)') ended at $($n.ts): $($n.event) - $($n.reason).$restore$after")
+      $lid = if ("$($n.event)" -eq 'lease-takeover') { '' } else { " $($n.leaseId)" }
+      $taker = if ("$($n.event)" -eq 'lease-takeover' -and $tl) { " (taken over by lease $tl)" } else { '' }
+      [Console]::Error.WriteLine("agentq: NOTICE your lease$lid on $($n.repo)/$($n.slot) ('$($n.purpose)') ended at $($n.ts): $($n.event) - $($n.reason)$taker.$restore$after")
     }
   } catch {}
 }
@@ -3031,7 +3050,7 @@ function Publish-SlotTakeover([string]$repoName, [string]$slot, [string]$ref, [s
   if (-not $sameChat -and ($holder -or $prevChats.Count)) {
     # The same notice channel a holder already reads (any agentq call prints its notices).
     $displaced = if ($prevChats.Count) { " (chats displaced: $(@($prevChats) -join ', '))" } elseif ($holder -ne "$Session") { '' } else { ' (displaced chat unknown)' }
-    Add-LeaseNotice ([ordered]@{ repo = $repoName; slot = $slot; leaseId = $leaseId; purpose = "slot taken over by $Session$(if ($current) { " (chat $current)" })"; branch = ''; session = $holder }) 'lease-takeover' "another chat/session leased $repoName/$slot while your unsaved work was still in it$displaced; it was backed up BEFORE the reset" $ref
+    Add-LeaseNotice ([ordered]@{ repo = $repoName; slot = $slot; leaseId = $leaseId; purpose = "slot taken over by $Session$(if ($current) { " (chat $current)" })"; branch = ''; session = $holder }) 'lease-takeover' "another chat/session leased $repoName/$slot while your unsaved work was still in it$displaced; it was backed up BEFORE the reset" $ref @{ byLease = $leaseId; byChat = "$current" }
   }
   $who = if ($holder) { " (last holder: $holder)" } else { '' }
   # TASK 2: the NEW holder's note is suppressed on the SAME per-CHAT condition as the notice. This is the

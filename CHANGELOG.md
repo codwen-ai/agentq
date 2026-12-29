@@ -6,6 +6,18 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A take-over notice no longer tells the slot's new holder that its own lease ended (2026-12-29, live on
+  agentq/task-1).**
+  - Symptom: right after `agentq lease` handed this session a slot it had held earlier, its next call printed
+    "NOTICE your lease 7ce804e7 ... ended: lease-takeover ... Do not write to that slot again". 7ce804e7 was the
+    lease it had just been given.
+  - Cause: `Publish-SlotTakeover` addresses the notice to the previous holder's SESSION, taken from the slot's
+    history, and stores the TAKER's lease id in it. The generic notice line read that id as "your lease".
+  - Fix: the notice also records `byLease` and `byChat`. Read by the taker's own session, it says "you
+    re-leased ..." to the chat that holds it. Any other chat of that session is told not to write there and how to
+    `recover` its work. A displaced holder in another session reads "your lease on ... (taken over by lease <id>)".
+  - Suite `takeover chat`: A6 and F2, both red on the previous agentq.
+
 - **`worktree migrate` no longer ends its pass on one odd orphan, and orphan removal gets past two file classes
   (2026-12-29, the hourly prune reactivated that morning).**
   - Symptoms:
