@@ -1814,7 +1814,7 @@ function Get-CloudGatePoolRows {
       elseif ($rec -and -not (P $rec 'ok' $false)) { "NO fresh count: $(P $rec 'error' ''); the cloud pool falls back to the local capacity" }
       elseif ($rec) { "the count is older than $($cg.maxAgeMin) min; the cloud pool falls back to the local capacity" }
       else { 'no count yet (the first cloud gate waiter reads it); the cloud pool falls back to the local capacity' }
-    [ordered]@{ resource = "verify:$($cg.repo)"; cloudCap = $(if ($null -ne $cc) { [math]::Max($lc, $cc) } else { $lc }); localCap = $lc; liveCount = $(if ($rec) { $rec.liveCount } else { $null }); members = @(if ($rec) { @(P $rec 'members' @()) }); ageSec = $(if ($null -ne $age) { [int]$age } else { $null }); fresh = ($null -ne $cc); source = $src; wrapper = $cg.wrapper }
+    [ordered]@{ resource = "verify:$($cg.repo)"; cloudCap = $(if ($null -ne $cc) { [math]::Max($lc, $cc) } else { $lc }); localCap = $lc; liveCount = $(if ($rec) { $rec.liveCount } else { $null }); members = @(if ($rec) { @(P $rec 'members' @()) }); ageSec = $(if ($null -ne $age) { [int]$age } else { $null }); fresh = ($null -ne $cc -and -not $lg); lastGood = [bool]$lg; source = $src; wrapper = $cg.wrapper }
   }
 }
 
