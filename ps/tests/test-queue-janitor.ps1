@@ -4,8 +4,14 @@
 # brivio-b2 dead in the middle of a job and MOVED 0f53bf onto brivio-b1, a member reserved for land gates, where it
 # died at checkout (exit 128). The rules are pure functions extracted from the real script (the house pattern).
 [CmdletBinding()]
-param([string]$Source = (Join-Path $PSScriptRoot '..\devcloud\queue-janitor.ps1'))
+param([string]$Source = '')
 $ErrorActionPreference = 'Stop'
+# Both layouts, as test-devcloud-autoscale.ps1: the repo keeps ps\tests + ps\devcloud; the installed tree flattens
+# both into bin\ beside the suite (install.ps1 maps tests\X and devcloud\X -> bin\X).
+if (-not $Source) {
+  $Source = Join-Path $PSScriptRoot 'queue-janitor.ps1'
+  if (-not (Test-Path -LiteralPath $Source)) { $Source = Join-Path (Split-Path -Parent $PSScriptRoot) 'devcloud\queue-janitor.ps1' }
+}
 $fail = 0
 function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
   if ($Ok) { Write-Host "PASS $Name" } else { $script:fail++; Write-Host "FAIL $Name  $Detail" }
