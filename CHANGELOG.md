@@ -20,7 +20,9 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     first gcloud-ssh rule (text only) did not see.
   - Fix: `Stop-ProcessTree` (`ps/bin/agentq-proctree-lib.ps1`) kills the PPID tree (start-time checked) plus every
     client of a console the tree owns, never the console hosts themselves, never the caller; run-build WEDGED-HARD,
-    `jobs kill`, run-all, reap-terminals, term-interrupt, nudge-parallel and five bounded-call timeouts use it.
+    `jobs kill`, run-all, reap-terminals, term-interrupt, nudge-parallel and five bounded-call timeouts use it
+    (2026-12-29: also the cloud-gate `-ListLive` probe's timeout, once the uncommitted edit left in `agentq.ps1` had
+    landed).
     The guard judges REAL invocations from the PowerShell AST (never a word inside a string): it blocks a
     Start-Process/Invoke-Item whose target is or resolves to a `.ps1`, and a gcloud ssh whose words carry an
     OpenSSH `-o` or no `--command` (the GUI putty.exe), also as a Start-Process array, through a variable, after
