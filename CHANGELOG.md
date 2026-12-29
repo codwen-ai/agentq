@@ -6,6 +6,43 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`agentq status` takes 8 s instead of 19-28 s (2026-12-29).** The "jobs finished recently" notice parsed every
+  job registry row (2,358 rows, 3 days of jobs: 8.5 s, ~12 s under load) to report the 22 written in its 45-minute
+  window. `Get-AllJobs -ModifiedSinceUtc` leaves the older files unparsed: a row that ended inside the window was
+  written inside it (every write is an atomic rename). Suite `jobs since`: 40 old rows are never parsed (40 of 40
+  were before), and the jobs inside the window are still reported.
+
+- **`gate input selection` was red on the 12-28 stack (2026-12-29).** `land changelog` and `queue janitor` joined
+  `gateSuites.agentq` without an entry in the suite-input map, so every land gate failed that suite. Declared:
+  `land changelog` on `ps/bin/**` (it drives the whole land path and its merge-driver config), `queue janitor` on
+  `ps/devcloud/queue-janitor.ps1`.
+
+- **An install of what just landed no longer re-runs the land's gate list (2026-12-29, ADR 0019 addendum).**
+  `install.ps1 -RepoSuites` reads the gate cache like `gate.ps1`: a fresh green record of this exact content that
+  covers the whole `gateSuites.<repo>` list is the install's gate (journaled as `gate-cache-hit`, `by = install`,
+  before the suites are skipped). It saves 15-60 min per install; `-Full` or `AGENTQ_GATE_NO_CACHE=1` runs them.
+  Suite `install` case 11.
+
+- **A job's log no longer loses stderr written after an error record (2026-12-29, inbox 906be763).**
+  - Symptom: "Cannot process the XML from the 'Error' stream of '...pwsh.exe': Data at the root level is invalid"
+    (or "hexadecimal value 0x1B") in place of real output in 8 job logs in 7 days; an `agentq unlease` run in a job
+    came back exit 3 with that line alone, so its refusal text was lost.
+  - Cause: `job-run.ps1` started a `-Command` job as `pwsh -EncodedCommand ... 2>&1`. A non-interactive pwsh with an
+    encoded command and a redirected stderr writes its error stream as CLIXML; the runner then parsed every later
+    stderr line as XML and dropped the plain ones (a `[Console]::Error` line, a native child's stderr, ANSI-coloured
+    errors).
+  - Fix: the runner passes `-OutputFormat Text`, as `run-all.ps1` already did. Suite `jobs`: an error record followed
+    by a plain and a native stderr line - both reach the log.
+
+- **The console-flash catcher names the top handle holders (2026-12-29, catcher v10).**
+  - Symptom: from 12-17 to 12-26 the machine sat at 16.8-17.1M handles (one process at Windows' 2^24 per-process
+    ceiling) while a pwsh died with `0xe0434352` every morning (15 popups 12-08..12-26, all between 07:19 and 13:25
+    - 2.5 to 8.5 h after the 04:50 `codai-stray-reaper` run, whose junction walk ticket R bounds); no record could
+    name the holder, and the resource sample record had no `ts`.
+  - Fix: the 120 s sample and every APPERROR record carry `top` - the three biggest handle holders, with the command
+    line (read from the kernel) of any holder of 1M+ - and the sample record has a `ts`. Suite
+    `console flash catcher`: order, the command line at 1M+, none below.
+
 - **`0xc0000142` at the source: agentq's tree kills no longer strand processes on a dead console; Start-Process of a
   `.ps1` (gcloud.ps1 opening in Notepad) and the remaining gcloud-ssh/PuTTY forms are blocked (2026-12-29, ADR 0040).**
   - Symptom: `Application Error (0xc0000142)` boxes all day long (222 on 12-28 by the System log's Application Popup
@@ -20,7 +57,9 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     first gcloud-ssh rule (text only) did not see.
   - Fix: `Stop-ProcessTree` (`ps/bin/agentq-proctree-lib.ps1`) kills the PPID tree (start-time checked) plus every
     client of a console the tree owns, never the console hosts themselves, never the caller; run-build WEDGED-HARD,
-    `jobs kill`, run-all, reap-terminals, term-interrupt, nudge-parallel and five bounded-call timeouts use it.
+    `jobs kill`, run-all, reap-terminals, term-interrupt, nudge-parallel and five bounded-call timeouts use it
+    (2026-12-29: also the cloud-gate `-ListLive` probe's timeout, once the uncommitted edit left in `agentq.ps1` had
+    landed).
     The guard judges REAL invocations from the PowerShell AST (never a word inside a string): it blocks a
     Start-Process/Invoke-Item whose target is or resolves to a `.ps1`, and a gcloud ssh whose words carry an
     OpenSSH `-o` or no `--command` (the GUI putty.exe), also as a Start-Process array, through a variable, after
@@ -53,6 +92,67 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     such client once as `DEADCONSOLE` with its parent chain, and its APPERROR candidates carry console-host
     liveness. Suites: `task actions hidden` (launcher behaviour), `guard` (7 cases + a mutation),
     `console flash catcher` (a dead-console probe against a host it kills itself).
+
+- **A failed `-ListLive` keeps a cloud gate pool at its last good count (2026-12-28, ticket 60, coordinator
+  2b67e1b5).**
+  - Symptom: one probe that timed out on a loaded machine dropped `verify:<repo>`'s cloud pool to the sticky
+    capacity at once, so every cloud gate ran one at a time while the members idled (codai's `landGateCloud`
+    timeoutSec was raised live from 90 to 300 s on 12-28 07:18Z for exactly this).
+  - Fix: `Update-CloudLive` keeps `lastGood` {at, liveCount, members}. `Get-CloudGateLastGood` uses it while it is at
+    most `maxAgeMin` old, counted only over the members it named that are still in `cloudRegistry` and not parked by
+    the cloud-down breaker, and never above that count. Anything else is the old fail-closed path. The cap path
+    (`live`, `lastGood`, `sticky`) is journaled on `cloud-live` when it changes, and `status` shows it. The
+    `verify cloud pool` suite pins it (B7, B7b).
+  - Follow-up (2026-12-29): the `status -Json` row no longer calls a last good count `fresh`; it says
+    `lastGood = true, fresh = false` (B6 and B7 assert both ways). The same line had been applied by hand, uncommitted,
+    to the shared clone, where it read `$lg` before commit 60 defined it: under `Set-StrictMode -Version 3` that read
+    throws, so `status` from that checkout failed and suites run there went red.
+
+- **The queue janitor no longer drains a member that is running a job, and never touches a reserved member
+  (2026-12-28, ticket 73(f), coordinators 2b67e1b5 + 1eb71492).**
+  - Symptom: at 17:46:20Z it moved 0f53bf from ws-brivio-b2 (mid-job) onto ws-brivio-b1, which runs land gates only;
+    b1 claimed it and it died at checkout (exit 128).
+  - Cause: liveness was the shared heartbeat alone, which the runner does not refresh during a job, so a member
+    running a job longer than `AliveWithinMin` (10) with jobs queued behind it read as dead. The janitor had no
+    notion of a reserved member.
+  - Fix: a member is alive with a fresh heartbeat OR a live `ws/<name>/busy` marker (read only for a stale
+    heartbeat). Config `cloudJanitorSkip` (shipped `["brivio-b1"]`; a name or a stem) lists members that are never
+    drained and never filled; it is read from the installed config and from the clone the task runs the script from.
+    New suite `queue janitor` (pure rules extracted by AST, wiring pins, mutation-checked), in `gateSuites.agentq`.
+
+- **A heal reset re-checks the workspace right before it fires (2026-12-28, ticket 73(a), coordinator 2b67e1b5).**
+  - Symptom: a reset decided on evidence up to a backoff old landed 0.5 s after a live runner claimed the next job
+    (ws-brivio-b2 17:47:27Z, 883212) or 22 s before a recovering runner claimed (ws-brivio 17:11Z, 1d866f).
+  - Fix: a due RESET first pauses `cloudHealSettleSec` (default 30 s, the idle runner's heartbeat cadence), then
+    re-reads the heartbeat, the busy marker and the job's own claim. A heartbeat newer than the decision's, a live
+    busy marker or the claim abandons the reset (`cloud-heal-skipped`, reason `recheck: ...`). The pure
+    `Get-CloudHealRecheck` is pinned by the `cloud heal` suite. A resume of a SUSPENDED VM is not re-checked.
+
+- **A client heal no longer resets a RUNNING brivio workspace: config `cloudHealNoReset` (2026-12-28, interim for
+  ticket 73, coordinator 2b67e1b5).**
+  - Symptom: two heal resets in 40 min each killed a job claimed seconds earlier (ws-brivio 17:11Z, 1d866f;
+    ws-brivio-b2 17:47:27Z, 883212, two s after 7c9afe ended).
+  - Cause: between two jobs the shared heartbeat is as old as the previous claim and the busy marker is gone, so a
+    waiting client reads 'stale and idle' and resets the VM under the job claimed next. `agentq run -Where cloud`
+    cannot pass `-NoHeal`, and no config switch existed.
+  - Fix: `agentq-cloud.ps1` reads `cloudHealNoReset` (a workspace name, or a stem that covers its `-bN` members;
+    shipped `["brivio"]`). A due heal on a RUNNING listed workspace is journaled once as `cloud-heal-skipped`
+    (reason `config cloudHealNoReset`) and the client keeps waiting; a SUSPENDED one is still resumed, since it runs
+    no job. The `cloud heal` suite pins the matching and the op choice (`Get-CloudHealAction`).
+
+- **A coordinator-designated P1 lease no longer waits behind the load hold's per-process clocks: one ordered admission
+  line per repo (2026-12-28, ticket A, ADR 0038; filed by AGENTQ r3 at 1eb71492's request).**
+  - Symptom: brivio's P1 (OS-CORE) was held by load from 07:22:44Z to 07:51:16Z (28.5 min, against maxHoldMin 20), with 5
+    brivio leases waiting at once. `agentq bump` covers queue tickets, not leases.
+  - Cause: each load-held task-lease waiter polled on its OWN clock: no order held among waiters, nothing could put a P1
+    first, and a retry after a `-MaxMin` bound started a fresh maxHoldMin, because the clock lived in the process.
+  - Fix: one record per (repo, session) in `<AGENTQ_HOME>\admission\<repo>\`, ranked by `lease -Class` (p1, high,
+    normal, low) and then by first hold. Only the HEAD is admitted by the override, on the LINE's clock (its oldest first
+    hold): a p1 goes first without bypassing the load guard, and no head waits longer than its own clock would have made
+    it. A head that died or stopped polling (3 polls) is skipped; a record outlives its process by maxHoldMin, so a retry
+    keeps its first hold. `-Class p1|high` needs `-Reason`, is journaled (`admission-class`) and budgeted like `bump`.
+    `status` prints `== ADMISSION LINE`. An unreadable line falls back to the per-process clock and journals
+    `lineError`.
 
 - **An agentq install no longer overwrites the Stop-hook files codai owns: one writer per installed file (2026-12-27,
   P0, coordinator 56d6cfca + WS10 95ea3469, ADR 0036).**
@@ -824,6 +924,16 @@ scripts/ci/cloud-gate-verdict.mjs verify --tree {tree}`), run in the land slot, 
   historical lines were repaired. Suite `journal ts` pins the reader guard, the writer guard and the rename.
 
 ### Added
+
+- **The in-lock cloud-gate wrapper can run without the `verify:<repo>` hop (2026-12-28, ADR 0038 W1, AGENTQ-PERF
+  7dde91d2, reviewed by AGENTQ r3).** `landGateDirect.<repo>` (default off; `AGENTQ_NO_GATE_DIRECT=1` turns it off for
+  one call): an in-lock gate that IS the repo's `landGateCloud` wrapper, placed local, runs `run-build.ps1` directly
+  instead of through `agentq run -Resource verify:<repo>` (a pwsh start, a script load, placement and a queue wait
+  inside the cap-1 land lock; p50 31 + 16 s on codai). The holder re-declares the gate while it runs, so the stall
+  reaper still sees it. Every other gate keeps the hop; journal `land-gate-direct` / `-done` / `-skipped`.
+  - Review follow-up (2026-12-29): the direct gate runs in its own kill-on-close job object (`New-AgentqJob`, weight 9),
+    as the hop's `agentq run` did, so a detached leftover of the gate dies when it ends; `land-gate-direct-done`
+    carries `jobProcs` and `jobCpuSec`. `land gate attest` W1d pins it.
 
 - **A pre-commit step deferred to the land gate is journalled with the sha it rode in (2026-12-25, F2-agentq,
   coordinator ba444d3f, ADR 0024).** Agent processes on the fleet's Windows host cannot load prettier or start pnpm

@@ -380,7 +380,7 @@ $cwd = Join-Path $tmp 'work'; New-Item -ItemType Directory -Force $cwd | Out-Nul
 $release = Join-Path $tmp 'unit-ok.release'
 $hold = '$t = [Diagnostics.Stopwatch]::StartNew(); while (-not (Test-Path -LiteralPath ''' + ($release -replace "'", "''") + ''') -and $t.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }'
 $sw0 = [Diagnostics.Stopwatch]::StartNew()
-$o = (& pwsh -NoProfile -File $start -Label 'unit ok' -Command ('"hello from job"; $in = [Console]::In.ReadLine(); "stdin-null=$($null -eq $in)"; ' + $hold + '; Write-Error "to stderr" -ErrorAction Continue; exit 0') -Cwd $cwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+$o = (& pwsh -NoProfile -File $start -Label 'unit ok' -Command ('"hello from job"; $in = [Console]::In.ReadLine(); "stdin-null=$($null -eq $in)"; ' + $hold + '; Write-Error "to stderr" -ErrorAction Continue; [Console]::Error.WriteLine("plain stderr after an error record"); cmd /c "echo native stderr after an error record 1>&2"; exit 0') -Cwd $cwd -ExpectedMin 1 -Json) | ConvertFrom-Json
 $launchSec = $sw0.Elapsed.TotalSeconds
 $jf = Join-Path $env:AGENTQ_HOME "jobs\$($o.id).json"
 Check 'job-start writes the registry json' (Test-Path $jf)
@@ -398,6 +398,10 @@ $reg = Get-Content $jf -Raw | ConvertFrom-Json
 Check 'runner records state done, exitCode 0, endedAt' ($reg.state -eq 'done' -and $reg.exitCode -eq 0 -and $reg.endedAt) (($reg | ConvertTo-Json -Compress))
 $logText = Get-Content $reg.log -Raw
 Check 'log has stdout + stderr + EXIT=0 + DONE' ($logText -match 'hello from job' -and $logText -match 'to stderr' -and $logText -match '(?m)^EXIT=0' -and $logText -match '(?m)^DONE')
+# 2026-12-29 (inbox 906be763): the error record above made the job's stderr CLIXML, and the runner then dropped every
+# plain stderr line after it as "Cannot process the XML from the 'Error' stream" - an agentq refusal printed that way
+# reached the job log as that line alone.
+Check 'log keeps plain and native stderr written after an error record (no CLIXML loss)' ($logText -match 'plain stderr after an error record' -and $logText -match 'native stderr after an error record' -and $logText -notmatch 'Cannot process the XML') $logText
 Check 'job command gets an empty stdin (a prompt reads EOF, never blocks)' ($logText -match 'stdin-null=True')
 $lst = (& pwsh -NoProfile -File $jobs list -Json) | ConvertFrom-Json
 Check 'jobs list shows done' (@($lst | Where-Object { $_.id -eq $o.id -and $_.state -eq 'done' }).Count -eq 1)

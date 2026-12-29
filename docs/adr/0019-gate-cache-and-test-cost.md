@@ -240,3 +240,13 @@ nothing and treating a README change as a lookup.
    run the branch's own `gate.ps1`. Measured: in the follow-up commit.
 3. `ps/install.ps1`: last-green MATCH, so the suites are not run again. Then `-Check`, `agentq doctor` and the
    live smoke.
+
+## Addendum (2026-12-29): an install of what landed reads the land's verdict
+
+`install.ps1 -RepoSuites` now reads the gate cache exactly as `gate.ps1` does, and never records. When the checkout
+is clean and a fresh green record of its fingerprint covers the WHOLE `gateSuites.<repo>` list, that record is the
+install's gate: the hit is journaled (`gate-cache-hit`, `by = install`) before the suites are skipped, and an
+unjournaled hit is not used. Why: the usual install is of the tree a land has just verified, so running the same list
+on the same bytes again cost 15-60 min per install. A full-list install without `-RepoSuites` still needs last-green
+(the gate list is narrower than every suite), and `-Full` or `AGENTQ_GATE_NO_CACHE=1` runs the suites. Suite
+`install` case 11 pins it: no record, a partial record and modified content are no verdict, the whole list is.

@@ -169,6 +169,18 @@ try {
 } finally { $me.PriorityClass = $was; Pop-Location }
 $pHook = if (Test-Path $hookPrio) { Get-Content $hookPrio -Raw } else { '' }
 Check 'agentq commit (holding commit:<repo>) runs its hook at Normal, even from a BelowNormal caller' ($cRc -eq 0 -and $pHook -eq 'Normal') "exit=$cRc hook class '$pHook'"
+# 7d (52, 2026-12-28, coordinator 2b67e1b5): a run holding deploy:* - a prod deploy or rollback - runs Normal too, and so do
+#     its children. FLEET's L2 tag step hung 7+ min: `agentq run -Resource deploy:codai1-pool` dropped deploy-clean -Inner
+#     and its `lease -Role release -Exclusive` to BelowNormal. The probe is the run's child, like -Inner.
+Remove-Item $prF -ErrorAction SilentlyContinue
+Push-Location $rp
+try {
+  $me.PriorityClass = 'BelowNormal'
+  & pwsh -NoProfile -File $aqRun run -Resource 'deploy:prod' -Purpose 'prio deploy' -- pwsh -NoProfile -Command $probe *> $null
+  $dRc = $LASTEXITCODE
+} finally { $me.PriorityClass = $was; Pop-Location }
+$pDeploy = if (Test-Path $prF) { Get-Content $prF -Raw } else { '' }
+Check 'agentq run holding deploy:* runs its command at Normal, even from a BelowNormal caller' ($dRc -eq 0 -and $pDeploy -eq 'Normal') "exit=$dRc got '$pDeploy'"
 Remove-Item Env:AGENTQ_HOME, Env:AGENTQ_CONFIG -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $tmpA -ErrorAction SilentlyContinue
 

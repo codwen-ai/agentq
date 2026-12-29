@@ -1,6 +1,7 @@
 # ADR 0003 W1-3: lease activity beyond the slot (live tickets, running jobs, session/-LeaseId calls)
-# and lease-loss notices to the owning session; slot prep, including hollow pnpm slots (ADR 0027: node_modules
-# cloned from a donor slot, prep pinned to this machine, never a silent ready). Isolated in %TEMP%.
+# and lease-loss notices to the owning session; slot prep, including an environment-blocked prep (exit 3 = usable,
+# ADR 0027 amendment F2) and hollow pnpm slots (ADR 0027: node_modules cloned from a donor slot, prep pinned to this
+# machine, never a silent ready). Isolated in %TEMP%.
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'))
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
@@ -91,6 +92,37 @@ try {
   $o = AQ status
   Check '6 status lists the loss' ($o -match 'LEASES LOST') $o
 
+  # 6b (52, 2026-12-28): `agentq run` asks only "who holds MY slot" (the slot-writer check, the cwd heartbeat), so it reads
+  #     only that slot's lease. A repo-wide read judges every lease and runs Test-SlotHasWork (git rev-parse + status +
+  #     for-each-ref --contains) on each stale one - a census every run and commit paid (GIT_TRACE2 12-28: one lease read =
+  #     8-9 git processes, 9-12 s, x10 at BelowNormal). GIT_TRACE2_EVENT records every git process of the call.
+  $cfgKeep = Get-Content $cfg -Raw
+  $c6 = $cfgKeep | ConvertFrom-Json; $c6 | Add-Member leaseIdleMin 1 -Force; $c6 | Add-Member leaseMaxIdleMin 360 -Force
+  $c6 | ConvertTo-Json -Depth 5 | Set-Content $cfg
+  try {
+    $env:AGENTQ_SESSION = 'census-other'
+    $o = AQ lease -Purpose 'census other' -Json; $lo = ($o -split "`n" | Where-Object { $_ -match '^\{.*leaseId' } | Select-Object -Last 1) | ConvertFrom-Json
+    [IO.File]::WriteAllText((Join-Path $lo.path 'wip.txt'), "unsaved`n")
+    Age (Join-Path $env:AGENTQ_HOME "leases\repo\$($lo.slot).json") 3
+    $env:AGENTQ_SESSION = 'census-me'
+    $o = AQ lease -Purpose 'census me' -Json; $lm = ($o -split "`n" | Where-Object { $_ -match '^\{.*leaseId' } | Select-Object -Last 1) | ConvertFrom-Json
+    $tag = "$(Split-Path $tmp -Leaf)/wt/repo/$($lo.slot)"
+    function TraceHits([string]$file) { if (-not (Test-Path -LiteralPath $file)) { return 0 }; $t = ([IO.File]::ReadAllText($file) -replace '\\\\', '/'); [regex]::Matches($t, "(?i)$([regex]::Escape($tag))(?![\w-])").Count }
+    # control: a repo-wide read (status) DOES look into the other, stale and dirty slot - else the check below proves nothing
+    $trC = Join-Path $tmp 'census-control.trace'; $env:GIT_TRACE2_EVENT = $trC
+    try { $null = AQ status -Json } finally { Remove-Item Env:GIT_TRACE2_EVENT -ErrorAction SilentlyContinue }
+    $trR = Join-Path $tmp 'census-run.trace'
+    Push-Location $lm.path
+    $env:GIT_TRACE2_EVENT = $trR
+    try { $null = AQ run -Resource install -Purpose 'census probe' -MinFreeGB 0 '--' pwsh -NoProfile -Command 'exit 0'; $rcR = $script:code } finally { Remove-Item Env:GIT_TRACE2_EVENT -ErrorAction SilentlyContinue; Pop-Location }
+    Check '6b control: a repo-wide lease read runs git in the other (stale, dirty) slot' ((TraceHits $trC) -gt 0) "hits=$(TraceHits $trC) tag=$tag"
+    Check '6b agentq run from my slot runs NO git in the other slot (no lease census)' ($rcR -eq 0 -and (TraceHits $trR) -eq 0) "rc=$rcR hits=$(TraceHits $trR)"
+    $null = AQ unlease -Repo $lm.path -LeaseId $lm.leaseId
+    $env:AGENTQ_SESSION = 'census-other'
+    Remove-Item -LiteralPath (Join-Path $lo.path 'wip.txt') -ErrorAction SilentlyContinue
+    $null = AQ unlease -Repo $lo.path -LeaseId $lo.leaseId
+  } finally { [IO.File]::WriteAllText($cfg, $cfgKeep) }
+
   # 7 slot prep: repo hook scripts/slot-prep.ps1 runs on lease; result in .agentq-prep.json
   [IO.Directory]::CreateDirectory("$repo\scripts") | Out-Null
   [IO.File]::WriteAllText("$repo\scripts\slot-prep.ps1", 'param($Worktree, $Main) [IO.File]::WriteAllText((Join-Path $Worktree "prepped.txt"), $Main); exit 0')
@@ -109,6 +141,21 @@ try {
   Check '8 lease granted despite prep failure' ($code -eq 0 -and $lc.leaseId) $o
   Check '8 warning printed' ($o -match 'not ready') $o
   Check '8 journal slot-prep-failed' ((Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -Raw) -match 'slot-prep-failed')
+  # 8b (F2, 2026-12-28) a prep that answers 3 = its node steps could not RUN in this process (os error 448, an agent's
+  # restricted token): the slot is usable - its hooks defer the blocked steps and its land gates in the cloud - so it is
+  # NOT marked not ready, and the journal says env-blocked, never failed (12-27: every fresh codai slot read "not ready").
+  $null = AQ unlease -Repo $lc.path -LeaseId $lc.leaseId
+  [IO.File]::WriteAllText("$repo\scripts\slot-prep.ps1", 'param($Worktree, $Main) "slot-prep: pnpm cannot start in this process (os error 448)"; exit 3')
+  git -C $repo add -A; git -C $repo commit -qm prep3; git -C $repo push -q origin main 2>$null
+  $jf = Join-Path $env:AGENTQ_HOME 'journal.jsonl'
+  $failsBefore = @(Select-String -LiteralPath $jf -Pattern '"event":"slot-prep-failed"').Count
+  $o = AQ lease -Purpose 'prep env-blocked' -Json; $l8b = ($o -split "`n" | Where-Object { $_ -match '^\{.*leaseId' } | Select-Object -Last 1) | ConvertFrom-Json
+  $ps = Get-Content (Join-Path $env:AGENTQ_HOME "prep\repo--$($l8b.slot).json") -Raw | ConvertFrom-Json
+  Check '8b lease granted' ($code -eq 0 -and $l8b.leaseId) $o
+  Check '8b env-blocked prep -> ready, the record says env-blocked' ($ps.ready -and $ps.envBlocked -and ($ps.steps -join ' ') -match 'slot-prep.ps1 rc=3') ($ps | ConvertTo-Json)
+  Check '8b prints usable (env-blocked), never not ready' ($o -match 'usable \(env-blocked' -and $o -notmatch 'not ready') $o
+  Check '8b journal slot-prep-env-blocked, no new slot-prep-failed' ((Get-Content $jf -Raw) -match '"event":"slot-prep-env-blocked"' -and @(Select-String -LiteralPath $jf -Pattern '"event":"slot-prep-failed"').Count -eq $failsBefore)
+  $lc = $l8b
   # 9 stale index.lock in a reused slot is removed and the lease succeeds
   $null = AQ unlease -Repo $lc.path -LeaseId $lc.leaseId
   $gd = ((Get-Content (Join-Path $lc.path '.git') -Raw) -replace '^gitdir:\s*', '').Trim()
@@ -180,6 +227,17 @@ try {
   Check '11 no donor -> no node_modules, not ready, says why' (-not (Test-Path -LiteralPath (Join-Path $hp 'node_modules')) -and -not $ps.ready -and ($ps.steps -join ' ') -match 'no node_modules' -and $o -match 'not ready') ($ps | ConvertTo-Json)
   Check '11 journal slot-prep-failed names the missing node_modules' ((Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -Raw) -match 'slot-prep-failed[^\n]*no node_modules|no node_modules[^\n]*slot-prep-failed')
   $null = AQ unlease -Repo $hp -LeaseId $lh2.leaseId
+  # 11b (F2) an env-blocked prep never makes a HOLLOW slot usable: no node_modules is never ready (ADR 0027), whatever the
+  # prep answered - a hollow slot cannot even run the hooks' own environment probe (WS7, 12-27: its prettier ratchet read
+  # 'missing', not 'env-blocked', and the push was refused).
+  [IO.File]::WriteAllText("$repo\scripts\slot-prep.ps1", 'param($Worktree, $Main) "slot-prep: pnpm cannot start in this process (os error 448)"; exit 3')
+  git -C $repo add -A; git -C $repo commit -qm 'prep env-blocked (hollow)'; git -C $repo push -q origin main 2>$null
+  $o = AQ lease -Slot $lh.slot -Purpose 'hollow, env-blocked' -Json; $lh2b = ($o -split "`n" | Where-Object { $_ -match '^\{.*leaseId' } | Select-Object -Last 1) | ConvertFrom-Json
+  $ps = Get-Content (Join-Path $env:AGENTQ_HOME "prep\repo--$($lh2b.slot).json") -Raw | ConvertFrom-Json
+  Check '11b env-blocked prep in a hollow slot -> still not ready, never usable' (-not (Test-Path -LiteralPath (Join-Path $hp 'node_modules')) -and -not $ps.ready -and ($ps.steps -join ' ') -match 'no node_modules' -and $o -match 'not ready' -and $o -notmatch 'usable \(env-blocked') ($ps | ConvertTo-Json)
+  $null = AQ unlease -Repo $hp -LeaseId $lh2b.leaseId
+  [IO.File]::WriteAllText("$repo\scripts\slot-prep.ps1", 'param($Worktree, $Main) [IO.File]::WriteAllText((Join-Path $env:AGENTQ_HOME "prep-where.txt"), "where=$env:AGENTQ_WHERE"); exit 0')
+  git -C $repo add -A; git -C $repo commit -qm 'prep exit 0 again'; git -C $repo push -q origin main 2>$null
   # 12 a donor whose install is INCOMPLETE (its current lockfile lacks an importer) is not a donor
   git -C $dn checkout -q -- pnpm-lock.yaml
   [IO.File]::WriteAllText((Join-Path $dn 'node_modules\.pnpm\lock.yaml'), "lockfileVersion: '9.0'`nimporters:`n  .: {}`n")

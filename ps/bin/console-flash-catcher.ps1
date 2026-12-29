@@ -79,6 +79,11 @@
 # dead-console check runs within 10 s, and DEADCONSOLE says hostOwner/hostOwnerCmd/hostGoneAt/vanishedWithHost -
 # whose console died, when, and in which kill. APPERROR candidates carry hostState/pHostState (none/live/dead/
 # unconnected - the blocked child of a failed console connect is 'unconnected').
+# v10 (2026-12-29): the 120 s sample and every APPERROR record name the TOP HANDLE HOLDERS (pid, name, handles; the
+# command line, read from the kernel, for a holder of 1M+). From 12-17 to 12-26 the machine sat at 16.8-17.1M handles -
+# one process at Windows' 2^24 per-process ceiling - while a pwsh died with 0xe0434352 every morning, and no record
+# could name the holder. It was the 04:50 stray reaper walking pnpm junctions (ticket R: 4-5 M handles by 11:27Z on
+# 12-28, found by sampling it by hand); the next such leak names itself here.
 param(
     [int]$PollSec = 2,
     [int]$SweepSec = 1,
@@ -311,6 +316,19 @@ function W([string]$s) {
 }
 function J($o) { W ($o | ConvertTo-Json -Compress -Depth 6) }
 function Test-AppErrorTitle([string]$t) { return ($t -match ' - (Application|System) Error\s*$') }
+# v10: the $N processes holding the most handles, biggest first. $rows carry pid/name/handles; the command line is
+# read from the kernel (no CIM) only for a holder of $CmdMin or more - the one a leak hunt needs to name.
+function Get-TopHandleHolders($rows, [int]$N = 3, [long]$CmdMin = 1000000) {
+    @($rows | Sort-Object { [long]$_.handles } -Descending | Select-Object -First $N | ForEach-Object {
+        $o = [ordered]@{ pid = [int]$_.pid; name = "$($_.name)"; handles = [long]$_.handles }
+        if ($o.handles -ge $CmdMin) {
+            $c = ''; try { $c = "$([FlashCatcher]::CmdLine($o.pid))" } catch { }
+            if ($c.Length -gt 300) { $c = $c.Substring(0, 300) }
+            $o.cmd = $c
+        }
+        $o
+    })
+}
 
 $consoleNames = 'pwsh.exe','powershell.exe','cmd.exe','node.exe','conhost.exe','OpenConsole.exe','WindowsTerminal.exe','wscript.exe','cscript.exe','python.exe','pythonw.exe','python3.exe','py.exe','git.exe','bash.exe','wsl.exe','WerFault.exe'
 $hosts = 'WindowsTerminal.exe','OpenConsole.exe','conhost.exe'
@@ -410,7 +428,7 @@ $script:lastRes = $null
 $lastSample = (Get-Date)
 
 [FlashCatcher]::Install() | Out-Null
-J ([ordered]@{ ts=(Get-Date -Format o); kind='start'; ver=9; pid=$PID; pollSec=$PollSec; sweepSec=$SweepSec; nearSec=$NearSec; hide=$(if ($NoHide) { 'off' } elseif (Test-Path $pausePath) { 'paused' } else { 'on' }) })
+J ([ordered]@{ ts=(Get-Date -Format o); kind='start'; ver=10; pid=$PID; pollSec=$PollSec; sweepSec=$SweepSec; nearSec=$NearSec; hide=$(if ($NoHide) { 'off' } elseif (Test-Path $pausePath) { 'paused' } else { 'on' }) })
 
 # Heartbeat: the ensure script (scheduled every 15 min) decides on THIS file's freshness instead of
 # scanning process command lines - a scan cannot tell this script from its own ensure/job wrappers,
@@ -492,10 +510,12 @@ function Invoke-FlashBatch($items) {
             $acted = 'kept-visible'
             $exe = ''
             if ($w.title -match '^(.+?\.exe) - (Application|System) Error') { $exe = $Matches[1] }
-            $cands = @(); $recent = @()
+            $cands = @(); $recent = @(); $topNow = @()
             try {
                 $map = @{}
                 foreach ($p in (Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) { $map[[int]$p.ProcessId] = $p }
+                # v10: who holds the most handles right now (the crashed process is still alive behind its dialog)
+                try { $topNow = @(Get-TopHandleHolders @($map.Values | ForEach-Object { [pscustomobject]@{ pid = $_.ProcessId; name = $_.Name; handles = $_.HandleCount } })) } catch { }
                 $chainOf = {
                     param([int]$x)
                     $o = @()
@@ -549,7 +569,7 @@ function Invoke-FlashBatch($items) {
             } catch { }
             $consoles = -1
             try { $consoles = [FlashCatcher]::CountConsoles() } catch { }
-            J ([ordered]@{ ts=(Get-Date -Format o); kind='APPERROR'; hwnd=$w.hwnd; pid=$w.pid; title=$w.title; exe=$exe; acted=$acted; consoles=$consoles; cands=@($cands); recent=@($recent); res=$script:lastRes })
+            J ([ordered]@{ ts=(Get-Date -Format o); kind='APPERROR'; hwnd=$w.hwnd; pid=$w.pid; title=$w.title; exe=$exe; acted=$acted; consoles=$consoles; cands=@($cands); recent=@($recent); top=@($topNow); res=$script:lastRes })
             continue
         }
         if (-not $fast) {
@@ -749,8 +769,10 @@ try {
                 # v8: the desktop heap's REAL use and the dead-console count (see header)
                 $dh = @(-1, 0); try { $dh = [FlashCatcher]::DesktopHeap() } catch { }
                 $dead = @(); try { $dead = @([FlashCatcher]::DeadConsoles($deadConNames, $deadMinAgeSec)) } catch { }
-                $script:lastRes = [ordered]@{ ts = (Get-Date -Format o); procs = $procs.Count; threads = $threads; handles = $handles; user = $so[0]; gdi = $so[1]; inaccessible = ($procs.Count - $so[2]); deskKB = $dh[0]; heapKB = $dh[1]; deadCon = $dead.Count }
-                J ([ordered]@{ kind='sample'; procs=$script:lastRes.procs; threads=$script:lastRes.threads; handles=$script:lastRes.handles; user=$script:lastRes.user; gdi=$script:lastRes.gdi; deskKB=$dh[0]; heapKB=$dh[1]; deadCon=$dead.Count })
+                # v10: the top handle holders, from the same Get-Process snapshot
+                $top = @(); try { $top = @(Get-TopHandleHolders @($procs | ForEach-Object { [pscustomobject]@{ pid = $_.Id; name = $_.ProcessName; handles = $_.Handles } })) } catch { }
+                $script:lastRes = [ordered]@{ ts = (Get-Date -Format o); procs = $procs.Count; threads = $threads; handles = $handles; user = $so[0]; gdi = $so[1]; inaccessible = ($procs.Count - $so[2]); deskKB = $dh[0]; heapKB = $dh[1]; deadCon = $dead.Count; top = $top }
+                J ([ordered]@{ ts=$script:lastRes.ts; kind='sample'; procs=$script:lastRes.procs; threads=$script:lastRes.threads; handles=$script:lastRes.handles; user=$script:lastRes.user; gdi=$script:lastRes.gdi; deskKB=$dh[0]; heapKB=$dh[1]; deadCon=$dead.Count; top=$top })
                 if ($dead.Count -gt 0) { Write-DeadConsoles $dead }
             } catch { }
         }

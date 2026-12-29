@@ -217,6 +217,9 @@ $To = $null; $Apply = $false; $WholeTree = $false
 $Lift = $false
 # v3 (devcloud F1): lanes, priority, overrides, watchdog, metrics.
 $Lane = $null; $Priority = 0; $By = 0; $Minutes = 30; $TimeoutGiven = $false
+# ticket A (ADR 0038): `lease -Class p1|high|normal|low` = the waiter's rank in the admission line while the machine
+# is saturated (p1/high need -Reason; journaled, budgeted like bump). Empty = normal.
+$LeaseClass = $null
 # perf (agentq-perf.ps1): the report's own flags. Every one MUST be initialised here - Show-Perf reads
 # them all and Set-StrictMode turns an unset-variable read into a throw (the 2026-11-21 `$script:MmFloors`
 # class, which took down every `agentq run`). `-Top` is ALSO a knob of the `timings` module, so its parse
@@ -353,6 +356,7 @@ while ($i -lt $argv.Count) {
     'also' { $Also = @((& $next) -split ',' | Where-Object { $_ }) }
     'lane' { $Lane = (& $next).ToLowerInvariant() }
     'priority' { $Priority = [int](& $next) }
+    'class' { $LeaseClass = "$(& $next)".Trim().ToLowerInvariant() }
     'by' { $By = [int](& $next) }
     'minutes' { $Minutes = [int](& $next) }
     'where' { $Where = (& $next).ToLowerInvariant() }
@@ -1502,22 +1506,138 @@ function Get-AdmissionLoad([switch]$NoSample) {
   $v
 }
 # Called each time a waiter is held back by load. Journals the hold once and returns $true when the
-# waiter has been held long enough to be admitted anyway.
-function Test-AdmissionOverride([string]$res, [string]$purpose, $load) {
+# waiter has been held long enough to be admitted anyway. $extra adds fields to both journal lines (the
+# admission line's fallback names its error there).
+function Test-AdmissionOverride([string]$res, [string]$purpose, $load, [hashtable]$extra = @{}) {
   if ($script:LoadOverride) { return $true }
   if (-not $script:LoadHoldSince) {
     $script:LoadHoldSince = Now
-    Write-Journal @{ event = 'admission-hold'; resource = $res; purpose = $purpose; probeMs = $load.median; thresholdMs = $load.thresholdMs; reason = "machine saturated: start probe median $($load.median) ms > $($load.thresholdMs) ms" }
+    $j = @{ event = 'admission-hold'; resource = $res; purpose = $purpose; probeMs = $load.median; thresholdMs = $load.thresholdMs; reason = "machine saturated: start probe median $($load.median) ms > $($load.thresholdMs) ms" }
+    foreach ($k in $extra.Keys) { $j[$k] = $extra[$k] }
+    Write-Journal $j
   }
   $max = [double](Get-AdmissionConfig).maxHoldMin
   if (((Now) - $script:LoadHoldSince).TotalMinutes -ge $max) {
     $script:LoadOverride = $true
-    Write-Journal @{ event = 'admission-override'; resource = $res; purpose = $purpose; probeMs = $load.median; thresholdMs = $load.thresholdMs; reason = "held $max min by load; admitted anyway" }
+    $j = @{ event = 'admission-override'; resource = $res; purpose = $purpose; probeMs = $load.median; thresholdMs = $load.thresholdMs; reason = "held $max min by load; admitted anyway" }
+    foreach ($k in $extra.Keys) { $j[$k] = $extra[$k] }
+    Write-Journal $j
     return $true
   }
   $false
 }
 function Get-LoadWaitSec { if ($script:LoadHoldSince) { [int][math]::Round(((Now) - $script:LoadHoldSince).TotalSeconds) } else { 0 } }
+# ---- the admission LINE (ticket A, ADR 0038; AGENTQ r3 OK 2026-12-28) -----------------------------------------------
+# A load-held task-lease waiter polled on its OWN clock: no order held among waiters, and a retry after -MaxMin started a
+# fresh maxHoldMin (brivio's P1 OS-CORE was held 28.5 min on 2026-12-28 with 5 brivio leases waiting). Each waiter now
+# keeps ONE record per (repo, session) in <Root>\admission\<repo>\: {session, purpose, class, reason, firstHold, seen,
+# pid, procStart}. The line is ranked by class (p1, high, normal, low), then firstHold. Only its HEAD may be admitted
+# by the override, and the clock is the LINE's - its oldest firstHold - so a p1 goes first without bypassing the load
+# guard, and a head is never admitted later than its own clock would have admitted it.
+# - A head whose process died, or that stopped polling (seen older than 3 polls: a hung or suspended process), is not
+#   eligible. A record is kept until maxHoldMin after its last poll (at least 1 min), so a retry keeps its place.
+# - An unreadable or unwritable line falls back to the per-process clock (Test-AdmissionOverride) and journals why:
+#   never stricter than before.
+$script:AdmLinePollSec = 5.0
+$script:AdmLineHoldSaid = $false
+function Get-AdmissionClassRank([string]$c) { switch ("$c") { 'p1' { 0 } 'high' { 1 } 'low' { 3 } default { 2 } } }
+function Get-AdmissionLineDir([string]$repoName) { Join-Path (Join-Path $Root 'admission') (Safe $repoName) }
+function Get-AdmissionLineFile([string]$repoName, [string]$session) {
+  $k = [BitConverter]::ToString([Security.Cryptography.SHA1]::HashData([Text.Encoding]::UTF8.GetBytes("$session"))).Replace('-', '').Substring(0, 16).ToLowerInvariant()
+  Join-Path (Get-AdmissionLineDir $repoName) "$k.json"
+}
+# Every kept record of a repo's line, ranked; `eligible` = alive and polling. Throws when the line cannot be read.
+# -NoPrune (status, a read-only verb): expired records are skipped, never deleted.
+function Read-AdmissionLine([string]$repoName, [switch]$NoPrune) {
+  $dir = Get-AdmissionLineDir $repoName
+  if (-not (Test-Path -LiteralPath $dir)) { return @() }
+  if (-not (Test-Path -LiteralPath $dir -PathType Container)) { throw "admission line $dir is not a directory" }
+  $now = Now
+  $keepMin = [math]::Max([double](Get-AdmissionConfig).maxHoldMin, 1.0)
+  $out = @()
+  foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction Stop)) {
+    $r = $null
+    try { $r = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json -DateKind String } catch { continue }   # mid-write: the next poll reads it
+    $seen = ParseUtcOrNull "$(P $r 'seen' '')"; $fh = ParseUtcOrNull "$(P $r 'firstHold' '')"
+    if (-not $seen -or -not $fh) { continue }
+    if (($now - $seen).TotalMinutes -ge $keepMin) { if (-not $NoPrune) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }; continue }
+    $alive = Test-Alive ([pscustomobject]@{ pid = [int](P $r 'pid' 0); procStart = "$(P $r 'procStart' '')" })
+    $silent = ($now - $seen).TotalSeconds -gt (3 * $script:AdmLinePollSec)
+    $out += [pscustomobject]@{
+      file = $f.FullName; session = "$(P $r 'session' '')"; purpose = "$(P $r 'purpose' '')"; class = "$(P $r 'class' 'normal')"; reason = "$(P $r 'reason' '')"
+      firstHold = $fh; seen = $seen; pid = [int](P $r 'pid' 0); eligible = ($alive -and -not $silent); state = $(if (-not $alive) { 'dead' } elseif ($silent) { 'silent' } else { 'waiting' })
+    }
+  }
+  @($out | Sort-Object @{ e = { [int](-not $_.eligible) } }, @{ e = { Get-AdmissionClassRank $_.class } }, @{ e = { $_.firstHold } }, @{ e = { $_.session } })
+}
+# One poll of a load-held task-lease waiter: refresh MY record, read the line, decide. $true = admitted now.
+function Test-AdmissionLineOverride([string]$repoName, [string]$purpose, $load, [string]$class, [string]$classReason) {
+  if ($script:LoadOverride) { return $true }
+  $res = "slot:$repoName"
+  $st = $null
+  try {
+    $now = Now
+    $mine = Get-AdmissionLineFile $repoName $Session
+    $dir = Split-Path -Parent $mine
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { New-Item -ItemType Directory -Force -Path $dir -ErrorAction Stop | Out-Null }
+    $first = $now
+    $keepMin = [math]::Max([double](Get-AdmissionConfig).maxHoldMin, 1.0)
+    if (Test-Path -LiteralPath $mine) {
+      $old = $null; try { $old = [IO.File]::ReadAllText($mine) | ConvertFrom-Json -DateKind String } catch { }
+      $os = if ($old) { ParseUtcOrNull "$(P $old 'seen' '')" } else { $null }
+      $of = if ($old) { ParseUtcOrNull "$(P $old 'firstHold' '')" } else { $null }
+      if ($os -and $of -and ($now - $os).TotalMinutes -lt $keepMin) { $first = $of }
+    }
+    $rec = [ordered]@{ v = 1; session = "$Session"; purpose = "$purpose"; class = $(if ($class) { "$class" } else { 'normal' }); reason = "$classReason"; firstHold = (Iso $first); seen = (Iso $now); pid = $PID; procStart = (Iso (Get-ProcStart $PID)) }
+    $tmp = "$mine.$PID.tmp"
+    [IO.File]::WriteAllText($tmp, ($rec | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+    [IO.File]::Move($tmp, $mine, $true)
+    $line = @(Read-AdmissionLine $repoName)
+    $elig = @($line | Where-Object { $_.eligible })
+    $me = @($elig | Where-Object { $_.file -eq $mine })
+    if (-not $me.Count) { throw 'my own record is not in the line' }
+    $st = @{ first = $first; rank = [array]::IndexOf(@($elig | ForEach-Object file), $mine) + 1; waiters = $elig.Count
+      lineFirst = (@($elig | ForEach-Object firstHold | Sort-Object) | Select-Object -First 1); class = "$($rec.class)" }
+  } catch {
+    return (Test-AdmissionOverride $res $purpose $load @{ lineError = "$($_.Exception.Message)" })
+  }
+  $script:LoadHoldSince = $st.first
+  $info = @{ class = $st.class; rank = $st.rank; ahead = $st.rank - 1; waiters = $st.waiters; firstHold = (Iso $st.first); lineFirstHold = (Iso $st.lineFirst) }
+  if (-not $script:AdmLineHoldSaid) {
+    $script:AdmLineHoldSaid = $true
+    $j = @{ event = 'admission-hold'; resource = $res; purpose = $purpose; probeMs = $load.median; thresholdMs = $load.thresholdMs; reason = "machine saturated: start probe median $($load.median) ms > $($load.thresholdMs) ms; in the admission line at $($st.rank) of $($st.waiters)" }
+    foreach ($k in $info.Keys) { $j[$k] = $info[$k] }
+    Write-Journal $j
+  }
+  $max = [double](Get-AdmissionConfig).maxHoldMin
+  if ($st.rank -eq 1 -and ((Now) - $st.lineFirst).TotalMinutes -ge $max) {
+    $script:LoadOverride = $true
+    $j = @{ event = 'admission-override'; resource = $res; purpose = $purpose; probeMs = $load.median; thresholdMs = $load.thresholdMs; reason = "the head of the admission line, held $max min by load (the line's clock); admitted anyway" }
+    foreach ($k in $info.Keys) { $j[$k] = $info[$k] }
+    Write-Journal $j
+    Clear-AdmissionLineRecord $repoName
+    return $true
+  }
+  $false
+}
+function Clear-AdmissionLineRecord([string]$repoName) {
+  try { $f = Get-AdmissionLineFile $repoName $Session; if (Test-Path -LiteralPath $f -PathType Leaf) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } } catch { }
+}
+# status: one row per repo whose line has records (read-only: -NoPrune). An unreadable line is named, never hidden.
+function Get-AdmissionLineRows {
+  $base = Join-Path $Root 'admission'
+  if (-not (Test-Path -LiteralPath $base -PathType Container)) { return @() }
+  foreach ($d in @(Get-ChildItem -LiteralPath $base -Force -ErrorAction SilentlyContinue)) {
+    $rows = @(); $err = ''
+    try { $rows = @(Read-AdmissionLine $d.Name -NoPrune) } catch { $err = "$($_.Exception.Message)" }
+    if ($err) { [pscustomobject]@{ repo = $d.Name; error = $err; waiters = @(); text = "== ADMISSION LINE $($d.Name): unreadable ($err) - its waiters fall back to their own clocks" }; continue }
+    if (-not $rows.Count) { continue }
+    $now = Now; $n = 0
+    $parts = @(foreach ($r in $rows) { $n++; "{0}. {1} {2}{3} held {4}m{5}" -f $n, $r.session, $r.class, $(if ($r.reason) { " '$($r.reason)'" } else { '' }), [math]::Round(($now - $r.firstHold).TotalMinutes, 1), $(if ($r.state -ne 'waiting') { " ($($r.state))" } else { '' }) })
+    [pscustomobject]@{ repo = $d.Name; error = ''; text = "== ADMISSION LINE $($d.Name): $($parts -join '; ')"
+      waiters = @($rows | ForEach-Object { [ordered]@{ session = $_.session; purpose = $_.purpose; class = $_.class; reason = $_.reason; firstHold = (Iso $_.firstHold); state = $_.state } }) }
+  }
+}
 # ---- cloud land gates (ADR 0021, coordinator ba444d3f 2026-12-25: option (a)) ---------------------------------
 # Config `landGateCloud.<repo>` = { wrapper, listLive, extra, cacheSec, maxAgeMin, timeoutSec } names the repo's
 # CLOUD gate wrapper. A ticket is a cloud gate when its purpose is `land gate`/`land pregate` (only a land produces
@@ -1604,7 +1724,12 @@ function Update-CloudLive([string]$repoName) {
       try {
         $p = [Diagnostics.Process]::Start($psi)
         $outTask = $p.StandardOutput.ReadToEndAsync(); $null = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit([int]($cfg.timeoutSec * 1000))) { try { $p.Kill($true) } catch { }; $rec.error = "-ListLive timed out after $($cfg.timeoutSec) s" }
+        if (-not $p.WaitForExit([int]($cfg.timeoutSec * 1000))) {
+          # CreateNoWindow = the probe owns a console: Stop-ProcessTree never leaves an orphan on a dead one (ADR 0040)
+          $ptLib = Join-Path $PSScriptRoot 'agentq-proctree-lib.ps1'
+          try { if (Test-Path -LiteralPath $ptLib) { . $ptLib; $null = Stop-ProcessTree -Id $p.Id } else { $p.Kill($true) } } catch { try { $p.Kill($true) } catch { } }
+          $rec.error = "-ListLive timed out after $($cfg.timeoutSec) s"
+        }
         else {
           $raw = "$($outTask.Result)"
           $j = $null; try { $j = ($raw.Trim() -split "`r?`n" | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1) | ConvertFrom-Json } catch { }
@@ -1615,25 +1740,56 @@ function Update-CloudLive([string]$repoName) {
       } catch { $rec.error = "-ListLive could not run: $($_.Exception.Message)" }
       $rec.ms = [int]$sw.ElapsedMilliseconds
     }
-    if (-not $rec.ok -and $prev -and (P $prev 'ok' $false)) { $rec.lastGood = [ordered]@{ at = "$($prev.at)"; liveCount = $prev.liveCount } }
+    if (-not $rec.ok -and $prev -and (P $prev 'ok' $false)) { $rec.lastGood = [ordered]@{ at = "$($prev.at)"; liveCount = $prev.liveCount; members = @(P $prev 'members' @()) } }
     elseif (-not $rec.ok -and $prev -and (P $prev 'lastGood' $null)) { $rec.lastGood = $prev.lastGood }
+    $lgUse = $null
+    if (-not $rec.ok) { $lgUse = Get-CloudGateLastGood $repoName $rec $cfg; $rec.capPath = $(if ($lgUse) { 'lastGood' } else { 'sticky' }) }
     $f = Get-CloudLiveFile $repoName
     New-Item -ItemType Directory -Force (Split-Path -Parent $f) | Out-Null
     [IO.File]::WriteAllText("$f.$PID.tmp", ($rec | ConvertTo-Json -Depth 4 -Compress), [Text.UTF8Encoding]::new($false))
     [IO.File]::Move("$f.$PID.tmp", $f, $true)
     $prevCount = if ($prev -and (P $prev 'ok' $false)) { "$($prev.liveCount)" } else { '' }
     $nowCount = if ($rec.ok) { "$($rec.liveCount)" } else { '' }
-    if ($prevCount -ne $nowCount -or [bool](P $prev 'ok' $false) -ne $rec.ok) {
-      Write-Journal @{ event = 'cloud-live'; resource = "verify:$repoName"; repo = $repoName; liveCount = $rec.liveCount; prev = $prevCount; ok = $rec.ok; members = @($rec.members); reason = $(if ($rec.ok) { "cloud gate pool: $($rec.liveCount) live + $($cfg.extra)" } else { "$($rec.error); the cloud pool falls back to the sticky capacity" }) }
+    if ($prevCount -ne $nowCount -or [bool](P $prev 'ok' $false) -ne $rec.ok -or "$(P $prev 'capPath' '')" -ne "$(P $rec 'capPath' '')") {
+      $why = if ($rec.ok) { "cloud gate pool: $($rec.liveCount) live + $($cfg.extra)" }
+        elseif ($lgUse) { "$($rec.error); the cloud pool keeps the LAST GOOD count $($lgUse.count) + $($cfg.extra) ($($lgUse.ageSec) s old; $(@($lgUse.members) -join ', ') registered and not parked) for up to $($cfg.maxAgeMin) min" }
+        else { "$($rec.error); the cloud pool falls back to the sticky capacity" }
+      Write-Journal @{ event = 'cloud-live'; resource = "verify:$repoName"; repo = $repoName; liveCount = $rec.liveCount; prev = $prevCount; ok = $rec.ok; members = @($rec.members); path = "$(P $rec 'capPath' 'live')"; reason = $why }
     }
   } finally { try { $m.ReleaseMutex() } catch { }; $m.Dispose() }
 }
-# The cloud pool's capacity from the cache (never refreshes): live + extra, or $null when there is no fresh count.
+# 60 (2026-12-28, coordinator 2b67e1b5 GO to build): a FAILED probe no longer drops the cloud pool to the sticky capacity at
+# once. The last good count (written by Update-CloudLive) keeps it while it is at most maxAgeMin old, counted only over the
+# members it named that are STILL registered (cloudRegistry) and not parked by the cloud-down breaker - never more than
+# that count. Anything else (no last good count, too old, an old record without members, every member gone) is today's
+# fail-closed path. A probe that times out on a loaded machine used to serialise every cloud gate behind one slot while the
+# members idled (codai's landGateCloud timeoutSec was raised live 90 -> 300 s on 12-28 07:18Z for exactly this).
+function Get-CloudGateLastGood([string]$repoName, $rec, $cfg) {
+  $lg = P $rec 'lastGood' $null
+  if (-not $lg -or -not $cfg) { return $null }
+  $age = Get-CloudLiveAgeSec $lg
+  if ($null -eq $age -or $age -lt -60 -or $age -gt ($cfg.maxAgeMin * 60)) { return $null }
+  $mem = @(@(P $lg 'members' @()) | ForEach-Object { "$_" } | Where-Object { $_ })
+  if (-not $mem.Count) { return $null }
+  $c = Get-Config
+  $reg = if ($c -and $c.ContainsKey('cloudRegistry') -and $c['cloudRegistry'] -is [Collections.IDictionary]) { $c['cloudRegistry'] } else { @{} }
+  $up = @($mem | Where-Object { $reg.Contains($_) -and -not (Get-CloudDown $_) })
+  $n = [math]::Min([int](P $lg 'liveCount' 0), $up.Count)
+  if ($n -lt 1) { return $null }
+  @{ count = $n; members = $up; ageSec = [int]$age }
+}
+# The cloud pool's capacity from the cache (never refreshes): live + extra, the last good count + extra while the probe fails
+# (Get-CloudGateLastGood), or $null when there is neither.
 function Get-CloudGateCap([string]$repoName) {
   $cfg = (Get-CloudGateConfigs)[$repoName]
   if (-not $cfg) { return $null }
   $rec = Read-CloudLive $repoName
-  if (-not $rec -or -not (P $rec 'ok' $false)) { return $null }
+  if (-not $rec) { return $null }
+  if (-not (P $rec 'ok' $false)) {
+    $lg = Get-CloudGateLastGood $repoName $rec $cfg
+    if ($lg) { return [int]$lg.count + [int]$cfg.extra }
+    return $null
+  }
   $age = Get-CloudLiveAgeSec $rec
   if ($null -eq $age -or $age -lt -60 -or $age -gt ($cfg.maxAgeMin * 60)) { return $null }
   [int]$rec.liveCount + [int]$cfg.extra
@@ -1657,11 +1813,13 @@ function Get-CloudGatePoolRows {
     $cc = Get-CloudGateCap $cg.repo
     $lc = Get-Capacity "verify:$($cg.repo)"
     $age = Get-CloudLiveAgeSec $rec
-    $src = if ($null -ne $cc) { "live $($rec.liveCount) + $($cg.extra), -ListLive $([int]$age) s ago" }
+    $lg = if ($rec -and -not (P $rec 'ok' $false)) { Get-CloudGateLastGood $cg.repo $rec $cg } else { $null }
+    $src = if ($null -ne $cc -and $lg) { "-ListLive FAILING ($(P $rec 'error' '')); the LAST GOOD count $($lg.count) + $($cg.extra) is kept ($($lg.ageSec) s old, up to $($cg.maxAgeMin) min)" }
+      elseif ($null -ne $cc) { "live $($rec.liveCount) + $($cg.extra), -ListLive $([int]$age) s ago" }
       elseif ($rec -and -not (P $rec 'ok' $false)) { "NO fresh count: $(P $rec 'error' ''); the cloud pool falls back to the local capacity" }
       elseif ($rec) { "the count is older than $($cg.maxAgeMin) min; the cloud pool falls back to the local capacity" }
       else { 'no count yet (the first cloud gate waiter reads it); the cloud pool falls back to the local capacity' }
-    [ordered]@{ resource = "verify:$($cg.repo)"; cloudCap = $(if ($null -ne $cc) { [math]::Max($lc, $cc) } else { $lc }); localCap = $lc; liveCount = $(if ($rec) { $rec.liveCount } else { $null }); members = @(if ($rec) { @(P $rec 'members' @()) }); ageSec = $(if ($null -ne $age) { [int]$age } else { $null }); fresh = ($null -ne $cc); source = $src; wrapper = $cg.wrapper }
+    [ordered]@{ resource = "verify:$($cg.repo)"; cloudCap = $(if ($null -ne $cc) { [math]::Max($lc, $cc) } else { $lc }); localCap = $lc; liveCount = $(if ($rec) { $rec.liveCount } else { $null }); members = @(if ($rec) { @(P $rec 'members' @()) }); ageSec = $(if ($null -ne $age) { [int]$age } else { $null }); fresh = ($null -ne $cc -and -not $lg); lastGood = [bool]$lg; source = $src; wrapper = $cg.wrapper }
   }
 }
 
@@ -2141,7 +2299,7 @@ function Get-CmdKind([string]$c) {
 function Assert-OverrideBudget([string]$verb) {
   if (-not $Reason -or $Reason.Trim().Length -lt 8) { throw "agentq ${verb}: -Reason '<why, >= 8 chars>' is required (journaled; other agents read it)" }
   $limit = [int](Get-Config).overridesPerHour
-  $mine = @(Read-Journal 400 ((Now).AddHours(-1)) $null | Where-Object { (JProp $_ 'event') -in 'bump', 'burst', 'propose-applied' -and (JProp $_ 'session') -eq $Session })
+  $mine = @(Read-Journal 400 ((Now).AddHours(-1)) $null | Where-Object { (JProp $_ 'event') -in 'bump', 'burst', 'propose-applied', 'admission-class' -and (JProp $_ 'session') -eq $Session })
   if ($limit -gt 0 -and $mine.Count -ge $limit) { [Console]::Error.WriteLine("agentq: override budget spent ($($mine.Count)/$limit per hour for $Session). Ask the user, or wait."); exit 3 }
 }
 function Find-MyTickets {
@@ -2492,7 +2650,11 @@ function Resolve-WorkspaceForLane($cfg, [string]$repoName, $value, [string]$cmdL
     $pins = $cfg['cloudLaneWorkspaces']
     if ($pins.ContainsKey($repoName)) {
       $pin = $pins[$repoName]
-      if ($pin -and $pin.ContainsKey($lane) -and $pin[$lane]) { return $pin[$lane] }
+      # 52 (2026-12-28, coordinator 2b67e1b5): the pin is honoured only while its member is one of the live candidates
+      # left above (registered, not parked by the cloud-down breaker). A pin to a deregistered or down member used to be
+      # returned anyway, so a lane pinned to one gate member failed CLOSED when that member went away; now it falls
+      # through to the load-aware pick. A stopped member is still a candidate: an explicit -Ws resumes it.
+      if ($pin -and $pin.ContainsKey($lane) -and $pin[$lane] -and @($list | Where-Object { "$_" -eq "$($pin[$lane])" }).Count -gt 0) { return $pin[$lane] }
     }
   }
   # LOAD-AWARE pick (2026-12-17, cloud autoscaler): the autoscaler publishes per-node load at
@@ -2735,6 +2897,12 @@ function Invoke-CloudRun($repo, [string[]]$cmdArgs, $placement) {
 }
 
 function Invoke-Run {
+  # 52 (2026-12-28, coordinator 2b67e1b5): a run whose wait others pay for is raised to at least Normal FIRST - before
+  # the repo info, the slot-writer check, placement and the ticket wait, which are exactly the steps that starved:
+  # an explicit cloud run (WS9 +23.7 min and TRAIN's land gate 21 min before the submit, BelowNormal on a saturated
+  # host) and a deploy:* run (prod deploy/rollback: FLEET's L2 tag step hung 7+ min with deploy-clean -Inner and its
+  # `lease -Role release -Exclusive` at BelowNormal). AGENTQ_RUN_PRIORITY still names the class.
+  if ("$Resource" -match '(^|,)\s*deploy:' -or (Test-ExplicitCloud)) { Set-LaneHolderPriority }
   $repo = Get-RepoInfo $Repo
   Assert-ExpectedRepo $repo
   # B1 (2026-12-24): a command run in a slot writes to it - only its lease holder may run one (Assert-SlotWriter).
@@ -2752,7 +2920,7 @@ function Invoke-Run {
   # mistake a cloud wait for a local wedge (run-build.ps1's wedge watch) reads the engine's decision
   # instead of re-deriving it. local for every ordinary run; cloud only when cloud was chosen.
   $env:AGENTQ_PLACEMENT = "$($pl.where)"
-  if ($Where -or $env:AGENTQ_WHERE) { Write-Journal @{ event = 'placement'; resource = $resList[0]; repo = $(if ($repo) { $repo.Name } else { '' }); where = $pl.where; ws = "$($pl.ws)"; reason = $pl.why; purpose = $Purpose; cmd = $cmdLine } }
+  if ($Where -or $env:AGENTQ_WHERE) { Write-Journal @{ event = 'placement'; resource = $resList[0]; repo = $(if ($repo) { $repo.Name } else { '' }); where = $pl.where; ws = "$($pl.ws)"; reason = $pl.why; purpose = $Purpose; cmd = $cmdLine; priority = "$((Get-Process -Id $PID).PriorityClass)" } }
   if ($pl.where -eq 'cloud') { [Console]::Error.WriteLine("agentq: placement cloud:$($pl.ws) ($($pl.why))"); Invoke-CloudRun $repo $cmdArgs $pl }
   if ($pl.where -eq 'refused') { Write-CloudFailClosed "$($pl.ws)" 4 (Test-ExplicitCloud) (Test-CloudStrict $null) "is down ($($pl.why)), nothing submitted"; exit 4 }
   $tickets = @()
@@ -2897,7 +3065,9 @@ function Invoke-Run {
     # ADR 0035 (2026-12-27, KI36J): a run that HOLDS a quick lane - commit:* or push:* - runs Normal too. Every other commit
     # or push of the repo waits on that lane, and `agentq run -Resource push` sat at BelowNormal holding push:codai for
     # 4 min (05:30-05:34Z) until its tree was raised by hand.
-    $pc = if ($env:AGENTQ_RUN_PRIORITY) { $env:AGENTQ_RUN_PRIORITY } elseif ($held -like 'land:*' -or $Purpose -match '^land (pre)?gate' -or $held -match '(^|,)(commit|push):') { 'Normal' } elseif ($pcByLane.ContainsKey("$($tickets[0].lane)")) { $pcByLane["$($tickets[0].lane)"] } else { 'BelowNormal' }
+    # 52 (2026-12-28): so does a run holding deploy:* - a prod deploy or rollback, whose children (deploy-clean -Inner, its
+    # release-slot lease and release-* steps) inherit this class.
+    $pc = if ($env:AGENTQ_RUN_PRIORITY) { $env:AGENTQ_RUN_PRIORITY } elseif ($held -like 'land:*' -or $Purpose -match '^land (pre)?gate' -or $held -match '(^|,)(commit|push|deploy):') { 'Normal' } elseif ($pcByLane.ContainsKey("$($tickets[0].lane)")) { $pcByLane["$($tickets[0].lane)"] } else { 'BelowNormal' }
     try { (Get-Process -Id $PID).PriorityClass = [Diagnostics.ProcessPriorityClass]$pc; if ($jobInfo) { $jobInfo.priority = $pc } } catch {}
     try {
       $exe = $cmdArgs[0]; $argv = @($cmdArgs | Select-Object -Skip 1)
@@ -3150,8 +3320,20 @@ function Invoke-Commit {
           }
         }
         $pushed = $false
+        # Ticket 63 (2026-12-28): the commit step honours a caller's HUSKY=0 / SKIP_HOOKS (the os-error-448 allowance for a
+        # PRE-COMMIT hook that cannot run in an agent process), but this process then pushed with them too: husky 9 exits 0
+        # at once (`[ "${HUSKY-}" = "0" ] && exit 0`) and the PRE-PUSH gates never ran - 5 brivio pushes went out unhooked
+        # that day. The push child gets the land's own list removed (Get-HookBypassEnv); this process keeps them, and the
+        # removal is said and journalled.
+        $bypass = @(Get-HookBypassEnv)
+        $unset = @($bypass | ForEach-Object { $_.names })
+        $bypassLabels = @($bypass | ForEach-Object { $_.label })
+        if ($bypass.Count) {
+          Write-Output "agentq: removed $($bypassLabels -join ', ') from the push's environment - the push runs the repo's real pre-push hook (the commit step kept your setting)"
+          Write-Journal @{ event = 'push-env-scrubbed'; resource = $resPush; vars = $bypassLabels; sha = $sha; branch = $branch; reason = 'a push runs the repo''s real pre-push hook; these switches would have skipped it'; repo = $repo.Name }
+        }
         for ($i = 1; $i -le 4 -and -not $pushed; $i++) {
-          $pushOut = @(Invoke-GitNet @('-C', $repo.Top, 'push', '-q', 'origin', "HEAD:$branch") -TimeoutSec (Get-GitPushTimeoutSec))
+          $pushOut = @(Invoke-GitNet @('-C', $repo.Top, 'push', '-q', 'origin', "HEAD:$branch") -TimeoutSec (Get-GitPushTimeoutSec) -UnsetEnv $unset)
           if ($LASTEXITCODE -eq 0) { $pushed = $true; break }
           # Only a lost race (remote moved) is worth fetch+merge+retry. A pre-push hook
           # rejection (failing gates) would re-run the gates 4x in silence and look frozen.
@@ -3163,7 +3345,7 @@ function Invoke-Commit {
           if (-not ($pushOut -match 'non-fast-forward|fetch first|rejected .*\(stale|Updates were rejected|failed to update ref|cannot lock ref')) {
             $pushOut | Select-Object -Last 25 | ForEach-Object { [Console]::Error.WriteLine($_) }
             Write-Journal @{ event = 'push-failed'; resource = $res; sha = $sha; branch = $branch; repo = $repo.Name }
-            throw "push failed (not a race: pre-push hook or remote refused; output above). Commit $sha is local - fix and push again."
+            throw "push failed (not a race: pre-push hook or remote refused; output above).$(if ($bypass.Count) { " The pre-push hook ran for real: agentq removed $($bypassLabels -join ', ') for the push, so fix what it reports - setting them again cannot skip it." }) Commit $sha is local - fix and push again."
           }
           Invoke-GitNet @('-C', $repo.Top, 'fetch', '-q', 'origin', $branch) | Out-Null
           # A merge in a shared clone must never touch another agent's uncommitted files.
@@ -3357,6 +3539,7 @@ function Show-Status {
   if ($Json) {
     $o = ConvertTo-V2Json $v2; $o.tickets = $rows; $o.marks = $marks; $o.bursts = $bursts
     $o.load = [ordered]@{ enabled = [bool]$ld.enabled; saturated = [bool]$ld.saturated; probeMs = $ld.last; medianMs = $ld.median; samples = $ld.n; ageSec = $ld.ageSec; thresholdMs = $ld.thresholdMs; src = "$($ld.src)" }
+    $o.admissionLine = @(Get-AdmissionLineRows | ForEach-Object { [ordered]@{ repo = $_.repo; error = $_.error; waiters = @($_.waiters) } })
     $o.agents = [ordered]@{ limit = [int]$agl.limit; base = [int]$agl.base; state = "$($agl.state)"; why = "$($agl.why)"; inputIdleSec = $agl.idleSec; sampleAgeSec = $agl.ageSec; night = [bool]$agl.night; nightWindow = "$($agl.nightWindow)"; leased = [int]$leasedTasks }
     $o.landQuarantine = @($rows | Where-Object { $_.quarantine } | ForEach-Object { [ordered]@{ resource = $_.resource; branch = $_.landBranch; reason = $_.quarantine } })
     # Owner (2026-12-01): the two ACTIONABLE lists, as data - a STALE holder (the queue is provably not
@@ -3387,6 +3570,7 @@ function Show-Status {
       elseif ($ld.n -lt 3) { 'OPEN (fewer than 3 fresh samples)' } else { 'OPEN' }
     Write-Output ("== LOAD start probe {0} ms ({1} s ago, by {2}); median of last {3}: {4} ms; limit {5} ms{6} -> admission {7}" -f $ld.last, $ld.ageSec, $(if ($ld.src) { $ld.src } else { '?' }), $ld.n, $(if ($null -ne $ld.median) { $ld.median } else { '-' }), $ld.thresholdMs, $prTxt, $verdict)
   }
+  foreach ($alr in @(Get-AdmissionLineRows)) { Write-Output $alr.text }
   foreach ($cgr in @(Get-CloudGatePoolRows)) { Write-Output ("== CLOUD GATES {0}: cloud pool cap {1} ({2}); local pool cap {3}" -f $cgr.resource, $cgr.cloudCap, $cgr.source, $cgr.localCap) }
   $nightTxt = if ($agl.nightWindow) { "; night $($agl.nightWindow): $(if ($agl.night) { 'now' } else { 'not now' })" } else { '' }
   Write-Output ("== AGENTS limit {0} of {1} task slots ({2}{3}); {4} leased" -f $agl.limit, $agl.base, $agl.why, $(if ($agl.state -eq 'off') { '' } else { $nightTxt }), $leasedTasks)
@@ -3949,6 +4133,9 @@ function Invoke-Release {
 }
 
 . (Join-Path $PSScriptRoot 'agentq-v2.ps1')
+# SECURITY P0 (2026-12-28): the one secret filter every untracked-inclusive snapshot applies before anything leaves the
+# machine (Backup-Slot here; agentq-cloud, git-autosync, the wip snapshots and worktree.ps1 load the same file).
+. (Join-Path $PSScriptRoot 'agentq-secret-filter.ps1')
 # Directed agent-to-agent messages (ask/reply/inbox + the inbox notice below). Loaded unconditionally so the
 # notice can run on any working verb, not only on the three message verbs.
 . (Join-Path $PSScriptRoot 'agentq-msgs.ps1')
@@ -4080,10 +4267,10 @@ $script:AqHelp = [ordered]@{
   'metrics' = @{ g = 'Fairness & overrides (v3)'; u = 'metrics [-Hours 24] [-Json]'; d = 'wait/hold p50/p90 per resource x lane x kind'; e = 'agentq metrics -Hours 24' }
   'probe' = @{ g = 'Fairness & overrides (v3)'; u = 'probe [-Force] [-Json]'; d = 'take a load sample now (start latency + seconds since input) -> == LOAD / == AGENTS'; e = 'agentq probe -Force' }
   'rotate' = @{ g = 'Fairness & overrides (v3)'; u = 'rotate'; d = 'archive the journal now (sweep does it above journalRotateMB)'; e = 'agentq rotate' }
-  'commit' = @{ g = 'Commit'; u = 'commit -Purpose "why" -Message "type(scope): msg" -Paths a,b [-NoPush]'; d = 'add+commit ONLY those paths under commit:<repo>, trailers, fetch+merge+push with retry'; e = 'agentq commit -Purpose "fix the parser" -Message "fix(agentq): accept -help" -Paths ps/bin/agentq.ps1' }
+  'commit' = @{ g = 'Commit'; u = 'commit -Purpose "why" -Message "type(scope): msg" -Paths a,b [-NoPush]'; d = 'add+commit ONLY those paths under commit:<repo>, trailers, fetch+merge+push with retry; the push always runs the repo''s real pre-push hook (HUSKY=0, SKIP_HOOKS & co. are removed for the push only)'; e = 'agentq commit -Purpose "fix the parser" -Message "fix(agentq): accept -help" -Paths ps/bin/agentq.ps1' }
   'mark' = @{ g = 'Marks'; u = 'mark -Resource R -State frozen|blocked|clear -Reason "..."'; d = 'freeze/block a resource: run and acquire refuse it and print the reason'; e = 'agentq mark -Resource deploy:codai:gateway -State frozen -Reason "incident: 500s since 08:12Z"' }
   'break' = @{ g = 'Marks'; u = 'break -Resource R [-Id <ticket>] -Reason "..."'; d = 'remove a stale/stuck/dead ticket (never a live, healthy holder)'; e = 'agentq break -Resource build:codai -Reason "holder pid is dead"' }
-  'lease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease -Purpose "why" [-Slot task-2|scratch-1|release] [-Branch b] [-Ref r] [-Wait [-MaxMin n]] [-Hold [-HoldMin n]] [-Exclusive]'; d = 'take a worktree slot; prints the path (exit 0). -Wait polls, exit 7 = bound expired, 3 = frozen. -Exclusive = own the worktree: never reuse a slot this session holds, never take one whose holder is still alive (deploy-clean)'; e = 'agentq lease -Purpose "long task" -Wait -MaxMin 5' }
+  'lease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease -Purpose "why" [-Slot task-2|scratch-1|release] [-Branch b] [-Ref r] [-Wait [-MaxMin n]] [-Hold [-HoldMin n]] [-Exclusive] [-Class p1|high|normal|low -Reason "..."]'; d = 'take a worktree slot; prints the path (exit 0). -Wait polls, exit 7 = bound expired, 3 = frozen. -Exclusive = own the worktree: never reuse a slot this session holds, never take one whose holder is still alive (deploy-clean). -Class = your place in the admission line while the machine is saturated (p1 goes first, still on the line''s clock; p1/high need -Reason, journaled and budgeted like bump)'; e = 'agentq lease -Purpose "long task" -Wait -MaxMin 5' }
   'claim' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'claim -LeaseId <id> -Claims "apps/x/**,packages/y/**"'; d = 'declare the paths my lease owns (advisory; replaces the list)'; e = 'agentq claim -LeaseId 489096df -Claims "ps/bin/**,ps/tests/**"' }
   'unlease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'unlease -Repo <slot dir> [-Slot <slot>] -LeaseId <id> [-Reason "..."] [-Force -Reason "..."] [-ForceLive -Reason "..."]'; d = 'give the slot back (backs up anything unpushed first); a foreign break of a lease agentq does not judge stale is refused (exit 3) with or without -Force - a dead owner PID is not a dead holder, the holder SESSION is (ADR 0017); -Force is refused while the owner PROCESS is still alive; stealing a live one needs -ForceLive -Reason (journalled as lease-forcelive; a dirty slot is quarantined for its holder)'; e = 'agentq unlease -Repo "E:\gh\.wt\codai\scratch-1" -LeaseId 489096df' }
   'renew' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'renew [-LeaseId <id>] [-Repo <r>]'; d = 'refresh my lease heartbeat (a long job OUTSIDE the slot needs -Hold)'; e = 'agentq renew -LeaseId 489096df' }

@@ -295,6 +295,28 @@ try {
   $o = AQ prune
   Check '11 an idle folder whose only JSON is cloud-live.json holds no ticket: removed' ($code -eq 0 -and -not (Has 'queues\verify_idle')) $o
   Check '11 cloud-live.json beside a real ticket: the folder is kept whole' ((Has 'queues\verify_busy\00000004-0a0b0c0d.json') -and (Has 'queues\verify_busy\cloud-live.json') -and (Has 'queues\verify_busy\seq')) $o
+
+  # ---- 12 a junction under batches\ is never followed (2026-12-28) ----------------------------------
+  # The batches walk used EnumerateFiles/EnumerateDirectories with 'AllDirectories', which FOLLOWS a junction in a
+  # Task Scheduler child: an old .json the junction points at, outside the coord root, would be deleted through it.
+  # In an app-launched shell the same walk throws 'untrusted mount point' instead, and the prune fails.
+  $outside = Join-Path $tmp 'outside-batches'
+  New-Item -ItemType Directory -Force $outside | Out-Null
+  $outsideJson = Join-Path $outside 'old.json'
+  [IO.File]::WriteAllText($outsideJson, '{"exit":0}'); [IO.File]::SetLastWriteTimeUtc($outsideJson, $NowU.AddHours(-72))
+  $null = Put 'batches\repo\old2.json' @{ exit = 0 } 48
+  $link = Join-Path $H 'batches\link'
+  $jOk = $true
+  try { New-Item -ItemType Junction -Path $link -Target $outside -ErrorAction Stop | Out-Null }
+  catch { $jOk = $false; Write-Host "note  junctions cannot be created here ($($_.Exception.Message)) - 12 not run" }
+  if ($jOk) {
+    $o = AQ prune
+    Check '12 prune with a junction under batches\ exits 0' ($code -eq 0) $o
+    Check '12 the old batch file inside the root still goes' (-not (Has 'batches\repo\old2.json')) $o
+    Check '12 the file the junction points at, outside the root, is untouched' (Test-Path -LiteralPath $outsideJson) $o
+    Check '12 the junction itself is left alone (never walked, never deleted)' ([IO.Directory]::Exists($link)) ''
+    try { [IO.Directory]::Delete($link) } catch {}   # the LINK goes before the recursive cleanup below
+  }
 } finally {
   Stop-Process -Id $sleeper.Id -Force -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

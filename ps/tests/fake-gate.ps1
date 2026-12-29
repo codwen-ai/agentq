@@ -26,6 +26,18 @@ if ($env:FAKE_GATE_WHERE_LOG) { Add-Content -LiteralPath $env:FAKE_GATE_WHERE_LO
 if ($env:FAKE_GATE_ENV_LOG) { Add-Content -LiteralPath $env:FAKE_GATE_ENV_LOG -Value ("{0}|{1}|{2}" -f $Purpose, "$env:AGENTQ_GATE_FOR", "$env:AGENTQ_GATE_CLASS") }
 $i = 0
 while ($Purpose -match 'blocker' -and $env:FAKE_GATE_HOLD -and (Test-Path -LiteralPath $env:FAKE_GATE_HOLD) -and $i -lt 240) { Start-Sleep -Milliseconds 500; $i++ }
+# 72 (test-land-gate-attest G12): a gc `reflog expire` rewrites the gated slot's HEAD reflog while the gate runs - the OLDEST
+# entry is dropped, HEAD does not move. FAKE_GATE_REFLOG_DROP_FOR is a regex on the purpose.
+if ($env:FAKE_GATE_REFLOG_DROP_FOR -and $Purpose -match $env:FAKE_GATE_REFLOG_DROP_FOR) {
+  $rn = @(& git -C $Root log -g --format=%H HEAD 2>$null).Count
+  if ($rn -ge 2) { & git -C $Root reflog delete "HEAD@{$($rn - 1)}" 2>$null }
+}
+# 72 (G12b, the control): the slot is moved and moved BACK while the gate runs - same HEAD and tree, only the reflog shows it.
+if ($env:FAKE_GATE_BOUNCE_FOR -and $Purpose -match $env:FAKE_GATE_BOUNCE_FOR) {
+  $h0 = "$(& git -C $Root rev-parse HEAD 2>$null)".Trim()
+  & git -C $Root checkout -q --detach 'HEAD^' 2>$null
+  & git -C $Root checkout -q --detach $h0 2>$null
+}
 # A CLOUD gate's evidence (P1): FAKE_GATE_ATTEST=1 writes the log run-build would, under <Root>\.copilot-tmp\build-logs,
 # with the cloud client's `[agentq-cloud] queued <id>` line and the runner's `[devcloud] attest ... tree <T>` line for the
 # tree this gate actually saw. FAKE_GATE_ATTEST_TREE (for purposes matching FAKE_GATE_ATTEST_FOR, or every call when
@@ -59,6 +71,13 @@ if ($env:FAKE_GATE_REUSE) {
     "CLOUD-LAND-GATE: PASS (reused a green verdict for the land's own tree - no cloud run)"
   )
   [IO.File]::WriteAllLines((Join-Path $ld "$rid-fake-gate.log"), [string[]]$body)
+}
+# A gate that leaves a DETACHED grandchild behind (W1 review, AGENTQ r3 2026-12-28): for purposes matching
+# FAKE_GATE_SPAWN_FOR it starts a 10-min sleeper and does not wait for it, recording "<pid>|<start utc>" in
+# FAKE_GATE_SPAWN_FILE. A gate tree in a kill-on-close job object loses the sleeper when the job is closed.
+if ($env:FAKE_GATE_SPAWN_FOR -and $env:FAKE_GATE_SPAWN_FILE -and $Purpose -match $env:FAKE_GATE_SPAWN_FOR) {
+  $gc = Start-Process -FilePath ([Environment]::ProcessPath) -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 600' -WindowStyle Hidden -PassThru
+  Add-Content -LiteralPath $env:FAKE_GATE_SPAWN_FILE -Value ("{0}|{1}" -f $gc.Id, $gc.StartTime.ToUniversalTime().ToString('o'))
 }
 if ($bad) { exit 1 }
 # A PASSING gate records its verdict for the exact tree it judged, as codai's cloud gate wrapper does since 67b9d97d

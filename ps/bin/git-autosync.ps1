@@ -87,6 +87,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
+# SECURITY P0 (2026-12-28): the shared secret filter every untracked-inclusive snapshot applies before anything is
+# pushed (Save-Snapshot, Save-LocalSnapshot). A missing copy stops the daemon at load: it never snapshots unfiltered.
+. (Join-Path $PSScriptRoot 'agentq-secret-filter.ps1')
 $Log = if ($env:GIT_AUTOSYNC_LOG) { $env:GIT_AUTOSYNC_LOG } else { Join-Path $HOME '.codai\git-autosync.log' }
 $ParkRoot = if ($env:GIT_AUTOSYNC_PARK) { $env:GIT_AUTOSYNC_PARK } else { Join-Path $HOME '.codai\parked' }
 $StateFile = if ($env:GIT_AUTOSYNC_STATE) { $env:GIT_AUTOSYNC_STATE } else { Join-Path $HOME '.codai\git-autosync-state.json' }
@@ -113,7 +116,10 @@ if ($env:GIT_AUTOSYNC_BACKUP_URL) { $BackupUrl = $env:GIT_AUTOSYNC_BACKUP_URL }
 $RefuseFile = if ($env:GIT_AUTOSYNC_REFUSE_STATE) { $env:GIT_AUTOSYNC_REFUSE_STATE } else { Join-Path $CoordRoot 'autosync-state.json' }
 $script:FetchResults = @{}
 $LastMsg = @{}
-$CoordQ = Join-Path $HOME '.codai\coord\queues'
+# agentq publishes its queues under the same coord root (agentq.ps1: $Root = AGENTQ_HOME or ~/.codai/coord, QPath =
+# <root>\queues\<resource>), so the commit-ticket check follows $CoordRoot: the same live path in production, and a
+# suite that isolates GIT_AUTOSYNC_COORD reads its own queues, never the live ones (backlog 47's cases).
+$CoordQ = Join-Path $CoordRoot 'queues'
 #---- per-repo policy comes from agentq-config.json ----
 # "Which repos, which may replay an unpushed commit, who never pushes, how fast do we fetch" is fleet
 # policy, not tool code: onboarding a repo or changing its policy is one config edit. The parameter
@@ -541,15 +547,25 @@ function Resolve-Path3([string]$r, [string]$p, [string]$target, [bool]$untracked
 }
 
 # Whole dirty state -> commit on a temp index -> pushed backup branch + local ref. $null on failure.
+# SECURITY P0 (2026-12-28): secret-shaped untracked files never enter the snapshot (agentq-secret-filter.ps1); they are
+# copied to the held dir first, and gitleaks must pass the commit before the push. A finding, gitleaks unable to run or
+# a held copy that cannot be verified returns $null - the caller then refuses to park or move anything (fail closed).
 function Save-Snapshot([string]$r, [string]$name, [string]$remote) {
   $ts = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
   $idx = Join-Path ([IO.Path]::GetTempPath()) "gas-snap-$name-$ts.idx"
   $old = $env:GIT_INDEX_FILE; $env:GIT_INDEX_FILE = $idx
+  $secret = @()
   try {
     G $r read-tree HEAD | Out-Null
     G $r add -A -- . 2>&1 | Out-Null
+    try { $secret = @(Remove-AqSecretShapedFromIndex $r 'HEAD') } catch { Write-Log $name "snapshot refused: $($_.Exception.Message)"; return $null }
     $tree = ((G $r write-tree) | Select-Object -First 1).Trim()
   } finally { if ($old) { $env:GIT_INDEX_FILE = $old } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue }; Remove-Item $idx -ErrorAction SilentlyContinue }
+  if ($secret.Count) {
+    try { [void](Copy-AqHeldSecrets $r $name 'shared-clone' $secret) } catch { Write-Log $name "snapshot refused: $($_.Exception.Message)"; return $null }
+    Write-Log $name "snapshot leaves out $($secret.Count) secret-shaped untracked file(s), held on this machine: $(@($secret | Select-Object -First 5) -join ', ')"
+    Write-DaemonJournal @{ event = 'backup-secret-held'; resource = "repo:$name"; paths = @($secret); heldRoot = (Get-AqHeldSecretsRoot); reason = 'left out of the git-autosync snapshot (secret-shaped untracked file names); copied to the held dir'; repo = $name }
+  }
   $sha = ((G $r commit-tree $tree -p HEAD -m "backup: dirty state of the $name shared clone before git-autosync park ($ts); nothing discarded") | Select-Object -First 1).Trim()
   G $r update-ref "refs/backup/shared-clone/$name-$ts" $sha | Out-Null
   # Thin local bundle (HEAD is the prerequisite): survives even if every remote is unreachable.
@@ -557,6 +573,12 @@ function Save-Snapshot([string]$r, [string]$name, [string]$remote) {
   G $r bundle create -q (Join-Path $bdir "$ts.bundle") "refs/backup/shared-clone/$name-$ts" "^HEAD" 2>&1 | Out-Null
   if ((Get-Visibility $r $remote) -eq 'private') { $dest = $remote; $ref = "backup/shared-clone/$name-$ts" }
   else { $dest = $BackupUrl; $ref = "$name/$ts" }
+  $scan = Invoke-AqGitleaks -RepoPath $r -LogOpts "$sha --not --remotes"
+  if (-not $scan.ok) {
+    Write-Log $name "snapshot NOT pushed (SECURITY): $($scan.why); kept as refs/backup/shared-clone/$name-$ts + the local bundle"
+    Write-DaemonJournal @{ event = 'backup-push-blocked'; resource = "repo:$name"; sha = $sha; ref = "refs/backup/shared-clone/$name-$ts"; findings = $scan.findings; rules = @($scan.rules); reason = "$($scan.why); git-autosync snapshot kept local, nothing parked or moved (SECURITY P0, alert: coordinator)"; repo = $name }
+    return $null
+  }
   G $r push -q --no-verify $dest "$($sha):refs/heads/$ref" 2>&1 | Out-Null
   $remoteSha = ((G $r ls-remote $dest "refs/heads/$ref") -split '\s+' | Select-Object -First 1)
   if ($remoteSha -ne $sha) { return $null }
@@ -573,15 +595,25 @@ function Save-LocalSnapshot([string]$r, [string]$name, [string]$remote) {
   $ts = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
   $idx = Join-Path ([IO.Path]::GetTempPath()) "gas-ls-$name-$ts-$PID.idx"
   $old = $env:GIT_INDEX_FILE; $env:GIT_INDEX_FILE = $idx
+  $secret = @()
   try {
     G $r read-tree HEAD | Out-Null
     # NO pathspec, and never ':(exclude).copilot-tmp': naming an ignored path as a pathspec makes
     # `git add` exit 1 while producing the SAME tree (measured 2026-11-26 on E:\gh\codai: the exclude
     # form rc=1, plain `add -A` rc=0, both tree ead4f3eebf2e). .copilot-tmp is gitignored everywhere.
+    # The same reason makes the secret filter drop ADDED paths after the add instead of excluding them.
     G $r add -A 2>&1 | Out-Null
+    try { $secret = @(Remove-AqSecretShapedFromIndex $r 'HEAD') } catch { Write-Log $name "pre-move snapshot refused: $($_.Exception.Message)"; return $null }
     $tree = ((G $r write-tree) | Select-Object -First 1).Trim()
   } finally { if ($old) { $env:GIT_INDEX_FILE = $old } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue }; Remove-Item $idx -ErrorAction SilentlyContinue }
   if (-not $tree) { return $null }
+  # SECURITY P0: the secret-shaped files left out of the snapshot are copied to the held dir BEFORE the move, so the
+  # move can never be the only thing between them and a loss; a copy that cannot be verified refuses the move.
+  if ($secret.Count) {
+    try { [void](Copy-AqHeldSecrets $r $name 'shared-clone' $secret) } catch { Write-Log $name "pre-move snapshot refused: $($_.Exception.Message)"; return $null }
+    Write-Log $name "pre-move snapshot leaves out $($secret.Count) secret-shaped untracked file(s), held on this machine: $(@($secret | Select-Object -First 5) -join ', ')"
+    Write-DaemonJournal @{ event = 'backup-secret-held'; resource = "repo:$name"; paths = @($secret); heldRoot = (Get-AqHeldSecretsRoot); reason = 'left out of the git-autosync pre-move snapshot (secret-shaped untracked file names); copied to the held dir'; repo = $name }
+  }
   # Same tree as the newest snapshot for this repo = already captured: reuse it, write no new ref.
   $prev = ((G $r for-each-ref --sort=-creatordate --count 1 --format='%(refname)' "refs/backup/snapshot/$name/") | Select-Object -First 1)
   if ($prev) {
@@ -609,9 +641,16 @@ function Save-LocalSnapshot([string]$r, [string]$name, [string]$remote) {
     if ((Get-Visibility $r $remote) -eq 'private') { $dest = $remote; $bref = "backup/snapshot/$name/$ts" }
     elseif ($BackupUrl) { $dest = $BackupUrl; $bref = "$name/snapshot-$ts" }
     if ($dest) {
-      G $r push -q --no-verify $dest "$($sha):refs/heads/$bref" 2>&1 | Out-Null
-      $remoteSha = ((G $r ls-remote $dest "refs/heads/$bref") -split '\s+' | Select-Object -First 1)
-      $pushed = ("$remoteSha".Trim() -eq $sha)
+      $scan = Invoke-AqGitleaks -RepoPath $r -LogOpts "$sha --not --remotes"
+      if ($scan.ok) {
+        G $r push -q --no-verify $dest "$($sha):refs/heads/$bref" 2>&1 | Out-Null
+        $remoteSha = ((G $r ls-remote $dest "refs/heads/$bref") -split '\s+' | Select-Object -First 1)
+        $pushed = ("$remoteSha".Trim() -eq $sha)
+      } else {
+        # SECURITY P0: a finding (or gitleaks unable to run) keeps the snapshot LOCAL; the ref still protects the move.
+        Write-Log $name "pre-move snapshot NOT pushed (SECURITY): $($scan.why); kept as $ref"
+        Write-DaemonJournal @{ event = 'backup-push-blocked'; resource = "repo:$name"; sha = $sha; ref = $ref; findings = $scan.findings; rules = @($scan.rules); reason = "$($scan.why); git-autosync pre-move snapshot kept local (SECURITY P0, alert: coordinator)"; repo = $name }
+      }
     }
   }
   G $r update-ref "refs/backup/snapshot/$name/latest" $sha | Out-Null
@@ -661,6 +700,40 @@ function Test-ActiveOwner([string]$r, [string]$p) {
   return ($rc -ne 0)
 }
 
+# Backlog 47 (2026-12-28): WHICH agentq commit can race the fast-forward. The FF writes the clone's index, worktree and
+# checked-out branch; a commit in a slot (another worktree of the same repo) writes ITS index, ITS HEAD and its own
+# branch, sharing only the object store. Skipping on ANY ticket starved the shared clone: E:\gh\codai sat 20 commits
+# behind for over an hour with "skip: agentq commit in progress" on every tick, because commit:codai is never idle
+# while 20+ slots commit. A ticket still blocks when its worktree IS the clone, when that worktree has the clone's
+# branch checked out (a forced second checkout), or when it cannot be read or names no worktree - fail closed.
+# Returns the reason the FF must wait, or $null.
+function Get-CommitBlocker([string]$cq, [string]$r, [string]$branch) {
+  if (-not (Test-Path -LiteralPath $cq)) { return $null }
+  try { $tickets = @(Get-ChildItem -LiteralPath $cq -Filter '*.json' -File -ErrorAction Stop) }
+  catch { return "agentq commit in progress (its queue could not be listed: $($_.Exception.Message))" }
+  $clone = Get-NormPath $r
+  foreach ($t in $tickets) {
+    $raw = $null
+    try { $raw = [IO.File]::ReadAllText($t.FullName) }
+    catch {
+      # a .NET call's FileNotFound arrives wrapped (MethodInvocationException), so ask the disk, not the type
+      if (-not (Test-Path -LiteralPath $t.FullName)) { continue }   # released after the listing
+      return "agentq commit in progress (ticket $($t.Name) is unreadable)"
+    }
+    $j = $null
+    try { $j = $raw | ConvertFrom-Json -ErrorAction Stop } catch { $j = $null }
+    $wt = if ($j) { "$(PropOf $j 'repo')".Trim() } else { '' }
+    if (-not $wt) { return "agentq commit in progress (ticket $($t.Name) names no worktree)" }
+    if ((Get-NormPath $wt) -eq $clone) { return 'agentq commit in progress' }
+    $wb = "$(G $wt symbolic-ref --quiet --short HEAD 2>$null)".Trim()
+    if ($wb -and $wb -eq $branch) { return "agentq commit in progress (worktree $wt has $branch checked out)" }
+  }
+  return $null
+}
+function Get-NormPath([string]$p) {
+  try { return [IO.Path]::GetFullPath($p).TrimEnd('\', '/').ToLowerInvariant() } catch { return "$p".Trim().TrimEnd('\', '/').ToLowerInvariant() }
+}
+
 function Sync-Repo([string]$r) {
   if (-not (Test-Path (Join-Path $r '.git'))) { return @{ code = 3; msg = 'not a repo' } }
   # Guarded probe. `G` returns NOTHING when git itself fails to run (loaded machine: bursts on
@@ -684,7 +757,8 @@ function Sync-Repo([string]$r) {
   if (-not $up) { return @{ code = 3; msg = "skip: $branch has no upstream" } }
   $name = (Split-Path (Split-Path (G $r rev-parse --path-format=absolute --git-common-dir) -Parent) -Leaf).ToLowerInvariant()
   $cq = Join-Path $CoordQ ("commit_$name")
-  if ((Test-Path $cq) -and (Get-ChildItem $cq -Filter '*.json' -File -ErrorAction SilentlyContinue)) { return @{ code = 3; msg = 'skip: agentq commit in progress' } }
+  $commitBlock = Get-CommitBlocker $cq $r $branch
+  if ($commitBlock) { return @{ code = 3; msg = "skip: $commitBlock" } }
 
   $remote = ($up -split '/')[0]
   if ($script:FetchResults.ContainsKey($r)) { $fetchCode = $script:FetchResults[$r] }

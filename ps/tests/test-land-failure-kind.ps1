@@ -91,6 +91,27 @@ $r = K 1 168 @() '[gate:claude-marker] ok default test path resolves under the r
 Check 'A: a test NAME that says "bad interpreter" is not an infra signature' ($r.kind -eq 'red') "got: $($r.kind) / $($r.why)"
 $r = K 1 168 @() "all members pass`nCLOUD-LAND-GATE: FAILED (remote exit 1) - see x.log`nthe push timed out as designed"
 Check 'A: CLOUD-LAND-GATE FAILED with remote exit 1 is a content verdict -> red' ($r.kind -eq 'red') "got: $($r.kind) / $($r.why)"
+# MEASURED 2026-12-28 (brivio, GREEN's B0 pre-gate, tree 141e9f16ad): the gate ran 128 guards, printed
+# `land-gate: 127/128 green in 291 s` and the `BRIVIO-CLOUD-GATE: FAILED (remote exit 1)` trailer - a real test failure -
+# and the land called it infra ("a git network step failed") and went on to the in-lock gate. The pool's bundle-only
+# checkout has no origin, so a PASSING QA guard's `git fetch --deepen=1000 origin ... || true` prints the two fatal lines
+# below in EVERY brivio gate log: no red brivio pre-gate could quarantine its topic (4 that morning). A gate that printed
+# its own verdict RAN: whatever it says is about the content, never the machine. The excerpt keeps the real line shapes
+# (log lines 550, 1846-1847, 2182, 2185, 2189), including a passing test whose NAME quotes 'land-gate: N/N green'.
+$bvNoise = "? judge: a pass needs BOTH the runner's exit 0 and the gate's own 'land-gate: N/N green' (2.117239ms)`nfatal: 'origin' does not appear to be a git repository`nfatal: Could not read from remote repository."
+$bvLog = "land-gate: 121 CI guards + 6 gate-only guards, 8 at a time`n$bvNoise`n-- FAIL Infra guard self-tests`nland-gate: 127/128 green in 291 s; slowest: vitest 80s`n[devcloud] exit 1`nBRIVIO-CLOUD-GATE: FAILED (remote exit 1) - see x.log"
+$r = K 1 300 @() $bvLog
+Check 'A: brivio''s red verdict (127/128 green + its FAILED trailer) wins over the git-network lines -> red' ($r.kind -eq 'red') "got: $($r.kind) / $($r.why)"
+$r = K 1 300 @() "$bvNoise`nland-gate: 127/128 green in 291 s; slowest: vitest 80s"
+Check 'A: the land-gate N/M summary alone, N < M, is a content verdict -> red' ($r.kind -eq 'red' -and $r.why -match '127/128') "got: $($r.kind) / $($r.why)"
+$r = K 1 300 @() "$bvNoise`nBRIVIO-CLOUD-GATE: FAILED (remote exit 1) - see x.log"
+Check 'A: any <NAME>-GATE: FAILED (remote exit 1) trailer is a content verdict -> red' ($r.kind -eq 'red') "got: $($r.kind) / $($r.why)"
+$r = K 1 40 @() $bvNoise
+Check 'A: CONTROL the same git-network lines with NO verdict line stay infra' ($r.kind -eq 'infra' -and $r.why -match 'git network') "got: $($r.kind) / $($r.why)"
+$r = K 1 300 @() "$bvNoise`nland-gate: 128/128 green in 291 s"
+Check 'A: CONTROL an all-green summary (128/128) is no red verdict: the signature still decides (infra)' ($r.kind -eq 'infra') "got: $($r.kind) / $($r.why)"
+$r = K 1 300 @() "$bvNoise`nBRIVIO-CLOUD-GATE: cloud evidence incomplete - re-run"
+Check 'A: CONTROL a trailer that is not FAILED (remote exit 1) is no verdict (infra)' ($r.kind -eq 'infra') "got: $($r.kind) / $($r.why)"
 # MEASURED 2026-12-20 (codai ws6-tracker-mm42): `git diff --check HEAD~1` exits 2 for the errors it lists.
 $r = K 2 0 @() "plan/kodwen-multimodal-plan.csv:9: trailing whitespace.`n+2,MM-10c,recall latency`nplan/kodwen-multimodal-plan.csv:10: trailing whitespace."
 Check 'A: git diff --check''s own list makes exit 2 a content verdict -> red' ($r.kind -eq 'red' -and $r.why -match 'diff --check') "got: $($r.kind) / $($r.why)"
@@ -184,6 +205,47 @@ Check 'D: the quarantine branch is an ELSEIF of the infra guard (they are mutual
   $dTxt -match "\} elseif \(@\(\`$picked\)\.Count -eq 1\) \{")
 Check 'D: nothing is pushed on an infra verdict either (the same failExit = 6 path)' (
   $dTxt -match "(?ms)kind -eq 'infra'\).*?failExit = 6; return")
+
+# ----------------------------- part E: ADR 0037 item 1 - a LOST cloud member never judged the tree (d) + (e)
+Write-Host ''
+Write-Host '=== E) ADR 0037 item 1: a lost cloud member is infra, the gate re-runs once, the topic keeps its place ==='
+# MEASURED 2026-12-27: GCE stopped ws-codai-b2 under land gate 20261227-143303-daa342; the client waited for the silence
+# abort, the land read its exit 3 as "the gate never got its turn (timed out in the queue)" for a job that HAD been
+# claimed, released land:codai and the topic re-queued at the TAIL (119 min of aging lost).
+# (e) the texts: 67 is its own infra code, and an exit 3 whose client says the job WAS claimed is not a queue timeout.
+$claimedLog = "gate-run: 41.2s gate:model-numbers pass`n[agentq-cloud] 20261227-103124-a76f8a no result: claimed=true host=ws-codai cause=stall quiet=2400s"
+$unclaimedLine = '[agentq-cloud] 20261227-000000-aaaaaa no result: claimed=false host=- cause=deadline quiet=0s'
+$r = K 67 140 @() '[agentq-cloud] 20261227-143303-daa342 no result: claimed=true host=ws-codai-b2 cause=member-lost quiet=50s'
+Check 'E: exit 67 (member lost) is infra' ($r.kind -eq 'infra') "got: $($r.kind) / $($r.why)"
+Check 'E: the 67 reason names the lost member, not the topic' ("$($r.why)" -match '(?i)member') "$($r.why)"
+$r = K 3 2500 @() $claimedLog
+Check 'E: a CLAIMED exit 3 is infra' ($r.kind -eq 'infra') "got: $($r.kind)"
+Check 'E: a claimed exit 3 says the gate STARTED on its member and went silent (not a queue timeout)' (
+  ("$($r.why)" -match 'started on ws-codai') -and ("$($r.why)" -match '40 min') -and ("$($r.why)" -notmatch 'never got its turn')) "$($r.why)"
+$r = K 3 2500 @() $unclaimedLine
+Check 'E: an UNCLAIMED exit 3 keeps "never got its turn"' ("$($r.why)" -match 'never got its turn') "$($r.why)"
+$r = K 3 2500 @() ''
+Check 'E: a bare exit 3 (no client line) keeps "never got its turn"' ("$($r.why)" -match 'never got its turn') "$($r.why)"
+# (d) the re-run decision, from the REAL text
+$fnE = Get-FnText $V2 'Test-GateMemberLost'
+Check 'E: Test-GateMemberLost is present in agentq-v2.ps1' ($null -ne $fnE)
+if ($fnE) {
+  Invoke-Expression $fnE
+  Check 'E: exit 67 -> member lost' ((Test-GateMemberLost 67 '') -eq $true)
+  Check 'E: a claimed exit 3 (silence) -> member lost' ((Test-GateMemberLost 3 $claimedLog) -eq $true)
+  Check 'E: an UNCLAIMED exit 3 -> NOT member lost (no member ran it)' ((Test-GateMemberLost 3 $unclaimedLine) -eq $false)
+  Check 'E: a bare exit 3 -> NOT member lost' ((Test-GateMemberLost 3 '') -eq $false)
+  Check 'E: exit 1 with a claimed line -> NOT member lost (a verdict came back)' ((Test-GateMemberLost 1 $claimedLog) -eq $false)
+  Check 'E: exit 0 -> NOT member lost' ((Test-GateMemberLost 0 $claimedLog) -eq $false)
+  Check 'E: the LAST client line wins (a lost member, then an unclaimed wait inside the same gate)' ((Test-GateMemberLost 3 ($claimedLog + "`n" + $unclaimedLine)) -eq $false)
+}
+# the wiring: the in-lock gate re-runs ONCE on a lost member, then hands the lock on with the ADR 0029 head marker
+$fnM = Get-FnText $V2 'Set-LandRequeueHeadMarker'
+Check 'E: Set-LandRequeueHeadMarker is present (the head marker for a lost member)' ($null -ne $fnM)
+Check 'E: the head marker carries the FIRST queue time (rankFrom before created)' ($fnM -and $fnM -match 'rankFrom' -and $fnM -match "'created'")
+Check 'E: the in-queue gate re-runs ONCE when its member was lost' ($dTxt -match '(?s)Test-GateMemberLost \$script:GateExit.*?land-gate-member-lost.*?memberRetried = \$true')
+Check 'E: a re-run that is infra again writes the head marker (single-topic pick)' ($dTxt -match "(?s)memberRetried -and \`$gkind\.kind -eq 'infra'.*?Set-LandRequeueHeadMarker")
+Check 'E: the head marker is consumed by Invoke-LandRequeueHead with its own reason' ($dTxt -match "(?s)function Invoke-LandRequeueHead.*?P \`$m 'reason'")
 
 Write-Host ''
 if ($fail) { Write-Host "TEARDOWN: $fail FAILED" -ForegroundColor Red; exit 1 }

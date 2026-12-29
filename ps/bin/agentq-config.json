@@ -153,10 +153,22 @@
       "timeoutSec": 90
     }
   },
+  "landGateDirect": { "codai": false },
+  "_why_landGateDirect": "W1, ADR 0038 W (AGENTQ-PERF 2026-12-28; AGENTQ r3 OK): true = the IN-LOCK gate of the repo, when it is the repo's landGateCloud wrapper placed locally, runs run-build directly instead of through `agentq run -Resource verify:<repo>` (a pwsh start, a script load, placement and a queue wait inside the cap-1 land lock; phases C+D, p50 31 + 16 s on codai 07:23-09:17Z). A cloud wrapper is already exempt from the load hold, its own cloud run takes no ticket, and the holder re-declares its gate (land-gate-progress) every gateDeclareMin/3 while it runs, so the stall reaper still sees it. Pre-gates and every other gate keep the hop. Journal: land-gate-direct / land-gate-direct-done / land-gate-direct-skipped. Default off; AGENTQ_NO_GATE_DIRECT=1 turns it off for one call.",
   "landResolverPaths": {
     "_comment": "Surfaces a repo's land resolver/finalizer REGENERATES. A merge conflict on one of these is not a conflict: the land rewrites the file anyway, so the precheck must not refuse what the resolver can fix. Plain paths are exact; `*` inside one entry is a wildcard. The built-ins (CHANGELOG.md, package.json, changes/**) are always skipped and need no entry. Declared from each resolver's own surfaces list.",
     "frontiers-index": ["research/problems.jsonl", "research/atlas.html"]
   },
+  "landMergeDrivers": {
+    "codai": {
+      "csvrow": {
+        "name": "row-keyed CSV merge (codai scripts/ci/csv-row-merge.mjs, ADR 0038 L3b)",
+        "script": "scripts/ci/csv-row-merge.mjs",
+        "command": "node {script} %O %A %B %P"
+      }
+    }
+  },
+  "_why_landMergeDrivers": "ADR 0038 L3b (2026-12-28, coordinator 2b67e1b5): the merge drivers a repo's .gitattributes names (codai: plan/**/*.csv merge=csvrow, a row-keyed CSV merge: adjacent rows edited by two lands merge, the same row edited twice still conflicts), passed to git for each land as -c merge.<n>.name / -c merge.<n>.driver on the picks, the -RebaseOnConflict rebase and every merge-tree check (precheck, pre-gate, conflict kind, batch absorb, stale-base); no clone's git config is ever written. {script} is the repo's script read from origin/<onto> - never from the topic - into a content-addressed copy under AGENTQ_HOME/merge-drivers/<repo>/<blob>, so a topic cannot change the driver that merges it; the merge-tree checks that run in the main clone read origin/<onto>'s .gitattributes too (git --attr-source, git >= 2.42), as the land slot does. A script that is not on origin/<onto> leaves its driver out (journaled land-merge-driver-missing) and git does its normal text merge, as with no entry here. AGENTQ_NO_MERGE_DRIVERS=1 turns it off for one process.",
   "gateCacheExclude": { "agentq": [".agentq/**"] },
   "gateCacheTtlHours": 24,
   "_why_gateCache": "ADR 0019 (2026-12-24, conditions of coordinator ba444d3f 2026-12-25): a FULL green run-all (every suite, or the repo's whole gate list with nothing skipped) records its verdict under a fingerprint of the WHOLE repo at HEAD - every tracked blob except gateCacheExclude.<repo> (agentq: .agentq/**, the tracker mirror that commits every ~15 min and that no suite reads), plus the exclusion list and the pwsh and node versions (ps/bin/agentq-gate-cache.ps1). A later gate of the same content (ps/devcloud/gate.ps1) passes from the record without running a suite, so a land pays one verdict instead of three: its pre-gate, its second round when origin/main moved only in the tracker mirror, and its in-queue gate (2026-12-24: 52 + 42 + 50 min for one verdict). A narrowed run never records; a tree with a modified, staged or untracked path outside the exclusions has no fingerprint, so it neither reads nor writes. Every record and every hit is a journal line (gate-cache-record / gate-cache-hit); a record or hit that cannot be journaled is not written / not used. A record lives gateCacheTtlHours. AGENTQ_GATE_NO_CACHE=1 forces a real run. A repo without a gateCacheExclude entry has no cache.",
@@ -178,6 +190,7 @@
       "release slot exclusive",
       "land precheck",
       "land stale base",
+      "land changelog",
       "land capacity",
       "land pregate",
       "land pregate slots",
@@ -265,9 +278,11 @@
       "cloud autoscale",
       "cloud status",
       "cloud azure",
+      "queue janitor",
       "azure estate",
       "worktree app guard",
-      "gate cache"
+      "gate cache",
+      "secret filter"
     ]
   },
   "agentqCloudStallAbortSec": 2400,
@@ -329,6 +344,8 @@
   "_why_landExactTree": "P1, ADR 0023 (2026-12-25, coordinator ba444d3f): for a listed repo, a gate PASS that no cloud run attested (a local run, or the repo's own-tree reuse) is credited only when EVERY path the land changes matches one of these globs; any other land needs a cloud attest of its exact tree, in the pre-gate and in the land slot. `**` crosses directories, `*` does not, so \"*.md\" is a ROOT-level markdown file only: a .md under apps/, packages/, .github/ or scripts/ can be bundled or read by a gate. The repo's own wrapper and pre-push hook apply the same rule (codai scripts/ops/cloud-land-gate.ps1, .husky/pre-push).",
   "landInstallInGate": { "codai": true },
   "_why_landInstallInGate": "F3, ADR 0024 section 2 (2026-12-25, coordinator ba444d3f): a listed repo's land GATE installs the exact lockfile itself (codai's cloud gate does), so when the land slot's own install cannot run in this process (os error 448, Windows RedirectionGuard on a restricted token) the land goes on: journalled land-install-envblocked, the install stamp left stale for the next unrestricted land, and the gate's PASS counted only from a cloud run that attested the exact tree (a gate run here on stale deps exits 10). Only a JSON true declares a repo. Undeclared repos fail such an install with exit 10, as before.",
+  "landOwnTreeLane": { "codai": true },
+  "_why_landOwnTreeLane": "ADR 0038 L3a option 2 (2026-12-28, coordinator 2b67e1b5): for a listed repo (a JSON true), the land HOLDER credits a land without starting the gate wrapper when every path it changes is exempt under landExactTree, it deletes nothing, and the green ledger holds a fresh verdict a CLOUD run recorded for its OWN tree (the tree of exactly the paths it changes, codai scripts/ci/green-ledger.mjs landOwnTree) under the land gate's command: the verdict codai's scripts/ops/cloud-land-gate.ps1 would find and reuse, minus that wrapper's spawn chain inside the cap-1 land lock. One journal line per credited land (land-gate-owntree-credit: verdict key, own tree, the sha it lets through); land-gate-owntree-miss says why a docs-class land was not credited. Anything else gates as before. false here, or AGENTQ_NO_OWNTREE_LANE=1 for one process, turns it off.",
   "landWaitShareMin": 10,
   "landGateRunsMax": 4,
   "landCapacity": 1,
@@ -474,6 +491,10 @@
   "cloudStrict": false,
   "cloudRequireAttribution": true,
   "_why_cloudRequireAttribution": "2026-12-21 DSC-0093 (owner): strict for every workspace - a cloud result that carries no sha (a runner older than spec v2) decides nothing and exits 65. Turned on after the attesting runner (runner-agent f3b3716aed9e4355) was rolled out; a suspended VM that is resumed without a stop + start still runs its old agent and is rejected until restarted.",
+  "cloudHealNoReset": ["brivio"],
+  "_why_cloudHealNoReset": "2026-12-28 (coordinator 2b67e1b5, interim until ticket 73): no client heal RESETS a RUNNING workspace of these stems (a name, or a stem covering its -bN members); a SUSPENDED one is still resumed. Between two jobs the shared heartbeat is as old as the previous claim and the busy marker is gone, so a waiting client read 'stale and idle' and its reset killed a job claimed seconds earlier (ws-brivio 17:11Z, ws-brivio-b2 17:47Z). A manual heal needs busy, heartbeat AND the newest claimed all older than the stall.",
+  "cloudJanitorSkip": ["brivio-b1"],
+  "_why_cloudJanitorSkip": "2026-12-28 ticket 73(f) (coordinators 2b67e1b5 + 1eb71492): members the queue janitor never drains and never fills (a name, or a stem covering its -bN members). brivio-b1 runs land gates only: at 17:46:20Z the janitor moved 0f53bf there from brivio-b2 and it died at checkout (exit 128).",
   "cloudEligibleResources": ["build", "verify"],
   "cloudPreferKinds": ["typecheck", "test", "lint", "build", "next-build", "gate-script"],
   "cloudAutoscale": {
@@ -485,7 +506,7 @@
     "maxNodesPerWs": 6,
     "maxNodesPerStem": {
       "agentq-win": 1,
-      "brivio": 1
+      "brivio": 3
     },
     "cooldownMin": 4,
     "idleDeleteHours": 72,
@@ -517,6 +538,6 @@
         "serviceAccount": "devcloud-ws@dragos-devcloud.iam.gserviceaccount.com"
       }
     ],
-    "_why": "2026-12-17 cloud lane elasticity (owner): reserve = parked nodes KEPT per group; autoscaler = ps/devcloud/devcloud-autoscale.ps1 + task codai-cloud-autoscale. 2026-12-24 (owner): lanes live in the devcloud project dragos-devcloud, one lane per EU region (codai-b2 west1, codai-b3 north1, brivio west9, agentq-lx west8, agentq-win west12, frontiers west2, watch-faces west3); bursts only in the free dragos-devcloud cells of burstTargets, never in codai-training (training/CI quota). brivio and agentq-win never burst (shallow client clone / Windows). 2026-12-24 (owner): Azure carries ephemeral capacity - the small lanes burst FIRST into an enrolled Azure subscription (8 vCPU per cell, self-deleting node, azure-estate.ps1 / az-provision.ps1); codai keeps the 32-vCPU GCE cells."
+    "_why": "2026-12-17 cloud lane elasticity (owner): reserve = parked nodes KEPT per group; autoscaler = ps/devcloud/devcloud-autoscale.ps1 + task codai-cloud-autoscale. 2026-12-24 (owner): lanes live in the devcloud project dragos-devcloud, one lane per EU region (codai-b2 west1, codai-b3 north1, brivio west9, agentq-lx west8, agentq-win west12, frontiers west2, watch-faces west3); bursts only in the free dragos-devcloud cells of burstTargets, never in codai-training (training/CI quota). agentq-win never bursts (Windows); brivio did not burst while its client clone was shallow - unshallowed 2026-12-28 ~02:35Z, so (owner, 03:02Z) up to 3 brivio nodes, reserve 0. 2026-12-24 (owner): Azure carries ephemeral capacity - the small lanes burst FIRST into an enrolled Azure subscription (8 vCPU per cell, self-deleting node, azure-estate.ps1 / az-provision.ps1); codai keeps the 32-vCPU GCE cells."
   }
 }

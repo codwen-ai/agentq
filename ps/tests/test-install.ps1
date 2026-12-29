@@ -162,6 +162,33 @@ try {
   Check '3e a scalar the checkout made an array takes the checkout value (shape change propagates)' ($code -eq 0 -and ($gv -join ',') -eq ($sv -join ',') -and $o -match 'changed cloudWorkspaces\.vitals') "got=$($gv -join ',') || $o"
   Check '3e the shape change is in sync afterwards (a re-install changes nothing)' ((Install $Src @('-Check')) -match 'in sync')
 
+  # 3e2. the REVERSE shape (2026-12-28): the devcloud autoscaler's Add-ConfigMember appends each new pool member to the
+  # LIVE `cloudWorkspaces.<ws>`, so the live value became an ARRAY holding the checkout's scalar (["brivio","brivio-b1",
+  # "brivio-b2"] vs "brivio"). The shape branch took the checkout's scalar - dropping the members from placement - and the
+  # config-union guard (3g) therefore refused EVERY install. That live array is growth (as in 3c) and is kept; a live
+  # array WITHOUT the checkout's scalar is still a real change and still refused. Mutation: drop $liveGrew in
+  # Merge-ConfigMap and 3e2-a/3e2-b go red.
+  $ws2 = @($srcCfg['cloudWorkspaces'].Keys | Where-Object { $srcCfg['cloudWorkspaces'][$_] -is [string] }) | Select-Object -First 1
+  Check '3e2 the fixture: the checkout has a scalar cloudWorkspaces entry' ([bool]$ws2) "keys=$(@($srcCfg['cloudWorkspaces'].Keys) -join ',')"
+  $one = "$($srcCfg['cloudWorkspaces'][$ws2])"
+  $cw = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
+  $cw['cloudWorkspaces'][$ws2] = @($one, "$one-b1", "$one-b2")
+  [IO.File]::WriteAllText($cfgDst, ($cw | ConvertTo-Json -Depth 8))
+  $o = Install $Src @('-Check')
+  Check '3e2-a -Check: a live array the autoscaler grew from the checkout scalar is in sync (no CONFIG change)' ($code -eq 0 -and $o -match 'in sync' -and $o -notmatch 'CONFIG:') $o
+  $o = Install $Src @('-SkipTests')
+  $cw2 = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
+  Check '3e2-b an install with no accept is not refused and keeps the live members' ($code -eq 0 -and (@($cw2['cloudWorkspaces'][$ws2]) -join ',') -eq "$one,$one-b1,$one-b2") "got=$(@($cw2['cloudWorkspaces'][$ws2]) -join ',') || $o"
+  $cw2['cloudWorkspaces'][$ws2] = @('other-ws', 'other-ws-2')
+  [IO.File]::WriteAllText($cfgDst, ($cw2 | ConvertTo-Json -Depth 8))
+  $ctlSha = Sha $cfgDst
+  $o = Install $Src @('-SkipTests')
+  Check '3e2-c control: a live array WITHOUT the checkout scalar is still refused (exit 4), the live config untouched' ($code -eq 4 -and $o -match "cloudWorkspaces\.$([regex]::Escape($ws2))" -and (Sha $cfgDst) -eq $ctlSha) $o
+  $cw3 = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
+  $cw3['cloudWorkspaces'][$ws2] = $one
+  [IO.File]::WriteAllText($cfgDst, ($cw3 | ConvertTo-Json -Depth 8))
+  Check '3e2 the fixture is back in sync for the cases below' ((Install $Src @('-Check')) -match 'in sync')
+
   # 3f. an array of OBJECTS (2026-12-24): `cloudAutoscale.burstTargets` = [{project, zone, ...}] was the
   # first one, and the union compared its items by reference - a parsed map is a new instance on every read,
   # so every install re-appended all of them (3 -> 6 -> 9) and the config was never in sync. Items compare
@@ -402,6 +429,44 @@ try {
   $hit10d = @($own.Values | Where-Object { (Sha (Join-Path $dst10d $_)) -ne $seed10d[$_] })
   Check '10d ... and nothing was written: the 3 seeded files are the only files, byte-identical' ($files10d.Count -eq 3 -and $hit10d.Count -eq 0) "files=$($files10d.Count) changed=$($hit10d -join ', ')"
   Check '10e -Check from that map is refused too (a report never blesses an owned destination)' ($c10e -eq 5) "exit=$c10e :: $o10e"
+
+  # 11. -RepoSuites passes from the gate cache (2026-12-29). An install of what just landed ran the land's own gate list
+  # again on the same bytes (15-60 min). The helper is read from the installer text, like 7; a fixture repo decides.
+  $vblock = [regex]::Match($text, '(?s)# --- gate verdict for an install \(begin\).*?# --- gate verdict for an install \(end\) ---').Value
+  Check '11 the verdict helper is in the installer' ($vblock -match 'function Find-InstallGateVerdict')
+  if ($vblock) {
+    Invoke-Expression $vblock
+    . (Join-Path $Src 'bin\agentq-gate-cache.ps1')
+    $fx11 = Join-Path $tmp 'fx11'   # the leaf names the repo, as for a real clone
+    New-Item -ItemType Directory -Force (Join-Path $fx11 'ps\bin') | Out-Null
+    git -C $fx11 init -q -b main; git -C $fx11 config user.email t@t; git -C $fx11 config user.name t
+    $cfg11 = Join-Path $fx11 'ps\bin\agentq-config.json'
+    [IO.File]::WriteAllText($cfg11, '{"gateSuites":{"fx11":["s1","s2"]},"gateCacheExclude":{"fx11":[".agentq/**"]}}')
+    [IO.File]::WriteAllText((Join-Path $fx11 'a.txt'), 'a')
+    git -C $fx11 add -- a.txt ps/bin/agentq-config.json; git -C $fx11 commit -q -m init
+    $keepHome = $env:AGENTQ_HOME; $env:AGENTQ_HOME = Join-Path $tmp 'coord11'
+    try {
+      $v0 = Find-InstallGateVerdict $fx11 $cfg11
+      Check '11a no record: no verdict, and it says why' (-not $v0.hit -and $v0.key -eq 'fx11' -and "$($v0.why)" -match 'no green record') "$($v0.why)"
+      $null = Write-AqGateGreen 'fx11' $v0.fp @('s1') 'test-install' 1 24
+      $v1 = Find-InstallGateVerdict $fx11 $cfg11
+      Check '11b a record of only part of the gate list is no verdict' (-not $v1.hit) "$($v1.why)"
+      $null = Write-AqGateGreen 'fx11' $v0.fp @('s1', 's2') 'test-install' 1 24
+      $v2 = Find-InstallGateVerdict $fx11 $cfg11
+      Check '11c a record of the whole gate list for this exact content is the verdict' ([bool]$v2.hit -and $v2.suites.Count -eq 2) "$($v2.why)"
+      [IO.File]::WriteAllText((Join-Path $fx11 'a.txt'), 'changed')
+      $v3 = Find-InstallGateVerdict $fx11 $cfg11
+      Check '11d changed content (a modified file) is no verdict' (-not $v3.hit -and "$($v3.why)" -match 'uncommitted') "$($v3.why)"
+      git -C $fx11 checkout -q -- a.txt
+      $env:AGENTQ_GATE_NO_CACHE = '1'
+      try { $v4 = Find-InstallGateVerdict $fx11 $cfg11 } finally { Remove-Item Env:AGENTQ_GATE_NO_CACHE -ErrorAction SilentlyContinue }
+      Check '11e AGENTQ_GATE_NO_CACHE=1 turns it off' (-not $v4.hit -and "$($v4.why)" -match 'off') "$($v4.why)"
+    } finally { if ($null -ne $keepHome) { $env:AGENTQ_HOME = $keepHome } else { Remove-Item Env:AGENTQ_HOME -ErrorAction SilentlyContinue } }
+  }
+  $iFind = $text.IndexOf('Find-InstallGateVerdict (Split-Path')
+  $iHit = $text.IndexOf("Write-AqGateCacheEvent @{ event = 'gate-cache-hit'")
+  $iSkip = if ($iFind -ge 0) { $text.IndexOf('$alreadyGreen = $true', $iFind) } else { -1 }
+  Check '11f only -RepoSuites (never -Full) consults the verdict, and the hit is journaled before the suites are skipped' ($text -match 'if \(-not \$alreadyGreen -and \$RepoSuites -and -not \$Full\)' -and $iFind -gt 0 -and $iHit -gt $iFind -and $iSkip -gt $iHit) "find=$iFind hit=$iHit skip=$iSkip"
 } finally {
   Remove-Item Env:AGENTQ_INSTALL_DIR -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

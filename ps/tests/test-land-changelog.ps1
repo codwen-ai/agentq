@@ -117,6 +117,83 @@ try {
   git -C $repo fetch -q origin
   Check 'small CHANGELOG: the entry is on dev' ((BlobText 'origin/dev:packages/webhooks/CHANGELOG.md').Contains('0.1.1'))
 
+  # --- 2c. tracker CSVs merge row by row through the repo's declared driver (ADR 0038 L3b) -----------
+  # Two lands that edit ADJACENT rows of one CSV conflict in git's text merge. The repo's .gitattributes names a
+  # driver; with agentq's landMergeDrivers.<repo> declaring it, the land passes `-c merge.<n>.driver` (read from
+  # origin/dev, never from the topic) and both rows land. Without the key git's text merge applies, as before.
+  git -C $repo fetch -q origin
+  git -C $repo checkout -q -B dev origin/dev 2>$null
+  $drvText = @'
+import { readFileSync, writeFileSync } from 'node:fs';
+const [o, a, b] = process.argv.slice(2);
+const rows = (p) => readFileSync(p, 'utf8').split('\n').filter((l) => l !== '');
+const key = (l) => l.split(',')[0];
+const O = new Map(rows(o).map((l) => [key(l), l]));
+const B = new Map(rows(b).map((l) => [key(l), l]));
+let conflict = false;
+const out = rows(a).map((l) => {
+  const k = key(l), lo = O.get(k), lb = B.get(k);
+  if (lo === undefined || lb === undefined || lb === lo || lb === l) return l;
+  if (l === lo) return lb;
+  conflict = true;
+  return l;
+});
+writeFileSync(a, out.join('\n') + '\n');
+process.exit(conflict ? 1 : 0);
+'@
+  New-Item -ItemType Directory -Force (Join-Path $repo 'scripts\ci'), (Join-Path $repo 'plan') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $repo 'scripts\ci\row-merge.mjs'), $drvText.Replace("`r`n", "`n"), $utf8)
+  [IO.File]::WriteAllText((Join-Path $repo '.gitattributes'), "plan/**/*.csv merge=csvrow`n", $utf8)
+  [IO.File]::WriteAllText((Join-Path $repo 'plan\track.csv'), "id,status`nr1,todo`nr2,todo`nr3,todo`nr4,todo`nr5,todo`n", $utf8)
+  git -C $repo add .gitattributes scripts plan; git -C $repo commit -qm 'tracker csv + its row driver'; git -C $repo push -q origin dev 2>$null
+  function Set-Row([string]$dir, [string]$id, [string]$status, [string]$file = 'plan\track.csv') {
+    $p = Join-Path $dir $file
+    [IO.File]::WriteAllText($p, ([IO.File]::ReadAllText($p, $utf8) -replace "(?m)^$id,[^\n]*", "$id,$status"), $utf8)
+  }
+  NewTopic 'csv1'; Set-Row $tw 'r2' 'done-topic'; git -C $tw commit -qam 'csv1: r2'; git -C $tw push -q origin csv1 2>$null
+  git -C $repo pull -q --no-rebase origin dev 2>$null; Set-Row $repo 'r3' 'done-dev'; git -C $repo commit -qam 'dev: r3'; git -C $repo push -q origin dev 2>$null
+  $o = AQ land -Branch csv1 -Onto dev -Purpose 'csv adjacent rows, no driver declared'
+  Check 'csv: without landMergeDrivers an adjacent-row edit conflicts (exit 5), as before' ($code -eq 5) "$code :: $o"
+  $evNone = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'land-merge-drivers' })
+  Check 'csv: a repo with no landMergeDrivers entry journals no driver (every land so far)' ($evNone.Count -eq 0) ($evNone | ConvertTo-Json -Compress -Depth 5)
+  $cfgKeep = Get-Content $cfg -Raw
+  $c2 = $cfgKeep | ConvertFrom-Json -AsHashtable
+  $c2['landMergeDrivers'] = @{ repo = @{ csvrow = @{ name = 'row merge (test)'; script = 'scripts/ci/row-merge.mjs'; command = 'node {script} %O %A %B %P' } } }
+  ($c2 | ConvertTo-Json -Depth 10) | Set-Content $cfg
+  try {
+    NewTopic 'csv2'; Set-Row $tw 'r4' 'done-topic'; git -C $tw commit -qam 'csv2: r4'; git -C $tw push -q origin csv2 2>$null
+    git -C $repo pull -q --no-rebase origin dev 2>$null; Set-Row $repo 'r5' 'done-dev'; git -C $repo commit -qam 'dev: r5'; git -C $repo push -q origin dev 2>$null
+    $o = AQ land -Branch csv2 -Onto dev -Purpose 'csv adjacent rows, driver declared'
+    Check 'csv: with landMergeDrivers the adjacent-row land lands (exit 0)' ($code -eq 0) "$code :: $o"
+    git -C $repo fetch -q origin
+    $landed = BlobText 'origin/dev:plan/track.csv'
+    Check 'csv: both rows are on dev, merged row by row, no markers' (($landed -match '(?m)^r4,done-topic$') -and ($landed -match '(?m)^r5,done-dev$') -and ($landed -notmatch '<<<<<<<')) $landed
+    $blob = "$(git -C $repo rev-parse 'origin/dev:scripts/ci/row-merge.mjs')".Trim()
+    $ev = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'land-merge-drivers' })
+    Check 'csv: the land journals the driver it merged with, once, read from origin/dev (its blob id)' (($ev.Count -eq 1) -and ("$($ev[0].drivers)" -match [regex]::Escape($blob))) ($ev | ConvertTo-Json -Compress -Depth 5)
+  } finally { Set-Content $cfg $cfgKeep }
+
+  # --- 2d. the main clone's checkout may lag origin/dev: the merges read origin/dev's attributes -----------
+  # The precheck, the pre-gate and the batch absorb run merge-tree in the main clone, whose worktree .gitattributes
+  # can be older than origin/<onto>. With a driver declared, agentq passes --attr-source=origin/<onto> (git >= 2.42),
+  # so they merge as the land slot will. Here origin/dev learns a new pattern that the main clone's checkout lacks.
+  NewTopic 'attrs'
+  [IO.File]::WriteAllText((Join-Path $tw '.gitattributes'), "plan/**/*.csv merge=csvrow`ndocs/**/*.csv merge=csvrow`n", $utf8)
+  New-Item -ItemType Directory -Force (Join-Path $tw 'docs') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $tw 'docs\rows.csv'), "id,status`nd1,todo`nd2,todo`nd3,todo`n", $utf8)
+  git -C $tw add .gitattributes docs; git -C $tw commit -qm 'docs csv + its pattern'; git -C $tw push -q origin HEAD:dev 2>$null
+  Check 'attr: the main clone''s checkout lags origin/dev (no docs pattern in its .gitattributes)' (-not ([IO.File]::ReadAllText((Join-Path $repo '.gitattributes'), $utf8) -match 'docs/')) ''
+  NewTopic 'csv3'; Set-Row $tw 'd2' 'done-topic' 'docs\rows.csv'; git -C $tw commit -qam 'csv3: d2'; git -C $tw push -q origin csv3 2>$null
+  NewTopic 'attrsdev'; Set-Row $tw 'd3' 'done-dev' 'docs\rows.csv'; git -C $tw commit -qam 'dev: d3'; git -C $tw push -q origin HEAD:dev 2>$null
+  ($c2 | ConvertTo-Json -Depth 10) | Set-Content $cfg
+  try {
+    $o = AQ land -Branch csv3 -Onto dev -Purpose 'csv adjacent rows, the pattern newer on origin than in the main clone'
+    Check 'attr: the land merges with origin/dev''s attributes, not the main clone''s older ones (exit 0)' ($code -eq 0) "$code :: $o"
+    git -C $repo fetch -q origin
+    $landed = BlobText 'origin/dev:docs/rows.csv'
+    Check 'attr: both docs rows are on dev' (($landed -match '(?m)^d2,done-topic$') -and ($landed -match '(?m)^d3,done-dev$')) $landed
+  } finally { Set-Content $cfg $cfgKeep }
+
   # --- 3. backup refused by origin -> verified local bundle, nothing wedged -----------------
   $hook = Join-Path $bare 'hooks\pre-receive'
   $hookText = @'

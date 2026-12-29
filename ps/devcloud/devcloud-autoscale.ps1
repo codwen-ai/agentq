@@ -26,6 +26,8 @@ TRIGGERS
            (wedge-reset a stalled node, delete parked members beyond the reserve and past
            idleDeleteHours), refresh the loadmap, raise the disk alarm when freeGB is below the floor.
   Default  -Ws <name> without -All/-Demand = one janitor pass for that group.
+  ONE PASS AT A TIME (2026-12-28): every trigger takes a machine-wide pass lock first; a pass that finds it held
+           journals 'autoscale-skip' and exits 0, and a lock left by a dead pass is taken over ('autoscale-pass-abandoned').
 
 POLICY (config `cloudAutoscale`, all optional; defaults = the 2026-12-17 owner decision)
   enabled            true
@@ -366,10 +368,11 @@ function Get-AutoPolicy([string]$ws) {
   }
   if ($CooldownMin -ge 0) { $p.cooldownMin = $CooldownMin }
   if ($MaxNodes -gt 0) { $p.maxNodesPerWs = $MaxNodes }
-  # Per-stem cap (2026-12-24), e.g. { "agentq-win": 1, "brivio": 1 }: a burst is cloned onto the policy's
+  # Per-stem cap (2026-12-24), e.g. { "agentq-win": 1 }: a burst is cloned onto the policy's
   # Linux bootImage, so a Windows lane must never burst (ws-agentq-win-b1/b2 were Linux VMs labelled
-  # os=windows), and a lane whose client clone is shallow (brivio) needs a seeded /work checkout that a
-  # fresh burst does not have. Cap 1 = the primary only: it is still resumed, never cloned.
+  # os=windows), and a lane whose client clone is shallow needs a seeded /work checkout that a fresh burst
+  # does not have (brivio until its clone was unshallowed on 2026-12-28; now capped at 3 by the owner).
+  # Cap 1 = the primary only: it is still resumed, never cloned.
   if ($auto -and $auto.PSObject.Properties['maxNodesPerStem'] -and $auto.maxNodesPerStem -and $auto.maxNodesPerStem.PSObject.Properties[$ws]) { $p.maxNodesPerWs = [int]$auto.maxNodesPerStem.PSObject.Properties[$ws].Value }
   if ($IdleDeleteHours -gt 0) { $p.idleDeleteHours = $IdleDeleteHours }
   $p
@@ -823,6 +826,27 @@ $stems = @()
 if ($All) { $stems = @($registry.Keys | ForEach-Object { Get-WsStem $_ } | Sort-Object -Unique) }
 elseif ($Ws) { $stems = @(Get-WsStem $Ws) }
 if ($Demand -and -not $Ws) { Warn 'devcloud-autoscale: -Demand needs -Ws <name>'; exit 2 }
+# ONE PASS AT A TIME, machine-wide (2026-12-28, P2 (a-i)). Every entry point - the scheduled -All janitor, the -Demand
+# pass agentq-cloud starts DETACHED on every submit, a manual -Ws tick - plans from the same live registry and state,
+# and nothing stopped two of them overlapping: on 12-25 three passes from two invokers each computed the next name
+# `codai-b4` from a registry the others had not updated yet and created it in three zones; two of the VMs were never
+# registered and blocked two burst cells for days. A second pass now SKIPS at once (journaled, exit 0): the running
+# pass acts on the same inputs, and the next submit or tick plans again. A lock left by a pass that died is taken
+# over (the OS marks it abandoned) and journaled - a dead pass must never wedge scaling. Scoped by AGENTQ_HOME like
+# the journal mutex, so a sandboxed run never contends with the live autoscaler.
+$passMode = if ($All) { 'all' } elseif ($Demand) { 'demand' } else { 'ws' }
+$script:PassLock = [Threading.Mutex]::new($false, "Global\devcloud-autoscale-pass$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })")
+$script:PassOwned = $false
+try { $script:PassOwned = $script:PassLock.WaitOne(0) }
+catch [Threading.AbandonedMutexException] {
+  $script:PassOwned = $true
+  Write-Journal @{ event = 'autoscale-pass-abandoned'; mode = $passMode; ws = "$Ws"; reason = 'the previous pass died holding the pass lock; taken over' }
+}
+if (-not $script:PassOwned) {
+  Write-Journal @{ event = 'autoscale-skip'; mode = $passMode; ws = "$Ws"; reason = 'skip: another pass is running' }
+  Say 'autoscale: skip: another pass is running'
+  exit 0
+}
 $docs = @()
 # The fleet snapshot costs two gcloud calls (all queue depths + all VM states); every group reuses it,
 # including a targeted -Ws tick. A snapshot that failed degrades to the old per-member reads.
@@ -879,4 +903,5 @@ if ($All -and $Apply -and -not $Demand) {
   }
 }
 if ($Json) { [Console]::Out.WriteLine(($docs | ConvertTo-Json -Depth 8)) }
+if ($script:PassOwned) { try { $script:PassLock.ReleaseMutex() } catch {} }
 exit $script:Fail

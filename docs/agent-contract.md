@@ -64,6 +64,13 @@ Public repository: no secrets, no private repo names, no machine-specific paths 
    A lease is ended involuntarily only when agentq itself judges it stale - its holder SESSION's beat counts, its
    owner pid alone never does - and only the holder may write in its slot (`commit`, `publish`, `run` refuse
    anyone else with exit 3).
+   **No secret-shaped file leaves the machine in a backup** (ADR 0039): every snapshot that includes untracked
+   files (slot backups, git-autosync's snapshots, wip snapshots, the worktree park backup, the cloud delta patch)
+   leaves out `.env*`, `*.env.*`, `*env*.bak`, `*.pem`, `*.key`, `id_rsa`-style keys, `*credentials*.json`,
+   `*service-account*.json`, `*.p12`/`*.pfx`. Before a reset or a removal it copies them, hash-verified, to
+   `%LOCALAPPDATA%\agentq\held-secrets\<repo>\<slot>\` (journal `backup-secret-held`). gitleaks must pass whatever
+   is pushed or uploaded; a finding, or gitleaks unable to run, keeps it on this machine (`backup-push-blocked`,
+   `cloud-patch-blocked`). Never commit a secret to work around it, and never "push anyway".
 10. **A design decision goes to `docs/adr/NNNN-<slug>.md`** before the code, and it must record what was
     measured. A correction is an edit to that ADR, not a new one: mark the row FIXED with the date, the
     measurement and the suite name, or mark it NOT A DEFECT with the code evidence that says so. Read the

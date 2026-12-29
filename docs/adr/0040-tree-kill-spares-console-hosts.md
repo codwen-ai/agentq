@@ -35,10 +35,11 @@ heap view every GUI process maps) or by memory.
    is never skipped.
 2. **Sites switched:** run-build WEDGED-HARD, `jobs kill`, run-all's suite timeout, reap-terminals' signal helper,
    term-interrupt's child kill, nudge-parallel's overrun, and the timeouts of the doctor's git-autosync run,
-   agentq-sync's daemon doctor, the land verdict check, dev-ssh and the autoscaler's estate tick - every child there
-   owns a console (`CreateNoWindow` or a hidden `Start-Process`). Left as they are: kills of children that inherit
-   the caller's console (no host in their tree: git-autosync's and agentq-v2's bounded git, the autoscaler's gcloud
-   call) and `agentq.ps1 -ListLive` (another session's uncommitted edit is in that file; switch it when that lands).
+   agentq-sync's daemon doctor, the land verdict check, dev-ssh, the autoscaler's estate tick and `agentq.ps1`'s
+   cloud-gate `-ListLive` probe (switched 2026-12-29, once the uncommitted edit another session had left in that file
+   was landed) - every child there owns a console (`CreateNoWindow` or a hidden `Start-Process`). Left as they are:
+   kills of children that inherit the caller's console (no host in their tree: git-autosync's and agentq-v2's bounded
+   git, the autoscaler's gcloud call).
 3. **Evidence for the kills agentq does not own.** The console-flash catcher (v9) remembers every console host with
    its owner and the owner's command line; when one vanishes it keeps the moment and what vanished with it, and a
    client left behind is logged as `DEADCONSOLE` with `hostOwner` / `hostOwnerCmd` / `hostGoneAt` /

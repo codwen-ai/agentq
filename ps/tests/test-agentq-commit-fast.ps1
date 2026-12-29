@@ -140,6 +140,33 @@ try {
   Check '8 the mixed commit still succeeds' ($c8 -eq 0 -and $o8 -match 'committed') "exit=$c8`n$o8"
   Check '8 it warns for the dirty path' ($o8 -match 'WARNING -Paths b\.txt') $o8
   Check '8 it does NOT warn for the clean path' ($o8 -notmatch 'WARNING -Paths d\.txt') $o8
+
+  # 9. Ticket 63 (2026-12-28): `agentq commit` pushes in its own process, so the HUSKY=0 / SKIP_HOOKS a caller sets for
+  #    the COMMIT (the os-error-448 allowance) silenced the PRE-PUSH hook too - husky 9 exits 0 at once
+  #    (`[ "${HUSKY-}" = "0" ] && exit 0`); 5 brivio pushes went out unhooked that day. The push must run the real
+  #    hook and say so; the commit step keeps the caller's choice (a husky-style pre-commit stays skipped).
+  $bare9 = Join-Path $tmp 'origin9.git'; $repo9 = Join-Path $tmp 'repo9'
+  git init -q --bare -b main $bare9
+  git init -q -b main $repo9
+  [IO.File]::WriteAllText("$repo9\a.txt", "a`n"); git -C $repo9 add a.txt; git -C $repo9 commit -qm init
+  git -C $repo9 remote add origin $bare9; git -C $repo9 push -q -u origin main 2>$null
+  $ran9 = ($tmp -replace '\\', '/')
+  foreach ($h in 'pre-push', 'pre-commit') {
+    [IO.File]::WriteAllText("$repo9\.git\hooks\$h", "#!/bin/sh`n[ `"`${HUSKY-}`" = `"0`" ] && exit 0`n[ -n `"`${SKIP_HOOKS-}`" ] && exit 0`necho ran >> '$ran9/$h.ran'`nexit 0`n")
+  }
+  $env:AGENTQ_SESSION = 'agent-9'; $env:HUSKY = '0'; $env:SKIP_HOOKS = '1'
+  Push-Location $repo9
+  try {
+    [IO.File]::WriteAllText("$repo9\e.txt", "e1`n")
+    $o9 = @(& pwsh -NoProfile -File $Aq commit -Purpose 'husky-0 commit' -Message 'test:nine' -Paths 'e.txt' 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $c9 = $LASTEXITCODE
+  } finally { Pop-Location; Remove-Item Env:\HUSKY, Env:\SKIP_HOOKS -ErrorAction SilentlyContinue }
+  $remote9 = @(& git --git-dir=$bare9 log --oneline -2 2>$null | ForEach-Object { "$_" }) -join ' | '
+  Check '9 the commit was pushed' ($c9 -eq 0 -and $remote9 -match 'test:nine') "exit=$c9 origin: $remote9`n$o9"
+  Check '9 the PRE-PUSH hook ran although the caller set HUSKY=0 and SKIP_HOOKS' (Test-Path -LiteralPath "$tmp\pre-push.ran") $o9
+  Check '9 the commit step still honoured them (pre-commit skipped)' (-not (Test-Path -LiteralPath "$tmp\pre-commit.ran")) ''
+  $jr9 = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } | Where-Object { $_ -and $_.event -eq 'push-env-scrubbed' })
+  Check '9 the push said so and journalled push-env-scrubbed with both names' ($o9 -match 'removed HUSKY=0, SKIP_HOOKS' -and $jr9.Count -eq 1 -and "$(@($jr9[0].vars) -join ',')" -eq 'HUSKY=0,SKIP_HOOKS') "journal: $($jr9 | ConvertTo-Json -Compress -Depth 3)`n$o9"
 } finally {
   Pop-Location
   foreach ($p in @($p1, $p3)) { if ($p -and -not $p.HasExited) { $p.Kill() } }

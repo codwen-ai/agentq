@@ -1133,18 +1133,7 @@ async function runJob(spec) {
         phases.install = Math.round((Date.now() - s) / 100) / 10;
         // --- run
         s = Date.now();
-        // DEVCLOUD_JOB_ID / DEVCLOUD_BUCKET: a job script may upload artefacts to jobs/<id>/ (watch-faces cloud-job.ps1).
-        const env = {
-            ...process.env,
-            CI: "1",
-            FORCE_COLOR: "0",
-            NODE_OPTIONS: process.env.NODE_OPTIONS || "--max-old-space-size=16384",
-            DEVCLOUD_JOB_ID: spec.id,
-            DEVCLOUD_BUCKET: cfg.bucket,
-            ...(spec.env || {}),
-        };
-        if (turboToken && !env.TURBO_TOKEN)
-            Object.assign(env, { TURBO_API: cfg.turboApi, TURBO_TEAM: "dragos", TURBO_TOKEN: turboToken });
+        const env = jobEnv(spec, cfg, turboToken);
         append(`\n[devcloud] run on ${cfg.name} (${os.cpus().length} vCPU): ${spec.cmd}\n`);
         if (isWin) {
             const js = path.join(cfg.tmp, `devcloud-job-${spec.id}.ps1`);
@@ -1328,6 +1317,30 @@ async function processNext(hooks = {}) {
         if (hooks.finished) await hooks.finished(spec, ctx);
     }
     return { state: "ran", id: spec.id, exit };
+}
+
+/**
+ * The environment a job runs in (`base` is the runner's own). DEVCLOUD_JOB_ID / DEVCLOUD_BUCKET: a job script may upload
+ * artefacts to jobs/<id>/ (watch-faces cloud-job.ps1).
+ * SHLVL (ticket 71, 2026-12-28): the runner is a systemd service, so without it a job's `bash -l` starts at SHLVL=1, and on
+ * the `exit` builtin a login shell reads ~/.bash_logout - Ubuntu's runs `clear_console -q` at SHLVL=1, which fails with no
+ * tty, and under errexit that failure REPLACED the job's exit code with 1 (V brivio-b1: `set -e; exit 0` -> 1, exit 64 ->
+ * 1, exit 124 -> 1). As the first shell level the runner sets 1, so the job's shell is at 2. A job's own env still wins.
+ */
+export function jobEnv(spec, cfg, turboToken, base = process.env) {
+    const env = {
+        ...base,
+        CI: "1",
+        FORCE_COLOR: "0",
+        SHLVL: "1",
+        NODE_OPTIONS: base.NODE_OPTIONS || "--max-old-space-size=16384",
+        DEVCLOUD_JOB_ID: spec.id,
+        DEVCLOUD_BUCKET: cfg.bucket,
+        ...(spec.env || {}),
+    };
+    if (turboToken && !env.TURBO_TOKEN)
+        Object.assign(env, { TURBO_API: cfg.turboApi, TURBO_TEAM: "dragos", TURBO_TOKEN: turboToken });
+    return env;
 }
 
 /**

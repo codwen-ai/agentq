@@ -75,6 +75,11 @@ EXIT  remote exit code; 3 = timed out waiting after submit; 4 = workspace unavai
   client's own exit for a result.json that is not this submission's (see ATTRIBUTION). 66 = this client's
   exit for a result.json that says 0 while the log never got the runner's own `[devcloud] exit 0`
   trailer, re-read 3 x 2 s (the final upload was lost): incomplete evidence, re-run - never a pass.
+  67 (ADR 0037) = the MEMBER running the job was lost under it - GCE stopped the VM (maxRunDuration), or its runner died
+  or restarted - read from jobs/<id>/alive once claimed (every 30 s, AGENTQ_CLOUD_MEMBER_CHECK_SEC; 0 = off). Nothing
+  judged the work: re-run on another member. The member is parked 10 min (cloud-down/<ws>.json). Every wait without a
+  result ends with ONE line `[agentq-cloud] <id> no result: claimed=<true|false> host=<h> cause=<member-lost|stall|
+  deadline> quiet=<n>s`, and only an UNCLAIMED job's spec is re-marked abandoned in the queue.
 #>
 $Ws = 'codai'; $Purpose = $null; $Lane = 'gate'; $TimeoutMin = 60; $RepoArg = $null; $NoPatch = $false
 $Status = $false; $Suspend = $false; $Json = $false; $Project = $null; $Zone = $null; $CtlProject = 'dragos-devcloud'; $NoInstall = $false
@@ -135,6 +140,10 @@ Set-StrictMode -Version 3
 # belongs to (link: AGENTQ_JOB_ID, set by job-run - see the note there). Dot-sourcing is how every
 # other job script loads it; the library defines functions only.
 . (Join-Path $PSScriptRoot 'agentq-jobs-lib.ps1')
+# SECURITY P0 (2026-12-28): the delta patch carries untracked files to the GCS jobs bucket and the VM, so it applies the
+# same secret filter as every snapshot (agentq-secret-filter.ps1): secret-shaped untracked names never enter it, and
+# gitleaks must pass the patch before it is uploaded.
+. (Join-Path $PSScriptRoot 'agentq-secret-filter.ps1')
 
 # -Cancel <jobid>: write the cancellation marker and return, before anything touches a workspace.
 # Deliberately independent of -Ws and of the registry: the marker lives at a FIXED bucket path, so a
@@ -162,6 +171,8 @@ if ($Cancel) {
 # zone = region, resourceGroup = its own group): it deletes itself when idle, so the client never calls a
 # lifecycle op on it - its state is its heartbeat (Get-AzureNodeStatus).
 $Registry = @{ codai = @{ project = 'codai-training'; zone = 'europe-west4-a' }; 'vitals-win' = @{ project = 'codai-training'; zone = 'europe-west4-a' } }
+$HealNoResetList = @()
+$HealSettleSec = 30
 try {
   $cfgPath = if ($env:AGENTQ_CONFIG) { $env:AGENTQ_CONFIG } else { Join-Path $PSScriptRoot 'agentq-config.json' }
   if (Test-Path -LiteralPath $cfgPath) {
@@ -176,6 +187,10 @@ try {
     if ($aw -and "$($aw.Value)" -match '^\d+$') { $AsyncResumeWaitSec = [int]$aw.Value }
     $wf = $cfgObj.PSObject.Properties['cloudWakeFirstHealMin']
     if ($wf -and "$($wf.Value)" -match '^\d+(\.\d+)?$') { $WakeFirstHealMin = [double]$wf.Value }
+    $hnr = $cfgObj.PSObject.Properties['cloudHealNoReset']
+    if ($hnr -and $hnr.Value) { $HealNoResetList = @($hnr.Value | ForEach-Object { "$_" }) }
+    $hss = $cfgObj.PSObject.Properties['cloudHealSettleSec']
+    if ($hss -and "$($hss.Value)" -match '^\d+$') { $HealSettleSec = [int]$hss.Value }
   }
 } catch { [Console]::Error.WriteLine("agentq-cloud: cloudRegistry ignored ($($_.Exception.Message))") }
 if (-not $Registry.ContainsKey($Ws) -and -not ($Project -and $Zone)) { [Console]::Error.WriteLine("agentq-cloud: unknown workspace '$Ws' (known: $($Registry.Keys -join ', '); or pass -Project/-Zone)"); exit 2 }
@@ -263,6 +278,46 @@ function Get-CloudStallAbortReason {
   if (-not $Streamed) { return '' }
   if ($QuietSec -lt $AbortSec) { return '' }
   "the run stopped logging for $([math]::Round($QuietSec / 60.0, 1)) min after streaming output (waited $([math]::Round($WaitedMin, 1)) min): the runner wedged mid-run, so the wait is aborted to free verify:<repo> and gate:machine for other lands"
+}
+# ADR 0037 item 1 (a) + note 7 (c): is the MEMBER that claimed this job lost? A run whose member dies under it never
+# publishes a result, and the client used to wait for the silence abort while the land lock was held. MEASURED
+# 2026-12-27: GCE stopped ws-codai-b2 (maxRunDuration 6 h) 20 s after it claimed land gate 20261227-143303-daa342 (38 min
+# of land:codai hold), and the boot script of ws-agentq-win killed the runner 8 s after it claimed 20261227-174234-1e3a91
+# (15 min until a human cancelled). jobs/<id>/alive (runner clock, rewritten every intervalSec) is the evidence:
+#   vm-stopped       alive older than 9 x intervalSec AND the member VM is not RUNNING;
+#   runner-restarted alive older than 3 x intervalSec AND the member's own node heartbeat (ws/<ws>/nodes/<host>.json) is
+#                    NEWER than alive.at with a state other than busy - a runner that holds a job never writes a non-busy
+#                    heartbeat (its loop sits in processNext), and both times come from the same VM clock;
+#   runner-gone      alive older than 300 s whatever the VM state.
+# No alive object (a runner older than per-job liveness) is never lost, and an unreadable VM state is not a stop: a
+# failed read must never end a healthy run (the 300 s rule is the backstop). Pure, so the suite drives it.
+function Get-CloudMemberLostDecision {
+  param([double]$AliveAgeSec = -1, [double]$IntervalSec = 10, [string]$VmState = '', [string]$AliveAt = '', [string]$NodeHbAt = '', [string]$NodeHbState = '')
+  if ($AliveAgeSec -lt 0) { return @{ lost = $false; cause = ''; why = '' } }
+  $iv = if ($IntervalSec -gt 0) { $IntervalSec } else { 10 }
+  $age = [int][math]::Round($AliveAgeSec)
+  $st = "$VmState".Trim().ToUpperInvariant()
+  if ($AliveAgeSec -gt 9 * $iv -and $st -in @('STOPPING', 'STOPPED', 'TERMINATED', 'SUSPENDING', 'SUSPENDED')) {
+    return @{ lost = $true; cause = 'vm-stopped'; why = "the member VM is $st and the job's alive is $age s old (> 9 x $iv s): the member was stopped under the job" }
+  }
+  if ($AliveAgeSec -gt 3 * $iv -and $NodeHbState -and $NodeHbState -ne 'busy') {
+    $ic = [Globalization.CultureInfo]::InvariantCulture
+    $sty = [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal'
+    $a = [datetime]::MinValue; $h = [datetime]::MinValue
+    if ([datetime]::TryParse($AliveAt, $ic, $sty, [ref]$a) -and [datetime]::TryParse($NodeHbAt, $ic, $sty, [ref]$h) -and $h -gt $a) {
+      return @{ lost = $true; cause = 'runner-restarted'; why = "the member's runner wrote a '$NodeHbState' heartbeat at $NodeHbAt, after the job's last alive ($AliveAt, $age s old): the runner that claimed the job is gone" }
+    }
+  }
+  if ($AliveAgeSec -gt 300) {
+    return @{ lost = $true; cause = 'runner-gone'; why = "the job's alive is $age s old (> 300 s): its runner is gone" }
+  }
+  @{ lost = $false; cause = ''; why = '' }
+}
+# The ONE machine-readable line a wait without a result ends with (ADR 0037 item 1 (e)). The land reads the LAST such line
+# in the gate log (agentq-v2 Get-GateFailureKind, Test-GateMemberLost): claimed=false is a queue timeout, claimed=true a
+# gate that started on a member and went silent. Pure.
+function Get-CloudNoResultLine([string]$JobId, [bool]$Claimed, [string]$HostName, [string]$Cause, [int]$QuietSec = 0) {
+  "[agentq-cloud] $JobId no result: claimed=$(if ($Claimed) { 'true' } else { 'false' }) host=$(if ($HostName) { $HostName } else { '-' }) cause=$Cause quiet=$([math]::Max(0, $QuietSec))s"
 }
 # WHY a cloud run failed, in one line (2026-11-30). A `cloud-fail` row carried `reason` only when the run
 # timed out OR the client threw; a run whose result.json DID arrive but whose command exited non-zero wrote
@@ -591,6 +646,45 @@ function Test-CloudPeerBusy {
   if (-not $Now) { $Now = [DateTime]::UtcNow }
   return (([DateTime]$Now).ToUniversalTime() -lt $until.AddMinutes([math]::Max($GraceMin, 0)))
 }
+# 73 interim (2026-12-28, coordinator 2b67e1b5): no RESET heal on the workspaces in config `cloudHealNoReset`.
+# On the brivio stems a reset twice killed a job claimed seconds earlier (ws-brivio 17:11Z, b2 17:47Z): between
+# two jobs the shared heartbeat is as old as the previous claim and the busy marker is gone, so a waiting client
+# reads 'stale and idle'. `agentq run` cannot pass -NoHeal, hence a config switch. An entry is a workspace name,
+# or a STEM (the name without its -bN suffix, the queue-janitor's grouping) that covers every member.
+function Test-CloudHealNoReset([string]$Ws, $List) {
+  if (-not $Ws) { return $false }
+  $names = @(@($List) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ })
+  if ($names.Count -eq 0) { return $false }
+  $w = $Ws.ToLowerInvariant()
+  $stem = $w -replace '-b\d+$', ''
+  return (@($names | Where-Object { $_ -eq $w -or $_ -eq $stem }).Count -gt 0)
+}
+# Pure: the lifecycle op a due heal takes. RUNNING -> reset, unless resets are off for the workspace;
+# SUSPENDED -> resume (a suspended VM runs no job, so waking it can kill nothing); an Azure node or any other
+# state -> none.
+function Get-CloudHealAction([string]$VmState, [string]$Provider = 'gce', [bool]$NoReset = $false) {
+  if ($Provider -eq 'azure') { return $null }
+  if ($VmState -eq 'RUNNING') { if ($NoReset) { return $null }; return 'reset' }
+  if ($VmState -eq 'SUSPENDED') { return 'resume' }
+  return $null
+}
+# 73(a) (2026-12-28): the re-check right before a reset. The decision's evidence can be a whole backoff old, and a live
+# runner looks stale for the 1-2 s between two jobs (the heartbeat is as old as the previous claim, the busy marker is
+# gone). After a settle pause (cloudHealSettleSec, default 30 s: the idle runner's heartbeat cadence, and long enough for
+# the 17:11Z ws-brivio claim that came 22 s after its reset decision) the caller re-reads; ANY sign of life since the
+# decision abandons the reset. Pure: returns '' to go ahead, else the reason. An unreadable heartbeat now is not
+# evidence of life.
+function Get-CloudHealRecheck([object]$HbAtBefore, [object]$HbAtNow, [bool]$PeerBusyNow = $false, [bool]$ClaimedNow = $false) {
+  if ($ClaimedNow) { return 'the job was claimed meanwhile' }
+  if ($PeerBusyNow) { return 'a job is now in flight (busy marker)' }
+  if ($null -ne $HbAtNow -and "$HbAtNow" -ne '') {
+    $now = ([DateTime]$HbAtNow).ToUniversalTime()
+    if ($null -eq $HbAtBefore -or "$HbAtBefore" -eq '') { return ('the heartbeat appeared ({0:HH:mm:ss}Z)' -f $now) }
+    $before = ([DateTime]$HbAtBefore).ToUniversalTime()
+    if ($now -gt $before) { return ('the heartbeat moved ({0:HH:mm:ss}Z -> {1:HH:mm:ss}Z)' -f $before, $now) }
+  }
+  return ''
+}
 function Get-CloudHealDecision {
   # The ONE place that decides whether this client may reset/resume the workspace while its OWN job is
   # still unclaimed. Pure: it reads only the evidence it is handed, so the whole policy (repeated bounded
@@ -767,6 +861,35 @@ function Wait-VmWake($wake, [int]$TimeoutSec) {
   throw "$Vm did not reach RUNNING within ${TimeoutSec}s of the async resume"
 }
 function Read-Gcs([string]$uri) { Read-Obj ($uri -replace "^gs://$BucketName/", '') }
+# The I/O half of the member watchdog (ADR 0037 item 1 (a), Get-CloudMemberLostDecision): jobs/<id>/alive on every check;
+# the member VM's state and its node heartbeat only once alive is stale, so a healthy run costs one GET per check. Any
+# read or parse error reads as "unknown", never as "lost".
+function Test-CloudMemberLost([string]$JobId) {
+  $out = @{ lost = $false; cause = ''; why = ''; host = ''; aliveAt = ''; vmState = '' }
+  $raw = $null
+  try { $raw = Read-Gcs "$Bucket/jobs/$JobId/alive" } catch { return $out }
+  if (-not $raw) { return $out }
+  $al = $null
+  try { $al = $raw | ConvertFrom-Json -DateKind String } catch { return $out }
+  $out.host = "$($al.host)"; $out.aliveAt = "$($al.at)"
+  $iv = 10.0
+  if ("$($al.intervalSec)" -match '^\d+(\.\d+)?$' -and [double]$al.intervalSec -gt 0) { $iv = [double]$al.intervalSec }
+  $atD = [datetime]::MinValue
+  if (-not [datetime]::TryParse($out.aliveAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal', [ref]$atD)) { return $out }
+  $age = ([DateTime]::UtcNow - $atD).TotalSeconds
+  if ($age -le 3 * $iv) { return $out }
+  if (-not $out.host -or $out.host -eq $Vm) { try { $out.vmState = "$(Get-VmStatus)" } catch { $out.vmState = '' } }
+  $hbAt = ''; $hbState = ''
+  if ($out.host) {
+    try {
+      $nr = Read-Gcs "$Bucket/ws/$Ws/nodes/$($out.host).json"
+      if ($nr) { $nh = $nr | ConvertFrom-Json -DateKind String; $hbAt = "$($nh.at)"; $hbState = "$($nh.state)" }
+    } catch { $hbAt = '' }
+  }
+  $d = Get-CloudMemberLostDecision -AliveAgeSec $age -IntervalSec $iv -VmState $out.vmState -AliveAt $out.aliveAt -NodeHbAt $hbAt -NodeHbState $hbState
+  $out.lost = $d.lost; $out.cause = $d.cause; $out.why = $d.why
+  $out
+}
 
 # ---- read-only devcloud status (ADR 0050): the surface Vitals calls ------------------------------
 # `-Status -Json` prints ONE JSON document on stdout - every workspace in the registry, its VM state,
@@ -954,6 +1077,34 @@ function Get-PatchDecision {
   if ($RepoClean) { return @{ build = $false; reason = 'clean-tree' } }
   return @{ build = $true; reason = 'dirty-tree' }
 }
+function New-CloudDeltaPatch {
+  # The working-tree delta vs $head, INCLUDING untracked files, built in a temp index ($Index; the shared index is
+  # untouched) and written to $pf. SECURITY P0 (2026-12-28): newly added secret-shaped untracked files are dropped from
+  # the temp index first (agentq-secret-filter.ps1) - this patch goes to the GCS jobs bucket and the VM - so neither the
+  # patch nor expectTree carries them; their names come back in .secret so the caller can say what stayed behind.
+  # Returns @{ rc; expectTree; secret }. Driven offline by ps/tests/test-secret-filter.ps1. The names $top/$head/$pf are
+  # the submit path's own: test-agentq-cloud.ps1 pins `read-tree $head` and `--output=$pf $head` (the sha read ONCE).
+  param([string]$top, [string]$head, [string]$Index, [string]$pf)
+  $res = @{ rc = 1; expectTree = ''; secret = @() }
+  $oldIx = $env:GIT_INDEX_FILE; $env:GIT_INDEX_FILE = $Index
+  $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try {
+    # seed from the real index (read only, copied): its stat cache makes `add -A` 5x faster;
+    # read-tree $head then resets the entries so staged-vs-unstaged does not matter.
+    $realIx = Join-Path ((& git -C $top rev-parse --absolute-git-dir) -replace '/', '\') 'index'
+    if (Test-Path -LiteralPath $realIx) { [IO.File]::Copy($realIx, $Index, $true) }
+    & git -C $top read-tree $head 2>&1 | Out-Null
+    & git -C $top add -A 2>&1 | Out-Null
+    $ErrorActionPreference = 'Stop'
+    $res.secret = @(Remove-AqSecretShapedFromIndex $top $head)
+    $ErrorActionPreference = 'Continue'
+    & git -C $top diff --cached --binary --no-color --no-ext-diff --output=$pf $head 2>&1 | Out-Null
+    $res.rc = $LASTEXITCODE
+    # Never fatal: without it the runner still verifies the sha and the delta digest.
+    if (-not $res.rc) { $res.expectTree = "$(& git -C $top write-tree 2>$null)".Trim(); if ($LASTEXITCODE) { $res.expectTree = '' } }
+  } finally { $ErrorActionPreference = $eap; if ($null -ne $oldIx) { $env:GIT_INDEX_FILE = $oldIx } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue } }
+  $res
+}
 
 function Test-StaleBundleBase {
   # Pure: does this FAILED run prove the workspace advertised a bundle base it could not apply?
@@ -1086,22 +1237,21 @@ try {
   $patchDec = Get-PatchDecision -NoPatch $NoPatch -RepoClean (Test-PorcelainClean $porcelain)
   if ($patchDec.build) {
     $pf = Join-Path $tmp 'patch'; $ix = Join-Path $tmp 'index'
-    $oldIx = $env:GIT_INDEX_FILE; $env:GIT_INDEX_FILE = $ix
-    $ErrorActionPreference = 'Continue'
-    try {
-      # seed from the real index (read only, copied): its stat cache makes `add -A` 5x faster;
-      # read-tree $head then resets the entries so staged-vs-unstaged does not matter.
-      $realIx = Join-Path ((& git -C $top rev-parse --absolute-git-dir) -replace '/', '\') 'index'
-      if (Test-Path -LiteralPath $realIx) { [IO.File]::Copy($realIx, $ix, $true) }
-      & git -C $top read-tree $head 2>&1 | Out-Null
-      & git -C $top add -A 2>&1 | Out-Null
-      & git -C $top diff --cached --binary --no-color --no-ext-diff --output=$pf $head 2>&1 | Out-Null
-      $rc = $LASTEXITCODE
-      # Never fatal: without it the runner still verifies the sha and the delta digest.
-      if (-not $rc) { $expectTree = "$(& git -C $top write-tree 2>$null)".Trim(); if ($LASTEXITCODE) { $expectTree = '' } }
-    } finally { $ErrorActionPreference = $prevEap; if ($null -ne $oldIx) { $env:GIT_INDEX_FILE = $oldIx } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue } }
+    $built = New-CloudDeltaPatch -top $top -head $head -Index $ix -pf $pf
+    $rc = $built.rc; $expectTree = $built.expectTree
     if ($rc) { throw "git diff for the patch failed (rc $rc)" }
+    if (@($built.secret).Count) { Out-Line "[agentq-cloud] patch leaves out $(@($built.secret).Count) secret-shaped untracked file(s) - they stay on this machine: $(@($built.secret | Select-Object -First 5) -join ', ')" }
     $hasPatch = (Test-Path $pf) -and (Get-Item $pf).Length -gt 0
+    # SECURITY P0: the patch is uploaded to the jobs bucket and applied on the VM - gitleaks must pass it first. A
+    # finding, or gitleaks unable to run, refuses the submit (exit 4, nothing uploaded); it never uploads anyway.
+    if ($hasPatch) {
+      $leak = Invoke-AqGitleaks -File $pf
+      if (-not $leak.ok) {
+        Write-Journal @{ event = 'cloud-patch-blocked'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; kind = 'cloud'; findings = $leak.findings; rules = @($leak.rules); reason = "$($leak.why); the delta patch was NOT uploaded (SECURITY P0, alert: coordinator)" }
+        [Console]::Error.WriteLine("agentq-cloud: SECURITY - the working-tree delta was NOT uploaded: $($leak.why). Nothing submitted; remove the secret from the change (or commit only what the job needs) and submit again.")
+        exit 4
+      }
+    }
     Out-Line ("[agentq-cloud] patch {0}" -f $(if ($hasPatch) { '{0:N1} KB' -f ((Get-Item $pf).Length / 1KB) } else { 'none (clean tree)' }))
   } elseif ($patchDec.reason -eq 'clean-tree') {
     # ONE line, the same `[agentq-cloud] patch ...` shape other agents and docs parse. `nopatch` prints
@@ -1188,6 +1338,11 @@ try {
   $cfgO = Get-Variable -Name cfgObj -ValueOnly -ErrorAction SilentlyContinue
   if ($cfgO -and $cfgO.PSObject.Properties['agentqCloudStallAbortSec']) { $sv = $cfgO.PSObject.Properties['agentqCloudStallAbortSec'].Value; if ("$sv" -match '^\d+$') { $stallAbortSec = [int]$sv } }
   $stallReason = ''
+  # ADR 0037 item 1 (a): once the job is claimed, the member's liveness is checked every $memberCheckSec (env
+  # AGENTQ_CLOUD_MEMBER_CHECK_SEC; 0 = off). A lost member ends the wait at once: exit 67, the member parked 10 min.
+  $memberCheckSec = 30
+  if ("$($env:AGENTQ_CLOUD_MEMBER_CHECK_SEC)" -match '^\d+$') { $memberCheckSec = [int]$env:AGENTQ_CLOUD_MEMBER_CHECK_SEC }
+  $lastMemberCheck = [DateTime]::MinValue; $memberLost = $null; $claimHost = ''
   # Repeated, BOUNDED, backed-off heal. The old one-shot $healedAt guard meant a SECOND failure was never
   # healed and the run died at the deadline with "no result before deadline" (38 in the journal). Each
   # attempt is (a) taken only when the workspace is stale, idle AND no peer job is in flight, (b) counted,
@@ -1197,13 +1352,15 @@ try {
   $healCount = 0
   $healCursor = $queuedAt
   $skippedPeers = @{}
+  $HealNoReset = Test-CloudHealNoReset -Ws $Ws -List $HealNoResetList
+  $noResetSaid = $false
   # The base of the heal backoff: short only when THIS run woke the VM ($resumeAt is set by a resume/start
   # in this run), because then a heartbeat that predates our own queue is proof of a frozen runner rather
   # than an unknown peer's long job. A VM that was already RUNNING keeps the conservative StaleClaimMin.
   $healFirstMin = Get-HealFirstIntervalMin -Resumed ([bool]$resumeAt) -WakeFirstHealMin $WakeFirstHealMin -StaleClaimMin $StaleClaimMin
   :wait while ([DateTime]::UtcNow -lt $deadline) {
     if ($resumeAt -and -not $runningAt) { if ((Get-VmStatus) -eq 'RUNNING') { $runningAt = [DateTime]::UtcNow; Out-Line ("[agentq-cloud] {0} RUNNING after {1:N0}s" -f $Vm, ($runningAt - $resumeAt).TotalSeconds) } }
-    if (-not $claimedAt) { if (Read-Gcs "$Bucket/jobs/$id/claimed") { $claimedAt = [DateTime]::UtcNow } }
+    if (-not $claimedAt) { $claimRaw = Read-Gcs "$Bucket/jobs/$id/claimed"; if ($claimRaw) { $claimedAt = [DateTime]::UtcNow; try { $claimHost = "$(($claimRaw | ConvertFrom-Json -DateKind String).host)" } catch { $claimHost = '' } } }
     # Cheap pre-filter: no evidence is read (no GCS, no compute) until this attempt's backoff has elapsed.
     $sinceCursor = ([DateTime]::UtcNow - $healCursor).TotalMinutes
     if (-not $claimedAt -and -not $NoHeal -and $healCount -lt $HealMax -and $sinceCursor -ge (Get-HealBackoffMin -HealsDone $healCount -FirstMin $healFirstMin)) {
@@ -1227,13 +1384,35 @@ try {
           # An Azure node is never reset or resumed. Stale, unclaimed and no peer = it is dead (it deleted itself or
           # its VM died): end the wait now - the spec is marked abandoned below - instead of at the deadline.
           if ($Provider -eq 'azure' -and $vst -notin 'RUNNING', 'PROVISIONING') { $stallReason = "azure node $Vm is $vst and never claimed the job (an Azure node is not healed; the autoscaler replaces it)"; Out-Line ("[agentq-cloud] ABORTING the wait for {0}: {1}" -f $id, $stallReason); break wait }
-          $act = if ($Provider -eq 'azure') { $null } elseif ($vst -eq 'RUNNING') { 'reset' } elseif ($vst -eq 'SUSPENDED') { 'resume' } else { $null }
+          $act = Get-CloudHealAction -VmState $vst -Provider $Provider -NoReset $HealNoReset
+          $recheck = ''
+          if ($act -eq 'reset') {
+            Start-Sleep -Seconds $HealSettleSec
+            $hbAt2 = $null
+            try { $hb2 = (Read-Gcs "$Bucket/ws/$Ws/heartbeat") | ConvertFrom-Json; if ($hb2.PSObject.Properties['at']) { $hbAt2 = ([DateTime]$hb2.at).ToUniversalTime() } } catch { $hbAt2 = $null }
+            $busy2 = $null
+            try { $busy2 = Read-Gcs "$Bucket/ws/$Ws/busy" } catch { $busy2 = $null }
+            $claimed2 = [bool](Read-Gcs "$Bucket/jobs/$id/claimed")
+            $recheck = Get-CloudHealRecheck -HbAtBefore $hbAt -HbAtNow $hbAt2 -PeerBusyNow (Test-CloudPeerBusy -Marker $busy2 -SelfJobId $id -Now ([DateTime]::UtcNow)) -ClaimedNow $claimed2
+            if ($recheck) {
+              $act = $null
+              Out-Line ("[agentq-cloud] a reset of $Vm was due, but after {0}s {1} - NOT resetting, waiting" -f $HealSettleSec, $recheck)
+              Write-Journal @{ event = 'cloud-heal-skipped'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; heartbeatAgeSec = $hbAge; reason = "recheck: $recheck" }
+              if ($claimed2) { $claimedAt = [DateTime]::UtcNow }
+            }
+          }
           if ($act) {
             Invoke-VmOp $act
             $healCount++
             Out-Line ("[agentq-cloud] unclaimed after {0:N0} min and the heartbeat is {1}s old ($Vm $vst) - heal #{2}/{3}: {4} {5}, waiting" -f $sinceQueue, $hbAge, $healCount, $HealMax, $act, $Vm)
             Write-Journal @{ event = 'cloud-heal'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; attempt = $healCount; maxAttempts = $HealMax; vmState = $vst; heartbeatAgeSec = $hbAge; action = $act }
-          } else { Out-Line ("[agentq-cloud] unclaimed after {0:N0} min and the heartbeat is {1}s old but $Vm is $vst - leaving it alone" -f $sinceQueue, $hbAge) }
+          } elseif ($HealNoReset -and $vst -eq 'RUNNING') {
+            if (-not $noResetSaid) {
+              $noResetSaid = $true
+              Out-Line ("[agentq-cloud] unclaimed after {0:N0} min and the heartbeat is {1}s old, but resets are OFF for $Ws (config cloudHealNoReset) - NOT resetting $Vm, waiting" -f $sinceQueue, $hbAge)
+              Write-Journal @{ event = 'cloud-heal-skipped'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; heartbeatAgeSec = $hbAge; reason = 'config cloudHealNoReset' }
+            }
+          } elseif (-not $recheck) { Out-Line ("[agentq-cloud] unclaimed after {0:N0} min and the heartbeat is {1}s old but $Vm is $vst - leaving it alone" -f $sinceQueue, $hbAge) }
         }
         'skip-peer' {
           # NEVER reset a workspace a peer is running on. Journal once per peer job and keep waiting; the
@@ -1262,6 +1441,12 @@ try {
       $logTxt = Read-Gcs "$Bucket/jobs/$id/log"; if ($logTxt -and $logTxt.Length -gt $printed) { [Console]::Out.Write($logTxt.Substring($printed)) }
       break
     }
+    if ($claimedAt -and $memberCheckSec -gt 0 -and ([DateTime]::UtcNow - $lastMemberCheck).TotalSeconds -ge $memberCheckSec) {
+      $lastMemberCheck = [DateTime]::UtcNow
+      $ml = Test-CloudMemberLost $id
+      if ($ml.host) { $claimHost = $ml.host }
+      if ($ml.lost) { $memberLost = $ml; Out-Line ("[agentq-cloud] MEMBER LOST for {0} ({1}): {2} - ending the wait now (exit 67)" -f $id, $ml.cause, $ml.why); break }
+    }
     if ($stallAbortSec -gt 0) {
       $quietNow = [int][math]::Round(([DateTime]::UtcNow - $lastLogAt).TotalSeconds)
       $why = Get-CloudStallAbortReason -QuietSec $quietNow -Streamed ([bool]($printed -gt 0)) -WaitedMin (([DateTime]::UtcNow - $queuedAt).TotalMinutes) -AbortSec $stallAbortSec
@@ -1276,12 +1461,29 @@ try {
   }
   $end = [DateTime]::UtcNow
   if (-not $result) {
-    $failReason = if ($stallReason) { "the run stopped logging and the WAIT WAS ABORTED to free the shared gate resource - $stallReason" } else { 'no result before the deadline - the run never reported back, so this is the machine or the network, not the command' }
-    Write-Journal @{ event = 'cloud-fail'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; stalled = [bool]$stallReason; reason = $failReason; holdSec = [math]::Round(($end - $t0).TotalSeconds, 1); waitSec = 0 }
+    # ADR 0037 item 1 (e): WHY there is no result, in one cause - a lost member (the watchdog above), a claimed run that went
+    # silent (the stall abort), or the deadline - and whether a member ever claimed the job.
+    $cause = if ($memberLost) { 'member-lost' } elseif ($stallReason) { 'stall' } else { 'deadline' }
+    $quietEnd = [int][math]::Round(($end - $lastLogAt).TotalSeconds)
+    $failReason = if ($memberLost) { "the cloud member running the job was lost ($($memberLost.cause)): $($memberLost.why) - re-run on another member, this is not the command" } elseif ($stallReason) { "the run stopped logging and the WAIT WAS ABORTED to free the shared gate resource - $stallReason" } else { 'no result before the deadline - the run never reported back, so this is the machine or the network, not the command' }
+    Write-Journal @{ event = 'cloud-fail'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; stalled = [bool]$stallReason; claimed = [bool]$claimedAt; host = $claimHost; cause = $cause; reason = $failReason; holdSec = [math]::Round(($end - $t0).TotalSeconds, 1); waitSec = 0 }
+    if ($memberLost) {
+      Write-Journal @{ event = 'cloud-member-lost'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; host = $claimHost; cause = $memberLost.cause; claimedAt = $claimedAt.ToUniversalTime().ToString('o'); lastAliveAt = $memberLost.aliveAt; lastLogAt = $lastLogAt.ToUniversalTime().ToString('o'); vmState = $memberLost.vmState; reason = $memberLost.why }
+      # Park the member with the EXISTING breaker (cloud-down/<ws>.json, read by agentq's placement and by codai's
+      # Test-CloudDown), so the re-run - the land's in-lock retry, or the caller's - picks another member.
+      try {
+        New-Item -ItemType Directory -Force $DownDir | Out-Null
+        $dd = [ordered]@{ ws = $Ws; since = [DateTime]::UtcNow.ToString('o'); until = [DateTime]::UtcNow.AddMinutes(10).ToString('o'); reason = "member-lost: $($memberLost.cause) on $(if ($claimHost) { $claimHost } else { $Vm }) while running $id" }
+        [IO.File]::WriteAllText("$DownFile.tmp", ($dd | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false)); Move-Item -Force "$DownFile.tmp" $DownFile
+      } catch { [Console]::Error.WriteLine("agentq-cloud: could not park $Ws after the lost member ($($_.Exception.Message))") }
+    } elseif ($claimedAt -and $stallReason) {
+      Write-Journal @{ event = 'cloud-stall-abort'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; host = $claimHost; claimedAt = $claimedAt.ToUniversalTime().ToString('o'); lastLogAt = $lastLogAt.ToUniversalTime().ToString('o'); reason = $stallReason }
+    }
+    $noResultExit = if ($memberLost) { 67 } else { 3 }
     # A run with no result still owes the repo its evidence: whatever log had been streamed, so a wedged
-    # run is a dated artefact rather than a story (exit 3 = timed out waiting after submit).
+    # run is a dated artefact rather than a story (exit 3 = timed out waiting after submit, 67 = member lost).
     try {
-      $ev = Save-CloudEvidence -RepoDir $top -JobId $id -Log $logTxt -ExitCode 3 -TotalSec (($end - $t0).TotalSeconds) -Purpose $Purpose -Lane $Lane -Region "$Vm, $Project $Zone" -Command $cmd
+      $ev = Save-CloudEvidence -RepoDir $top -JobId $id -Log $logTxt -ExitCode $noResultExit -TotalSec (($end - $t0).TotalSeconds) -Purpose $Purpose -Lane $Lane -Region "$Vm, $Project $Zone" -Command $cmd
       Out-Line ("[agentq-cloud] evidence {0} ({1} bytes) -> {2}" -f $ev.logRelative, $ev.logBytes, $(if ($ev.journalAdded) { "$($ev.journalPath) (row appended)" } else { $ev.journalSkipped }))
     } catch { [Console]::Error.WriteLine("agentq-cloud: evidence not written ($($_.Exception.Message))") }
     # RETIRE the queue entry (2026-12-03). The runner deletes a spec the instant it CLAIMS it, so an
@@ -1292,17 +1494,23 @@ try {
     # MARKING, not deleting: an object delete is irreversible, this is a shared bucket, and the runner
     # already has the delete-on-claim path that retires the entry. A failure here must never mask the
     # real one, so it is reported and swallowed.
-    try {
-      if (Test-Path -LiteralPath $sf) {
-        $marked = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
-        $marked | Add-Member -NotePropertyName 'abandonedAt' -NotePropertyValue ([DateTime]::UtcNow.ToString('o')) -Force
-        $mf = Join-Path $tmp 'spec-abandoned.json'
-        [IO.File]::WriteAllText($mf, ($marked | ConvertTo-Json -Compress), (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false))
-        Write-Obj "ws/$Ws/queue/$id.json" $mf 'application/json'
-        Write-Journal @{ event = 'cloud-abandoned'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; reason = 'the client gave up before any runner claimed it; the spec is marked so a later runner retires it without running it' }
-        Out-Line "[agentq-cloud] marked $id abandoned in the queue - a later runner retires it without running it"
-      }
-    } catch { [Console]::Error.WriteLine("agentq-cloud: could not mark $id abandoned ($($_.Exception.Message))") }
+    # ADR 0037 item 1 (e): ONLY an unclaimed entry. A claimed job's spec was deleted at the claim; writing it back into the
+    # queue (what this did for the claimed land gate 20261227-143303-daa342) re-queued work a member had already taken.
+    if (-not $claimedAt) {
+      try {
+        if (Test-Path -LiteralPath $sf) {
+          $marked = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
+          $marked | Add-Member -NotePropertyName 'abandonedAt' -NotePropertyValue ([DateTime]::UtcNow.ToString('o')) -Force
+          $mf = Join-Path $tmp 'spec-abandoned.json'
+          [IO.File]::WriteAllText($mf, ($marked | ConvertTo-Json -Compress), (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false))
+          Write-Obj "ws/$Ws/queue/$id.json" $mf 'application/json'
+          Write-Journal @{ event = 'cloud-abandoned'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; reason = 'the client gave up before any runner claimed it; the spec is marked so a later runner retires it without running it' }
+          Out-Line "[agentq-cloud] marked $id abandoned in the queue - a later runner retires it without running it"
+        }
+      } catch { [Console]::Error.WriteLine("agentq-cloud: could not mark $id abandoned ($($_.Exception.Message))") }
+    }
+    Out-Line (Get-CloudNoResultLine -JobId $id -Claimed ([bool]$claimedAt) -HostName $claimHost -Cause $cause -QuietSec $quietEnd)
+    if ($memberLost) { [Console]::Error.WriteLine("agentq-cloud: the member running $id was lost ($($memberLost.cause)) - exit 67: re-run on another member (log: $Bucket/jobs/$id/log)"); exit 67 }
     [Console]::Error.WriteLine("agentq-cloud: no result for $id within $($TimeoutMin + 15) min (log: $Bucket/jobs/$id/log)"); exit 3
   }
   $claimRef = if ($claimedAt) { $claimedAt } else { $end }

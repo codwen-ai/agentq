@@ -130,6 +130,9 @@ $suites = [ordered]@{
   # rebooting a workspace out from under another agent's run (ws-codai, 2026-11-26: a peer build killed
   # mid-run). Pure helpers, extracted from bin\agentq-cloud.ps1 by AST, so no new file travels to install.
   'cloud heal'     = @('-File', (Join-Path $PSScriptRoot 'test-agentq-cloud-heal.ps1'))
+  # 73(f), 2026-12-28: the queue janitor judges a member alive by its heartbeat OR a live busy marker, and never drains
+  # or fills a member in cloudJanitorSkip (0f53bf moved mid-job from brivio-b2 onto the land-only brivio-b1).
+  'queue janitor'  = @('-File', (Join-Path $PSScriptRoot 'test-queue-janitor.ps1'))
   # 2026-11-25: `-Status -Json`, the read-only document Vitals' Projects tab reads (vitals ADR 0050).
   # The suite runs offline - a `gcloud` shim on PATH answers the reads - so it pins the shape and the
   # "a number that cannot be measured is null, never 0" rule without a network or a real workspace.
@@ -152,6 +155,10 @@ $suites = [ordered]@{
   # so `& git` recurses; `(@(Git ...).Out)[0]` returning a [System.Char]; `git status --porcelain`
   # collapsing a new directory to `?? docs/`), each PROVEN by mutation so a green run cannot be vacuous.
   'wip snapshot'   = @('-File', (Join-Path $PSScriptRoot 'test-wip-snapshot.ps1'), '-Snapshotter', (Join-Path $bin 'wip-snapshot.ps1'))
+  # 2026-12-28 SECURITY P0: no secret-shaped untracked file leaves the machine in any untracked-inclusive snapshot
+  # (Backup-Slot, git-autosync, wip-snapshot, git-wip-snapshot, the worktree park backup, agentq-cloud's delta patch),
+  # and gitleaks must pass whatever is pushed or uploaded - fail closed. Red on the pre-fix bin, case by case.
+  'secret filter'  = @('-File', (Join-Path $PSScriptRoot 'test-secret-filter.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'guard shared'   = @('-File', (Join-Path $PSScriptRoot 'test-guard-shared.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))
   'shared commit'  = @('-File', (Join-Path $PSScriptRoot 'test-agentq-shared-commit.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'guard cloud'    = @('-File', (Join-Path $PSScriptRoot 'test-guard-cloud.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))

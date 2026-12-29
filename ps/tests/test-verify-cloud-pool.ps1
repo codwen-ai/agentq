@@ -120,6 +120,7 @@ try {
   Check 'B6 status prints the pools' ($st -match '== CLOUD GATES verify:fx: cloud pool cap 3 \(live 2 \+ 1, -ListLive \d+ s ago\); local pool cap 1') (($st -split "`n" | Where-Object { $_ -match 'CLOUD GATES|== LOAD' }) -join ' | ')
   $sj = (& pwsh -NoProfile -File $Aq status -Json 2>$null) -join "`n" | ConvertFrom-Json
   Check 'B6 ...and status -Json carries them' (@($sj.cloudGates).Count -eq 1 -and [int]$sj.cloudGates[0].cloudCap -eq 3 -and [int]$sj.cloudGates[0].localCap -eq 1 -and $sj.cloudGates[0].fresh) ($sj.cloudGates | ConvertTo-Json -Compress)
+  Check 'B6 ...a fresh count is not a last good one (lastGood false)' (@($sj.cloudGates).Count -eq 1 -and $sj.cloudGates[0].lastGood -eq $false) ($sj.cloudGates | ConvertTo-Json -Compress)
   Release 'l1'
   $okL2 = Wait-Until { Acquired 'land gate l2' }
   $first = @('c1', 'c2', 'c3', 'c4' | Where-Object { Acquired "land gate $_" }) | Select-Object -First 1
@@ -153,8 +154,50 @@ try {
   Check 'B5 with -ListLive failing the cloud pool holds the sticky 1 (journal replay)' ($okC5 -and $okP6 -and $okC6 -and $m5 -eq 1) "c5=$okC5 c6polled=$okP6 c6=$okC6 max=$m5"
   Check 'B5 ...and the failure is journaled once' ($bad.Count -eq 1 -and "$($bad[0].reason)" -match 'falls back') ($bad | ConvertTo-Json -Compress)
   Check 'B5 every run ended 0' ($done2 -and (@($procs2.Values | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0))
+
+  # ---- B7 (60, 2026-12-28): a FAILED probe keeps the LAST GOOD count while it is fresh and its members are registered.
+  # B5's member was unregistered, so it stayed fail-closed. Register it, get one good probe, then fail the probe: the cloud
+  # pool holds last good (1 registered member) + extra 1 = 2, not the sticky 1. Red before 60: the sticky 1.
+  $c.cloudRegistry = @{ fx = @{ project = 'fixture'; zone = 'fixture-a' } }
+  [IO.File]::WriteAllText($cfg, ($c | ConvertTo-Json -Compress -Depth 5))
+  [IO.File]::WriteAllText($liveTxt, '2')
+  Start-Sleep -Seconds 2
+  $procs3 = @{}
+  $procs3['c7'] = Start-Gate 'land gate c7' (Join-Path $tmp 'release-c7')
+  $okC7 = Wait-Until { Acquired 'land gate c7' }
+  Release 'c7'
+  $done3a = Finish @($procs3['c7'])
+  [IO.File]::WriteAllText($liveTxt, 'fail')
+  Start-Sleep -Seconds 2
+  foreach ($n in 'c8', 'c9') { $procs3[$n] = Start-Gate "land gate $n" (Join-Path $tmp "release-$n") }
+  $okC89 = Wait-Until { @('c8', 'c9' | Where-Object { Acquired "land gate $_" }).Count -eq 2 } 120
+  foreach ($n in 'c8', 'c9') { Release $n }
+  $done3b = Finish @($procs3['c8'], $procs3['c9'])
+  $lgEv = @(Journal | Where-Object { $_.event -eq 'cloud-live' -and -not $_.ok -and "$($_.path)" -eq 'lastGood' })
+  Check 'B7 with -ListLive failing, a fresh last good count of registered members keeps the cloud pool at 2 (not the sticky 1)' ($okC7 -and $okC89 -and (Get-MaxConcurrent @('land gate c8', 'land gate c9')) -eq 2) "c7=$okC7 both=$okC89 max=$(Get-MaxConcurrent @('land gate c8', 'land gate c9'))"
+  Check 'B7 ...and the path is journaled (cloud-live ok=false path=lastGood)' ($lgEv.Count -ge 1 -and "$($lgEv[-1].reason)" -match 'LAST GOOD') ($lgEv | ConvertTo-Json -Compress)
+  # status must not call a last good count fresh: the row says lastGood=true, fresh=false (red before: fresh=true, no lastGood)
+  $sj7 = (& pwsh -NoProfile -File $Aq status -Json 2>$null) -join "`n" | ConvertFrom-Json
+  Check 'B7 ...and status -Json marks the row lastGood, not fresh' (@($sj7.cloudGates).Count -eq 1 -and [int]$sj7.cloudGates[0].cloudCap -eq 2 -and $sj7.cloudGates[0].lastGood -eq $true -and $sj7.cloudGates[0].fresh -eq $false) ($sj7.cloudGates | ConvertTo-Json -Compress)
+
+  # ---- B7b: a last good count older than maxAgeMin is not used: back to the sticky 1, and the path change is journaled
+  $lf = Join-Path $qd 'cloud-live.json'
+  $lr = Get-Content -LiteralPath $lf -Raw | ConvertFrom-Json -DateKind String
+  $lr.lastGood.at = [DateTime]::UtcNow.AddMinutes(-20).ToString('o')
+  [IO.File]::WriteAllText($lf, ($lr | ConvertTo-Json -Compress -Depth 5))
+  Start-Sleep -Seconds 2
+  foreach ($n in 'c10', 'c11') { $procs3[$n] = Start-Gate "land gate $n" (Join-Path $tmp "release-$n") }
+  $okC10 = Wait-Until { @('c10', 'c11' | Where-Object { Acquired "land gate $_" }).Count -ge 1 }
+  $w11 = @('c10', 'c11' | Where-Object { -not (Acquired "land gate $_") }) | Select-Object -First 1
+  $okP11 = if ($w11) { Wait-Polled "land gate $w11" } else { $false }
+  foreach ($n in 'c10', 'c11') { Release $n }
+  $done3c = Finish @($procs3['c10'], $procs3['c11'])
+  $stEv = @(Journal | Where-Object { $_.event -eq 'cloud-live' -and -not $_.ok -and "$($_.path)" -eq 'sticky' })
+  Check 'B7b a last good count older than maxAgeMin is not used: the sticky 1 again (journal replay)' ($okC10 -and $okP11 -and (Get-MaxConcurrent @('land gate c10', 'land gate c11')) -eq 1) "first=$okC10 polled=$okP11 max=$(Get-MaxConcurrent @('land gate c10', 'land gate c11'))"
+  Check 'B7b ...and the switch back to sticky is journaled' ($stEv.Count -ge 1) ''
+  Check 'B7 every run ended 0' ($done3a -and $done3b -and $done3c -and (@($procs3.Values | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0)) ("exits: " + (@($procs3.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value.ExitCode)" }) -join ','))
 } finally {
-  foreach ($p in @($procs.Values) + @(if ($procs2) { $procs2.Values })) { try { if (-not $p.HasExited) { $p.Kill($true) } } catch { } }
+  foreach ($p in @($procs.Values) + @(if ($procs2) { $procs2.Values }) + @(if ($procs3) { $procs3.Values })) { try { if (-not $p.HasExited) { $p.Kill($true) } } catch { } }
   Remove-Item Env:AGENTQ_SESSION, Env:AGENTQ_CONFIG -ErrorAction SilentlyContinue
   Start-Sleep -Milliseconds 300
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
