@@ -34,8 +34,12 @@ try {
     @() | & pwsh -NoProfile -ExecutionPolicy Bypass -File "$($job['file'])" @jobArgs 2>&1 | ForEach-Object { Out-Log "$_" }
   } else {
     # -EncodedCommand: no quoting layer between the registry string and the child parser.
+    # -OutputFormat Text: a non-interactive pwsh started with an ENCODED command and a redirected stderr writes its
+    # error stream as CLIXML, and this process then parses every later stderr line as XML - plain text written to
+    # the same handle (a [Console]::Error line, a native grandchild's stderr, an ANSI-coloured error) was dropped
+    # as "Cannot process the XML from the 'Error' stream" (8 job logs in 7 days, 12-29; run-all.ps1 does the same).
     $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("$($job['command'])"))
-    @() | & pwsh -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc 2>&1 | ForEach-Object { Out-Log "$_" }
+    @() | & pwsh -NoProfile -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand $enc 2>&1 | ForEach-Object { Out-Log "$_" }
   }
   $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
 } catch {

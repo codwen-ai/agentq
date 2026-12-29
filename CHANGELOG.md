@@ -6,6 +6,17 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A job's log no longer loses stderr written after an error record (2026-12-29, inbox 906be763).**
+  - Symptom: "Cannot process the XML from the 'Error' stream of '...pwsh.exe': Data at the root level is invalid"
+    (or "hexadecimal value 0x1B") in place of real output in 8 job logs in 7 days; an `agentq unlease` run in a job
+    came back exit 3 with that line alone, so its refusal text was lost.
+  - Cause: `job-run.ps1` started a `-Command` job as `pwsh -EncodedCommand ... 2>&1`. A non-interactive pwsh with an
+    encoded command and a redirected stderr writes its error stream as CLIXML; the runner then parsed every later
+    stderr line as XML and dropped the plain ones (a `[Console]::Error` line, a native child's stderr, ANSI-coloured
+    errors).
+  - Fix: the runner passes `-OutputFormat Text`, as `run-all.ps1` already did. Suite `jobs`: an error record followed
+    by a plain and a native stderr line - both reach the log.
+
 - **`0xc0000142` at the source: agentq's tree kills no longer strand processes on a dead console; Start-Process of a
   `.ps1` (gcloud.ps1 opening in Notepad) and the remaining gcloud-ssh/PuTTY forms are blocked (2026-12-29, ADR 0040).**
   - Symptom: `Application Error (0xc0000142)` boxes all day long (222 on 12-28 by the System log's Application Popup
