@@ -64,6 +64,10 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     the cloud-down breaker, and never above that count. Anything else is the old fail-closed path. The cap path
     (`live`, `lastGood`, `sticky`) is journaled on `cloud-live` when it changes, and `status` shows it. The
     `verify cloud pool` suite pins it (B7, B7b).
+  - Follow-up (2026-12-29): the `status -Json` row no longer calls a last good count `fresh`; it says
+    `lastGood = true, fresh = false` (B6 and B7 assert both ways). The same line had been applied by hand, uncommitted,
+    to the shared clone, where it read `$lg` before commit 60 defined it: under `Set-StrictMode -Version 3` that read
+    throws, so `status` from that checkout failed and suites run there went red.
 
 - **The queue janitor no longer drains a member that is running a job, and never touches a reserved member
   (2026-12-28, ticket 73(f), coordinators 2b67e1b5 + 1eb71492).**

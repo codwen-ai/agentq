@@ -120,6 +120,7 @@ try {
   Check 'B6 status prints the pools' ($st -match '== CLOUD GATES verify:fx: cloud pool cap 3 \(live 2 \+ 1, -ListLive \d+ s ago\); local pool cap 1') (($st -split "`n" | Where-Object { $_ -match 'CLOUD GATES|== LOAD' }) -join ' | ')
   $sj = (& pwsh -NoProfile -File $Aq status -Json 2>$null) -join "`n" | ConvertFrom-Json
   Check 'B6 ...and status -Json carries them' (@($sj.cloudGates).Count -eq 1 -and [int]$sj.cloudGates[0].cloudCap -eq 3 -and [int]$sj.cloudGates[0].localCap -eq 1 -and $sj.cloudGates[0].fresh) ($sj.cloudGates | ConvertTo-Json -Compress)
+  Check 'B6 ...a fresh count is not a last good one (lastGood false)' (@($sj.cloudGates).Count -eq 1 -and $sj.cloudGates[0].lastGood -eq $false) ($sj.cloudGates | ConvertTo-Json -Compress)
   Release 'l1'
   $okL2 = Wait-Until { Acquired 'land gate l2' }
   $first = @('c1', 'c2', 'c3', 'c4' | Where-Object { Acquired "land gate $_" }) | Select-Object -First 1
@@ -175,6 +176,9 @@ try {
   $lgEv = @(Journal | Where-Object { $_.event -eq 'cloud-live' -and -not $_.ok -and "$($_.path)" -eq 'lastGood' })
   Check 'B7 with -ListLive failing, a fresh last good count of registered members keeps the cloud pool at 2 (not the sticky 1)' ($okC7 -and $okC89 -and (Get-MaxConcurrent @('land gate c8', 'land gate c9')) -eq 2) "c7=$okC7 both=$okC89 max=$(Get-MaxConcurrent @('land gate c8', 'land gate c9'))"
   Check 'B7 ...and the path is journaled (cloud-live ok=false path=lastGood)' ($lgEv.Count -ge 1 -and "$($lgEv[-1].reason)" -match 'LAST GOOD') ($lgEv | ConvertTo-Json -Compress)
+  # status must not call a last good count fresh: the row says lastGood=true, fresh=false (red before: fresh=true, no lastGood)
+  $sj7 = (& pwsh -NoProfile -File $Aq status -Json 2>$null) -join "`n" | ConvertFrom-Json
+  Check 'B7 ...and status -Json marks the row lastGood, not fresh' (@($sj7.cloudGates).Count -eq 1 -and [int]$sj7.cloudGates[0].cloudCap -eq 2 -and $sj7.cloudGates[0].lastGood -eq $true -and $sj7.cloudGates[0].fresh -eq $false) ($sj7.cloudGates | ConvertTo-Json -Compress)
 
   # ---- B7b: a last good count older than maxAgeMin is not used: back to the sticky 1, and the path change is journaled
   $lf = Join-Path $qd 'cloud-live.json'
