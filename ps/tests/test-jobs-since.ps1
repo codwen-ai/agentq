@@ -167,6 +167,23 @@ $lD = @(@(Write-JobsFinishedNotice 45 5) | Where-Object { "$_" -match '^\s+js-de
 Check 'ADR 0026: the notice line names the cause and says re-run it' ($lD.Count -eq 1 -and "$($lD[0])" -match "js-dead dead\(-\) 'host-killed job' 3\.\dm  \[host-exit\] its agent host copilot 4242 exited" -and "$($lD[0])" -match 'not a verdict on the work: re-run it') "line=$($lD -join ' | ')"
 Remove-Item -LiteralPath (Join-Path $jobsDir 'js-dead.json') -Force
 
+# --- 4c. the notice parses only rows written inside its window (2026-12-29) ----------------------------
+# `agentq status` spent 8.5 of its 19 s parsing 2,358 registry rows (3 days of jobs) to report the 22 written in the
+# last 45 min. A row that ended inside the window was written inside it, so older files are left unparsed. Red
+# before: every one of the 40 old rows below went through Read-Job.
+for ($i = 1; $i -le 40; $i++) {
+  Write-JobRow "js-old$i" 'done' ([datetime]::UtcNow.AddDays(-2)) "old $i" 0 ([datetime]::UtcNow.AddDays(-2).AddMinutes(-5))
+  [IO.File]::SetLastWriteTimeUtc((Join-Path $jobsDir "js-old$i.json"), [datetime]::UtcNow.AddDays(-2))
+}
+$script:readIds = [Collections.Generic.List[string]]::new()
+$origReadJob = ${function:Read-Job}
+function Read-Job([string]$id) { $script:readIds.Add($id); & $origReadJob $id }
+try { $r4c = @(Get-JobsFinishedRecently 45 5) } finally { Set-Item -Path function:Read-Job -Value $origReadJob }
+$oldRead = @($script:readIds | Where-Object { $_ -like 'js-old*' })
+Check 'the notice leaves rows written before its window unparsed' ($oldRead.Count -eq 0) "old rows parsed: $($oldRead.Count) of 40"
+Check '...and still reports the jobs that ended inside it' (@($r4c | Where-Object { $_.id -eq 'js-j2' }).Count -eq 1 -and -not @($r4c | Where-Object { "$($_.id)" -like 'js-old*' }).Count) "ids=$(($r4c.id) -join ',')"
+Get-ChildItem -LiteralPath $jobsDir -Filter 'js-old*.json' | Remove-Item -Force
+
 # --- 5. READ-ONLY, measured on the PRINTING path: the whole coord root is byte-identical -------------
 # A no-write claim about a silent call is vacuous; with js-j2/js-j3/js-j6 fresh, the notice below
 # prints rows - and must still touch nothing.

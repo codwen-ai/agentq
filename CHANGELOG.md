@@ -6,6 +6,23 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`agentq status` takes 8 s instead of 19-28 s (2026-12-29).** The "jobs finished recently" notice parsed every
+  job registry row (2,358 rows, 3 days of jobs: 8.5 s, ~12 s under load) to report the 22 written in its 45-minute
+  window. `Get-AllJobs -ModifiedSinceUtc` leaves the older files unparsed: a row that ended inside the window was
+  written inside it (every write is an atomic rename). Suite `jobs since`: 40 old rows are never parsed (40 of 40
+  were before), and the jobs inside the window are still reported.
+
+- **`gate input selection` was red on the 12-28 stack (2026-12-29).** `land changelog` and `queue janitor` joined
+  `gateSuites.agentq` without an entry in the suite-input map, so every land gate failed that suite. Declared:
+  `land changelog` on `ps/bin/**` (it drives the whole land path and its merge-driver config), `queue janitor` on
+  `ps/devcloud/queue-janitor.ps1`.
+
+- **An install of what just landed no longer re-runs the land's gate list (2026-12-29, ADR 0019 addendum).**
+  `install.ps1 -RepoSuites` reads the gate cache like `gate.ps1`: a fresh green record of this exact content that
+  covers the whole `gateSuites.<repo>` list is the install's gate (journaled as `gate-cache-hit`, `by = install`,
+  before the suites are skipped). It saves 15-60 min per install; `-Full` or `AGENTQ_GATE_NO_CACHE=1` runs them.
+  Suite `install` case 11.
+
 - **A job's log no longer loses stderr written after an error record (2026-12-29, inbox 906be763).**
   - Symptom: "Cannot process the XML from the 'Error' stream of '...pwsh.exe': Data at the root level is invalid"
     (or "hexadecimal value 0x1B") in place of real output in 8 job logs in 7 days; an `agentq unlease` run in a job

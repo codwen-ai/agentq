@@ -70,7 +70,11 @@ function Update-Job([string]$id, [hashtable]$set) {
 # job always changes the stamp. Callers get a shallow clone, so mutating a returned job never poisons the cache.
 $script:JobParseCache = @{}
 $script:JobRowCache = @{}
-function Get-AllJobs {
+# -ModifiedSinceUtc: a reader that needs only rows written since a moment (the "finished recently" notice of every
+# `agentq status`) leaves each older file unparsed. Every write is an atomic rename of a file written just then, so a
+# row whose endedAt lies inside a window was written inside it. Measured 2026-12-29: 2,358 rows (3 days) took 8.5 s
+# to parse - 12 of `agentq status`'s 19 s - for the 22 written in the last 45 min.
+function Get-AllJobs([Nullable[datetime]]$ModifiedSinceUtc = $null) {
   $files = @([IO.DirectoryInfo]::new((Get-JobDir)).GetFiles('*.json') | Sort-Object Name)
   $seen = [Collections.Generic.HashSet[string]]::new()
   $out = [Collections.Generic.List[object]]::new()
@@ -81,6 +85,7 @@ function Get-AllJobs {
     # nor future bookmarks may show up as jobs.
     if ($f.Name.StartsWith('.')) { continue }
     $k = $f.FullName; [void]$seen.Add($k)
+    if ($null -ne $ModifiedSinceUtc -and $f.LastWriteTimeUtc -lt $ModifiedSinceUtc) { continue }
     $stamp = "$($f.LastWriteTimeUtc.Ticks):$($f.Length)"
     $c = $script:JobParseCache[$k]
     if (-not $c -or $c.stamp -ne $stamp) {
@@ -558,7 +563,8 @@ function Get-JobsFinishedRecently([int]$maxAgeMin = 45, [int]$max = 5) {
   # STORED terminal states only (done|failed|killed|dead): the computed view is the job tools' business,
   # never a "finished" fact for a notice. `dead` joined 2026-12-26 (ADR 0026) with the cause its reaper
   # stored: a job killed with its agent host must reach the agent that started it, or it waits on nothing.
-  foreach ($j in Get-AllJobs) {
+  # Only rows written inside the window (a minute of slack) are parsed: one that ended inside it was written then.
+  foreach ($j in Get-AllJobs -ModifiedSinceUtc $cut.AddMinutes(-1)) {
     $st = "$($j['state'])"
     if ($st -notin 'done', 'failed', 'killed', 'dead') { continue }
     $end = ConvertTo-JobUtc $j['endedAt']

@@ -429,6 +429,44 @@ try {
   $hit10d = @($own.Values | Where-Object { (Sha (Join-Path $dst10d $_)) -ne $seed10d[$_] })
   Check '10d ... and nothing was written: the 3 seeded files are the only files, byte-identical' ($files10d.Count -eq 3 -and $hit10d.Count -eq 0) "files=$($files10d.Count) changed=$($hit10d -join ', ')"
   Check '10e -Check from that map is refused too (a report never blesses an owned destination)' ($c10e -eq 5) "exit=$c10e :: $o10e"
+
+  # 11. -RepoSuites passes from the gate cache (2026-12-29). An install of what just landed ran the land's own gate list
+  # again on the same bytes (15-60 min). The helper is read from the installer text, like 7; a fixture repo decides.
+  $vblock = [regex]::Match($text, '(?s)# --- gate verdict for an install \(begin\).*?# --- gate verdict for an install \(end\) ---').Value
+  Check '11 the verdict helper is in the installer' ($vblock -match 'function Find-InstallGateVerdict')
+  if ($vblock) {
+    Invoke-Expression $vblock
+    . (Join-Path $Src 'bin\agentq-gate-cache.ps1')
+    $fx11 = Join-Path $tmp 'fx11'   # the leaf names the repo, as for a real clone
+    New-Item -ItemType Directory -Force (Join-Path $fx11 'ps\bin') | Out-Null
+    git -C $fx11 init -q -b main; git -C $fx11 config user.email t@t; git -C $fx11 config user.name t
+    $cfg11 = Join-Path $fx11 'ps\bin\agentq-config.json'
+    [IO.File]::WriteAllText($cfg11, '{"gateSuites":{"fx11":["s1","s2"]},"gateCacheExclude":{"fx11":[".agentq/**"]}}')
+    [IO.File]::WriteAllText((Join-Path $fx11 'a.txt'), 'a')
+    git -C $fx11 add -- a.txt ps/bin/agentq-config.json; git -C $fx11 commit -q -m init
+    $keepHome = $env:AGENTQ_HOME; $env:AGENTQ_HOME = Join-Path $tmp 'coord11'
+    try {
+      $v0 = Find-InstallGateVerdict $fx11 $cfg11
+      Check '11a no record: no verdict, and it says why' (-not $v0.hit -and $v0.key -eq 'fx11' -and "$($v0.why)" -match 'no green record') "$($v0.why)"
+      $null = Write-AqGateGreen 'fx11' $v0.fp @('s1') 'test-install' 1 24
+      $v1 = Find-InstallGateVerdict $fx11 $cfg11
+      Check '11b a record of only part of the gate list is no verdict' (-not $v1.hit) "$($v1.why)"
+      $null = Write-AqGateGreen 'fx11' $v0.fp @('s1', 's2') 'test-install' 1 24
+      $v2 = Find-InstallGateVerdict $fx11 $cfg11
+      Check '11c a record of the whole gate list for this exact content is the verdict' ([bool]$v2.hit -and $v2.suites.Count -eq 2) "$($v2.why)"
+      [IO.File]::WriteAllText((Join-Path $fx11 'a.txt'), 'changed')
+      $v3 = Find-InstallGateVerdict $fx11 $cfg11
+      Check '11d changed content (a modified file) is no verdict' (-not $v3.hit -and "$($v3.why)" -match 'uncommitted') "$($v3.why)"
+      git -C $fx11 checkout -q -- a.txt
+      $env:AGENTQ_GATE_NO_CACHE = '1'
+      try { $v4 = Find-InstallGateVerdict $fx11 $cfg11 } finally { Remove-Item Env:AGENTQ_GATE_NO_CACHE -ErrorAction SilentlyContinue }
+      Check '11e AGENTQ_GATE_NO_CACHE=1 turns it off' (-not $v4.hit -and "$($v4.why)" -match 'off') "$($v4.why)"
+    } finally { if ($null -ne $keepHome) { $env:AGENTQ_HOME = $keepHome } else { Remove-Item Env:AGENTQ_HOME -ErrorAction SilentlyContinue } }
+  }
+  $iFind = $text.IndexOf('Find-InstallGateVerdict (Split-Path')
+  $iHit = $text.IndexOf("Write-AqGateCacheEvent @{ event = 'gate-cache-hit'")
+  $iSkip = if ($iFind -ge 0) { $text.IndexOf('$alreadyGreen = $true', $iFind) } else { -1 }
+  Check '11f only -RepoSuites (never -Full) consults the verdict, and the hit is journaled before the suites are skipped' ($text -match 'if \(-not \$alreadyGreen -and \$RepoSuites -and -not \$Full\)' -and $iFind -gt 0 -and $iHit -gt $iFind -and $iSkip -gt $iHit) "find=$iFind hit=$iHit skip=$iSkip"
 } finally {
   Remove-Item Env:AGENTQ_INSTALL_DIR -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

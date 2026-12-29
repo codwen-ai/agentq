@@ -38,7 +38,9 @@ land, cloud execution, bounded background jobs, SLO accounting. One clone, many 
   - The land's pre-gate, its second round when main moved, and its in-queue gate then pass from that record in
     seconds ("PASS from the gate cache").
   - So: commit, full run, land. Only `run-all.ps1` records, and only for every suite or the repo's whole gate list
-    (`-RepoSuites`): `-Only`, `-Skip` and `AGENTQ_TEST_SKIP` never record. `gate.ps1` only reads.
+    (`-RepoSuites`): `-Only`, `-Skip` and `AGENTQ_TEST_SKIP` never record. `gate.ps1` only reads, and so does
+    `install.ps1 -RepoSuites`: an install of what just landed passes from the land's own verdict in seconds
+    (`-Full` or `AGENTQ_GATE_NO_CACHE=1` runs the suites).
   - Every record and every hit is a journal line (`gate-cache-record`, `gate-cache-hit`), written before it takes
     effect. `AGENTQ_GATE_NO_CACHE=1` forces a real gate run.
 - `-LastGreen` prints the recorded run, both hashes and MATCH/MISMATCH - check it before trusting an install.

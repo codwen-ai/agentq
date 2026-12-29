@@ -733,6 +733,33 @@ function Format-InstallGateWait {
   return "install gate: waiting up to $WaitMin min - $who"
 }
 # --- green record freshness (end) -----------------------------------------------------------------
+# --- gate verdict for an install (begin) ----------------------------------------------------------
+# `-RepoSuites` gates an install on the repo's gate list - exactly the verdict a land records (ADR 0019) for exactly
+# this content. An install normally installs what just landed, so the same suites already passed on the same bytes,
+# and running them again cost 15-60 min per install (2026-12-29). A fresh green record of this content that covers
+# the WHOLE list is that gate; the caller journals the hit before it skips, as gate.ps1 does. agentq-gate-cache.ps1
+# must be dot-sourced. Returns @{ hit; key; fp; suites; why } - no hit, with the reason, whenever anything is unsure.
+function Find-InstallGateVerdict([string]$RepoRoot, [string]$CfgPath) {
+  $r = @{ hit = $null; key = ''; fp = $null; suites = @(); why = '' }
+  if ($env:AGENTQ_GATE_NO_CACHE -eq '1') { $r.why = 'off (AGENTQ_GATE_NO_CACHE=1)'; return $r }
+  $cfg = $null
+  try { $cfg = Get-Content -LiteralPath $CfgPath -Raw | ConvertFrom-Json -AsHashtable } catch { $r.why = "no readable config at $CfgPath"; return $r }
+  # the repo NAME as run-all -RepoSuites resolves it (the leaf of the git common dir's parent): a slot names its repo
+  $common = "$(& git -C $RepoRoot rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim()
+  if ($LASTEXITCODE -ne 0 -or -not $common) { $r.why = 'not a git checkout'; return $r }
+  $r.key = Split-Path (Split-Path ($common -replace '/', '\') -Parent) -Leaf
+  $gs = if ($cfg -is [Collections.IDictionary] -and $cfg.ContainsKey('gateSuites')) { $cfg['gateSuites'] } else { $null }
+  $r.suites = @(if ($gs -is [Collections.IDictionary] -and $gs.ContainsKey($r.key)) { @($gs[$r.key] | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) })
+  if (-not $r.suites.Count) { $r.why = "no gateSuites.$($r.key)"; return $r }
+  $scope = Get-AqGateCacheScope $cfg $r.key
+  if (-not $scope) { $r.why = "no gateCacheExclude.$($r.key), so no cache for this repo"; return $r }
+  $r.fp = Get-AqGateFingerprint $RepoRoot $scope
+  if (-not $r.fp) { $r.why = "uncommitted or untracked changes in $(Format-AqGateExclude $scope)"; return $r }
+  $r.hit = Find-AqGateGreen $r.key $r.fp $r.suites (Get-AqGateCacheTtlHours $cfg)
+  if (-not $r.hit) { $r.why = "no green record of all $($r.suites.Count) gate suites for this content ($(Format-AqGateFingerprint $r.fp))" }
+  $r
+}
+# --- gate verdict for an install (end) ------------------------------------------------------------
 $drift = @()
 foreach ($k in $map.Keys) {
   $a = Join-Path $src $k; $b = Join-Path $dst $map[$k]
@@ -838,6 +865,7 @@ if (-not $SkipTests) {
   if ($Parallel -gt 1) { $raArgs += @('-Parallel', "$Parallel") }
   # Instant repeat: a full green run of THIS content is already the gate (run-all.ps1 writes the hash).
   $alreadyGreen = $false
+  $greenNote = 'install: tests SKIPPED - ps/ is byte-identical to the tree that passed (use -Full to force)'
   if (-not $Suites -and -not $RepoSuites -and -not $Full) {
     $gf = Join-Path (Split-Path -Parent $src) '.copilot-tmp\last-green.json'
     $fresh = $false
@@ -847,7 +875,25 @@ if (-not $SkipTests) {
       if ($LASTEXITCODE -eq 0) { $alreadyGreen = $true }
     }
   }
-  if ($alreadyGreen) { Write-Host 'install: tests SKIPPED - ps/ is byte-identical to the tree that passed (use -Full to force)' }
+  # -RepoSuites IS the land gate's list: a recorded verdict for this exact content is that gate (see the region above).
+  if (-not $alreadyGreen -and $RepoSuites -and -not $Full) {
+    $gcMod = Join-Path $src 'bin\agentq-gate-cache.ps1'
+    if (Test-Path -LiteralPath $gcMod) {
+      try {
+        . $gcMod
+        $gcPath = if ($env:AGENTQ_CONFIG) { $env:AGENTQ_CONFIG } else { Join-Path $src 'bin\agentq-config.json' }
+        $gv = Find-InstallGateVerdict (Split-Path -Parent $src) $gcPath
+        if ($gv.hit) {
+          $journaled = Write-AqGateCacheEvent @{ event = 'gate-cache-hit'; resource = "gate-cache:$($gv.key)"; repo = $gv.key; key = $gv.fp.key; head = $gv.fp.head; suites = $gv.suites.Count; recordAt = "$($gv.hit['at'])"; recordHead = "$($gv.hit['head'])"; recordSources = @($gv.hit['sources']); by = 'install' }
+          if ($journaled) {
+            $alreadyGreen = $true
+            $greenNote = "install: tests SKIPPED - this exact content ($(Format-AqGateFingerprint $gv.fp)) already passed all $($gv.suites.Count) gate suites at $($gv.hit['at']) (gate cache, journaled: gate-cache-hit; -Full or AGENTQ_GATE_NO_CACHE=1 runs them)"
+          } else { 'install: gate cache: a green record matches, but the hit could not be journaled - not used; running the gate list' }
+        } else { "install: gate cache: $($gv.why) - running the gate list" }
+      } catch { "install: gate cache unavailable ($($_.Exception.Message)) - running the gate list" }
+    }
+  }
+  if ($alreadyGreen) { Write-Host $greenNote }
   else {
     # The gate runs as a REGISTERED BACKGROUND JOB by default: it gets its own hidden console, so the
     # idle-terminal reaper cannot kill a suite that prints nothing for 20 min (2026-11-21: it did, and
