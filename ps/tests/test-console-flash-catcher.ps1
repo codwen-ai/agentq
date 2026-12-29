@@ -34,6 +34,13 @@ if (Test-Path $regPath) {
   Check 'register script points at the ensure script' ($reg -match 'ensure-console-flash-catcher') ''
 }
 
+# 2b. the ensure script starts the catcher OUTSIDE any job object (2026-12-29). Through ShellExecute it stayed in the
+# CALLER's job: this suite resurrects it from inside a gate, a kill-on-close job, and the gate's end killed the machine's
+# catcher (pid 44360 lived 9 s past the 10:08 gate) until the task's next tick.
+$ensSrc = Get-Content (Join-Path $src 'ensure-console-flash-catcher.ps1') -Raw
+$wmiAt = $ensSrc.IndexOf('Win32_Process'); $sheAt = $ensSrc.IndexOf('UseShellExecute = $true')
+Check 'ensure starts the catcher through WMI (no job object), ShellExecute only as the fallback' ($wmiAt -ge 0 -and $ensSrc -match 'MethodName Create' -and $ensSrc -match 'hidden-run' -and $sheAt -gt $wmiAt) "wmi@$wmiAt shellexecute@$sheAt"
+
 # 3. resurrection, only where a catcher is actually running
 $hb = Join-Path $Bin 'console-flash-catcher.hb'
 $ensure = Join-Path $Bin 'ensure-console-flash-catcher.ps1'
@@ -64,6 +71,21 @@ if (-not (Test-Path $ensure)) {
   Check 'ensure resurrects the catcher (new pid, alive, fresh heartbeat)' $ok "old=$oldPid new=$newPid"
   $age = if (Test-Path $hb) { ((Get-Date) - (Get-Item $hb).LastWriteTime).TotalSeconds } else { 9999 }
   Check 'heartbeat is fresh after resurrection' ($age -lt 60) "age=$([int]$age)s"
+  # 2b, live: only where the installed ensure IS this source - until the install, the old one runs here.
+  if ((Get-FileHash -LiteralPath $ensure).Hash -ne (Get-FileHash -LiteralPath (Join-Path $src 'ensure-console-flash-catcher.ps1')).Hash) {
+    Write-Host 'SKIP job-object check: the installed ensure differs from this source (install pending)'
+  } elseif ($ok) {
+    if (-not ('AqCatcherTest.Native' -as [type])) {
+      Add-Type -Namespace AqCatcherTest -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+[DllImport("kernel32.dll", SetLastError=true)] public static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
+[DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+'@
+    }
+    $h = [AqCatcherTest.Native]::OpenProcess(0x1000, $false, [int]$newPid); $inJob = $null
+    if ($h -ne [IntPtr]::Zero) { $r = $false; if ([AqCatcherTest.Native]::IsProcessInJob($h, [IntPtr]::Zero, [ref]$r)) { $inJob = $r }; [void][AqCatcherTest.Native]::CloseHandle($h) }
+    Check 'the resurrected catcher runs in no job object (it outlives the gate that resurrected it)' ($inJob -eq $false) "inJob=$inJob pid=$newPid"
+  }
 }
 
 # 4. task readback, only where the task exists
