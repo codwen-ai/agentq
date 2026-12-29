@@ -6,6 +6,24 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`agentq doctor` 86 s -> 15 s, and three of its rows tell the truth again (2026-12-29).**
+  - Speed. `cloud-live` read each workspace's heartbeat with its own `gcloud storage cat` - a Python start each, 60.6 s
+    of the 86 s. It now reads them all from ONE `gcloud storage ls -l`: an object's time is its last write (checked
+    against the heartbeat's own `at`: within 1 s). `git-autosync -Doctor` (its own process, ~13 s) now starts before
+    the first check and is collected last, so it overlaps the in-process checks. The header names the slowest checks:
+    the loop measured every check and printed none of it.
+  - `stale-install` counted EVERY commit, so the tracker mirror (a `.agentq/state.json` commit every ~15 min) kept it
+    at "N commit(s) behind origin/main: a landed fix may not be live". It counts only commits that change `ps/` or
+    `tools/` - what install copies - and says how many newer commits change neither. A count git cannot make is said
+    as such, never read as 0.
+  - `cloud-live`'s DARK row never printed: `-not @(members) | Where-Object { ... }` pipes a BOOLEAN into the filter
+    (the trap AGENTS.md describes). Read as written it would have marked 31 of 32 repos dark, because an idle lane
+    suspends by design. DARK is now "no live lane AND none that can be woken" (no member VM up or suspended in a
+    prewarm record < 30 min old), a warning like the rest of the check: caelia, vitals and caelia-android on
+    2026-12-29. The check also no longer returns before the heartbeat test when no `cloud-down` folder exists.
+  - Suite `doctor` 16h (commits outside `ps/` + `tools/`) and 17h-17j (one listing; dark = no live and no wakeable
+    lane; the exit stays 0), red on the previous doctor.
+
 - **The job registry and the message store are read in one batch: `jobs list` 10.3 s -> 2.2 s, `inbox` 2.6 s ->
   1.7 s, and the inbox notice of every acting verb ~1 s cheaper (2026-12-29).**
   - Symptom: `jobs list` took 10 s on this machine (2,408 rows), `agentq inbox` 2.6 s (822 messages). Every acting

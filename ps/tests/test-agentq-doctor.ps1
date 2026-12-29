@@ -11,7 +11,7 @@ $Aq = (Resolve-Path $Aq).Path
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqdr-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
 $coord = Join-Path $tmp 'coord'; $wt = Join-Path $tmp 'wt'; $inst = Join-Path $tmp 'inst'; $srcPs = Join-Path $tmp 'src\ps'
 $cfg = Join-Path $tmp 'cfg.json'
-$envSet = 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_NO_SIGNAL', 'AGENTQ_NO_REGISTRY', 'AGENTQ_SESSION', 'AGENTQ_INSTALL_DIR', 'AGENTQ_DOCTOR_NO_TASKS', 'AGENTQ_DOCTOR_NO_MEMORY', 'AGENTQ_GIT_AUTOSYNC'
+$envSet = 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_NO_SIGNAL', 'AGENTQ_NO_REGISTRY', 'AGENTQ_SESSION', 'AGENTQ_INSTALL_DIR', 'AGENTQ_DOCTOR_NO_TASKS', 'AGENTQ_DOCTOR_NO_MEMORY', 'AGENTQ_GIT_AUTOSYNC', 'AGENTQ_DOCTOR_HEARTBEAT_LIST'
 $env:AGENTQ_HOME = $coord
 $env:CODAI_WT_ROOT = $wt
 $env:AGENTQ_CONFIG = $cfg
@@ -22,6 +22,10 @@ $env:AGENTQ_DOCTOR_NO_MEMORY = '1'
 $env:AGENTQ_DOCTOR_NO_STALE = '1'
 foreach ($v in 'AGENTQ_SRC', 'AGENTQ_DOCTOR_FAULT', 'AGENTQ_DOCTOR_SERIAL', 'AGENTQ_SYSTEM_HOME', 'AGENTQ_GIT_AUTOSYNC') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
 New-Item -ItemType Directory -Force $tmp | Out-Null
+# cloud-live reads every heartbeat from ONE `gcloud storage ls -l`; the suite hands it a listing file instead (empty
+# by default: no workspace of any fixture is live), so no case calls the real bucket. 17h-17j write their own.
+$hbEmpty = Join-Path $tmp 'hb-empty.txt'; [IO.File]::WriteAllText($hbEmpty, '')
+$env:AGENTQ_DOCTOR_HEARTBEAT_LIST = $hbEmpty
 # leaseIdleMin 120: the dead-owner fixture is idle 45 min; ADR 0012 made a dead owner stale at
 # leaseIdleMin (45), which put the fixture exactly ON the threshold and turned a warning into a
 # problem. 120 keeps the fixture "aged but not stale" (the behaviour these checks assert).
@@ -550,6 +554,18 @@ try {
   }
   $r = DJ -All -Src (Join-Path $gitRepo2 'ps')
   Check '16g origin/main absent -> an ok row saying so, no warn' (@($r.rows | Where-Object { $_.check -eq 'stale-install' -and $_.detail -match 'no origin/main known locally' }).Count -eq 1 -and @(Rows $r 'stale-install' 'warn').Count -eq 0 -and $code -eq 0) $raw
+  # 16h (2026-12-29): commits that change nothing install copies - the tracker mirror's .agentq/state.json, every
+  # ~15 min - are not "behind": every one of them made stale-install warn "a landed fix may not be live".
+  git -C $gitRepo checkout -q main > $null 2>&1
+  foreach ($v in 'm1', 'm2') { Put (Join-Path $gitRepo '.agentq\state.json') $v; git -C $gitRepo add -A > $null 2>&1; git -C $gitRepo commit -q -m "mirror $v" > $null 2>&1 }
+  git -C $gitRepo update-ref refs/remotes/origin/main ((git -C $gitRepo rev-parse HEAD).Trim()) > $null 2>&1
+  git -C $gitRepo checkout -q $sha3 > $null 2>&1
+  & $mkManifest $sha3
+  $env:AGENTQ_INSTALL_DIR = $inst2
+  $r = DJ -All -Src $gitPs
+  Check '16h commits outside ps/ + tools/ only -> no stale-install warn, installed or source' (@(Rows $r 'stale-install' 'warn').Count -eq 0 -and $code -eq 0) $raw
+  Check '16h and the ok rows say why' (@(Rows $r 'stale-install' 'ok' | Where-Object { $_.subject -eq 'installed' -and $_.detail -match '2 newer commit\(s\) change neither' }).Count -eq 1 -and @(Rows $r 'stale-install' 'ok' | Where-Object { $_.subject -eq 'source' -and $_.detail -match 'only in files install does not copy' }).Count -eq 1) $raw
+  git -C $gitRepo checkout -q main > $null 2>&1
   # ---- 17 cloud-lanes: a repo that declares devcloud lanes must be reachable in the cloud ------------
   # The promise in .devcloud/profile.json is kept in two places: the repo's lanes and agentq's own
   # cloudWorkspaces mapping (+ a cloudRegistry entry for the workspace). Without the mapping `-Where
@@ -586,6 +602,31 @@ try {
   [IO.File]::WriteAllText($cfg, $cfgEmpty)
   $r = DJ -All
   Check '17g no profile found -> an ok summary saying where it looked, no finding row' (@(Rows $r 'cloud-lanes' 'warn').Count -eq 0 -and @($r.rows | Where-Object { $_.check -eq 'cloud-lanes' -and $_.kind -eq 'summary' -and $_.detail -match 'no repo under' }).Count -eq 1) $raw
+  # 17h-17j cloud-live (2026-12-29): every heartbeat comes from ONE listing - one gcloud start instead of one per
+  # workspace, 60.6 s of an 86 s doctor - and a repo is DARK only when no lane is live AND none can be woken (no member
+  # VM up or suspended in a fresh prewarm record). The old dark line parsed as `(-not @(members)) | Where-Object` and
+  # never printed (fail-open), and with no cloud-down folder the check returned before looking at any heartbeat.
+  Reset-State
+  $env:AGENTQ_INSTALL_DIR = $inst
+  $hbAgo = { param([double]$sec) [DateTime]::UtcNow.AddSeconds(-$sec).ToString('yyyy-MM-ddTHH:mm:ssZ') }
+  $hbList = Join-Path $tmp 'hb-list.txt'
+  [IO.File]::WriteAllText($hbList, (@("        74  $(& $hbAgo 60)  gs://bkt/ws/wsL/heartbeat", "        80  $(& $hbAgo 7200)  gs://bkt/ws/wsS/heartbeat", "        77  $(& $hbAgo 259200)  gs://bkt/ws/wsT/heartbeat", 'TOTAL: 3 objects, 231 bytes (231B)') -join "`n"))
+  $env:AGENTQ_DOCTOR_HEARTBEAT_LIST = $hbList
+  $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  Put (Join-Path $coord 'prewarm\vmstate-wsS.json') (@{ atSec = $nowSec; status = 'SUSPENDED' } | ConvertTo-Json -Compress)
+  Put (Join-Path $coord 'prewarm\vmstate-wsT.json') (@{ atSec = $nowSec; status = 'TERMINATED' } | ConvertTo-Json -Compress)
+  $reg = [ordered]@{ project = 'p'; zone = 'z' }
+  $cfgLive = [ordered]@{ taskSlotsPerRepo = 3; taskSlotsMachine = 5; leaseIdleMin = 120; minFreeCommitGB = 0; repoRoots = @((Join-Path $tmp 'nowhere'))
+    cloudWorkspaces = [ordered]@{ live1 = 'wsL'; asleep1 = 'wsS'; dead1 = 'wsT'; unknown1 = 'wsU'; multi = @('wsT', 'wsL') }
+    cloudRegistry = [ordered]@{ wsL = $reg; wsS = $reg; wsT = $reg; wsU = $reg } } | ConvertTo-Json -Depth 4
+  [IO.File]::WriteAllText($cfg, $cfgLive)
+  $r = DJ -All -Only cloud-live
+  $staleWs = @(Rows $r 'cloud-live' 'warn' | Where-Object { $_.subject -ne 'repos' } | ForEach-Object subject | Sort-Object)
+  Check '17h one listing gives every workspace its heartbeat: wsL is live; wsS, wsT and wsU are not' (($staleWs -join ',') -eq 'wsS,wsT,wsU') "stale=$($staleWs -join ',') :: $raw"
+  $darkRow = @(Rows $r 'cloud-live' 'warn' | Where-Object { $_.subject -eq 'repos' })
+  Check '17i dark = no live AND no wakeable lane: the TERMINATED and the unknown repo, not the suspended one, not one with a live member' ($darkRow.Count -eq 1 -and $darkRow[0].detail -match '^2 repo\(s\)' -and $darkRow[0].detail -match 'dead1 \(wsT: TERMINATED\)' -and $darkRow[0].detail -match 'unknown1 \(wsU: unknown\)' -and $darkRow[0].detail -notmatch 'asleep1|live1|multi') $raw
+  Check '17j cloud-live stays a warning (exit 0): an ops fact, not a repo fault' ($code -eq 0) "exit=$code"
+  $env:AGENTQ_DOCTOR_HEARTBEAT_LIST = $hbEmpty
   [IO.File]::WriteAllText($cfg, $cfgText)
 
   # ---- 18 -Only / -Quiet (2026-11-25): the two questions asked before starting work ("is this install
