@@ -123,6 +123,9 @@ $script:AqSuiteInputMap = [ordered]@{
     'commit hook deferred'    = @('ps/bin/agentq.ps1', 'ps/tests/test-commit-hook-deferred.ps1')
     # release-slot-at-land-queue (ADR 0017 addendum): drives the engine with its own config (AGENTQ_CONFIG)
     'land release slot'       = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-land-release-slot.ps1')
+    # L3b nits (2026-12-28): a real `agentq land` on a CHANGELOG union, the 1.5x size refusal and the bundle fallback
+    # of a refused backup push - the whole land path and its merge-driver config, so all of bin/ is an input.
+    'land changelog'          = @('ps/bin/**', 'ps/tests/test-land-changelog.ps1')
     # B1/B2 (2026-12-24, ADR 0017): lease liveness follows the holder session; a dirty broken slot is quarantined.
     'lease session liveness'  = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-lease-session-liveness.ps1')
     # P1 (2026-12-25, ADR 0017 addendum): liveness across an app restart (the app's session events, the restart
@@ -221,6 +224,8 @@ $script:AqSuiteInputMap = [ordered]@{
         'cloud status'            = @('ps/bin/agentq-cloud.ps1', 'ps/tests/test-agentq-cloud-status.ps1')
         'cloud azure'             = @('ps/bin/agentq-cloud.ps1', 'ps/tests/test-agentq-cloud-azure.ps1')
         'azure estate'            = @('ps/devcloud/azure-estate.ps1', 'ps/devcloud/az-provision.ps1', 'ps/devcloud/azure-common.ps1', 'ps/tests/test-azure-estate.ps1')
+        # 73(f) (2026-12-28): the janitor's liveness and reserved-member rules, extracted from the real script.
+        'queue janitor'           = @('ps/devcloud/queue-janitor.ps1', 'ps/tests/test-queue-janitor.ps1')
 }
 
 # --- inputs whose change invalidates the whole map -------------------------------------------------
