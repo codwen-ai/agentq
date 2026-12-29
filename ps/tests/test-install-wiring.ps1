@@ -21,6 +21,8 @@
 #  12  every map DESTINATION is unique and inside the install root - a duplicate silently loses a file
 #      (last writer wins), an escaping one writes outside ~/.copilot. Both are file-level facts, so they
 #      are checked statically; MUTATION proves the two checks fire.
+#  13  every TRACKED file under ps\bin and ps\hooks is a map key, an $externalOwned key, or named in install.ps1's
+#      $notInstalled with a reason, and no $notInstalled entry is stale; MUTATION drops a map key (2026-12-29).
 [CmdletBinding(PositionalBinding = $false)]
 param([string]$Ps)
 $ErrorActionPreference = 'Continue'
@@ -216,6 +218,31 @@ foreach ($e in $trackExcept.Keys) {
   elseif ($mapKeys -notcontains $e) { Note "the exception for $e is STALE (no such map key) - drop it from the guard" }
 }
 
+# --- 13: every tracked tool is installed, or deliberately not (2026-12-29) -------------------------
+# Twice a tool reached the repo and never the machine: the snapshotter (2026-11-28) and five console-flash files
+# (2026-12-17..29, their live copies stayed at 12-17 while two fixes landed). A tracked file under ps\bin or
+# ps\hooks is a map key, an $externalOwned key, or named in install.ps1's $notInstalled with its reason. Read from
+# the installer, like $externalOwned; an unreadable list excuses nothing.
+function Get-NotInstalledKeys([string]$InstallPath) {
+  $text = Get-Content -LiteralPath $InstallPath -Raw
+  $m = [regex]::Match($text, '(?ms)^\$notInstalled\s*=\s*\[ordered\]@\{(?<body>.*?)^\}')
+  if (-not $m.Success) { return @() }
+  $body = @($m.Groups['body'].Value -split "`r?`n" | Where-Object { "$_".Trim() -notmatch '^#' }) -join "`n"
+  @([regex]::Matches($body, "'([^']+)'\s*=\s*'([^']*)'") | ForEach-Object { $_.Groups[1].Value })
+}
+# Pure, so a mutation proves it fires: the tracked bin\ and hooks\ files that no list accounts for.
+function Get-UnaccountedTracked($Tracked, [string[]]$Accounted) {
+  $acc = @{}; foreach ($a in $Accounted) { $acc["$a".ToLowerInvariant()] = $true }
+  @($Tracked.Keys | Where-Object { "$_" -match '^(bin|hooks)\\' -and -not $acc.ContainsKey("$_") } | Sort-Object)
+}
+$notInstalledKeys = @(Get-NotInstalledKeys $install)
+Check 'the not-installed list is readable (not an empty match)' ($notInstalledKeys.Count -ge 1) "entries=$($notInstalledKeys.Count)"
+$unaccounted = @(Get-UnaccountedTracked $tracked (@($mapKeys) + $externalKeys + $notInstalledKeys))
+Check 'every tracked file under ps\bin and ps\hooks is installed, externally owned, or listed as not installed' ($unaccounted.Count -eq 0) "in no list: $($unaccounted -join ', ')"
+$staleNotInstalled = @($notInstalledKeys | Where-Object { -not $tracked.ContainsKey("$_".ToLowerInvariant()) -or $mapKeys -contains $_ })
+Check 'every not-installed entry names a tracked file the map does not carry (no stale exemption)' ($staleNotInstalled.Count -eq 0) "stale: $($staleNotInstalled -join ', ')"
+foreach ($n in $notInstalledKeys) { Note "NOT INSTALLED (install.ps1 `$notInstalled): $n" }
+
 # --- 11: every suite's own file is carried by the map ---------------------------------------------
 # install.ps1 says it in its own comment ("A suite in run-all belongs in this map too, or the install gate
 # cannot run what it never installed"): test-land-default-gate.ps1 was exactly that, and only a human
@@ -349,6 +376,12 @@ try {
   $mutTracked.Remove("$dropped".ToLowerInvariant())
   $mutUn = @(Get-UntrackedKeys $mapKeys $mutTracked)
   Check 'MUTATION an untracked map key is detected' ($mutUn.Count -eq 1 -and $mutUn[0] -eq $dropped) "dropped=$dropped got=$($mutUn -join ', ')"
+
+  # MUTATION 13: a tracked tool dropped from the map must be DETECTED (check 13 is not vacuous) - the state the five
+  # console-flash files were in until 2026-12-29.
+  $mutDrop = 'bin\console-flash-record.ps1'
+  $mutUnacc = @(Get-UnaccountedTracked $tracked (@($mapKeys | Where-Object { $_ -ne $mutDrop }) + $externalKeys + $notInstalledKeys))
+  Check 'MUTATION a tracked tool missing from the map is detected' (($mapKeys -contains $mutDrop) -and ($mutUnacc -join ',') -eq $mutDrop.ToLowerInvariant()) "got=$($mutUnacc -join ', ')"
 
   # MUTATION 9: a fake suite whose tool is not in the map must be DETECTED (check 1 is not vacuous).
   $tmpPs = Join-Path $tmp 'ps'

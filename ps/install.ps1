@@ -120,6 +120,11 @@ $map = [ordered]@{
   # console-flash catcher (2026-12-16): the visible-window net, versioned so every install gets it.
   # The register script wires the 15-min task through hidden-run.vbs (a bare pwsh action would flash).
   'bin\console-flash-catcher.ps1' = 'bin\console-flash-catcher.ps1'; 'bin\ensure-console-flash-catcher.ps1' = 'bin\ensure-console-flash-catcher.ps1'; 'bin\register-console-flash-catcher.ps1' = 'bin\register-console-flash-catcher.ps1'; 'bin\console-flash-report.ps1' = 'bin\console-flash-report.ps1'; 'tests\test-console-flash-catcher.ps1' = 'bin\test-console-flash-catcher.ps1'
+  # 2026-12-29: the rest of that subsystem was tracked and never installed - the catcher's record runner, and the three
+  # auxiliary tasks' scripts with their register script - so the live copies stayed at 12-17 while fixes landed (the
+  # 5.1 param-default fix, the PSHOME pwsh.exe fix). sync-console-flash.ps1 still refreshes the catcher and the record
+  # runner from the shared clone every 6 h: the same bytes this map installs. 'install wiring' check 13 keeps it so.
+  'bin\console-flash-record.ps1' = 'bin\console-flash-record.ps1'; 'bin\scan-console-spawns.ps1' = 'bin\scan-console-spawns.ps1'; 'bin\console-flash-report-weekly.ps1' = 'bin\console-flash-report-weekly.ps1'; 'bin\sync-console-flash.ps1' = 'bin\sync-console-flash.ps1'; 'bin\register-console-flash-tasks.ps1' = 'bin\register-console-flash-tasks.ps1'
   # 2026-11-28: the snapshotter itself had a repo copy that the install never deployed (only the
   # git-wip-snapshot wrapper travelled), and its suite ran nowhere. Paired with the run-all.ps1 entry -
   # 'install wiring' pins the two, and the suite is handed <bin>\wip-snapshot.ps1 at run time.
@@ -539,6 +544,20 @@ $externalOwned = [ordered]@{
   'hooks\no-permission-stop.ps1' = 'hooks\no-permission-stop.ps1'
   'hooks\lib\StopClassifier.psm1' = 'hooks\lib\StopClassifier.psm1'
   'tests\test-no-permission-stop.ps1' = 'hooks\test-no-permission-stop.ps1'
+}
+# Tracked under ps\bin and ps\hooks and deliberately NOT installed (2026-12-29), each with its reason. 'install wiring'
+# check 13 fails on a tracked file there that is in none of the map, $externalOwned and this list: twice a tool reached
+# the repo and never the machine (2026-11-28 the snapshotter; 2026-12-17..29 five console-flash files). Read by that
+# suite only, and declared after the `$dst =` line like $externalOwned, so it can never be parsed as map entries.
+$notInstalled = [ordered]@{
+  'bin\agentq-proposals.md'     = 'a proposals document, read in the repo'
+  'bin\spawn-broker.ps1'        = 'ADR 0016 wave-1 prototype: its suite runs it from the checkout'
+  'bin\spawn-broker-client.ps1' = 'ADR 0016 wave-1 prototype: its suite runs it from the checkout'
+  'bin\suite-host.ps1'          = 'ADR 0016 wave-1 prototype: its suite runs it from the checkout'
+  'hooks\README.md'             = 'the history of these hooks, read in the repo'
+  'hooks\codai-hooks.json'      = 'the live hook registration is not written by this installer: reference copy'
+  'hooks\copilot-signal.ps1'    = 'the physical-signal hook is not written by this installer: reference copy'
+  'hooks\nudge-parallel.ps1'    = 'installed by codai scripts/ops/vscode-hooks'
 }
 function Get-ExternalOwnedClash($Pairs, $Owned) {
   $srcs = @($Owned.Keys | ForEach-Object { "$_".ToLowerInvariant() })
