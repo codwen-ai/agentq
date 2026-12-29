@@ -6,6 +6,22 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`worktree migrate` no longer ends its pass on one odd orphan, and orphan removal gets past two file classes
+  (2026-12-29, the hourly prune reactivated that morning).**
+  - Symptoms:
+    - `E:\gh\.wt\brivio\task-2` holds one file named `NUL`: 218 bytes, an agent's session header written through
+      a `> nul` redirect in a POSIX shell. `Compress-Archive` threw "not a valid file system path" on it, and the
+      throw ended the whole migrate pass, so every repo after brivio went unvisited, every hour.
+    - `marcai\scratch-2` stayed "could not fully delete (file in use?)" because of an SSH key a test had locked to
+      owner-only Read. Its directory's inherited Modify has no FILE_DELETE_CHILD.
+  - Fixes:
+    - The archive is written from `\\?\` paths, with entries relative to the orphan instead of flattened.
+    - A failed archive keeps that orphan and the pass goes on.
+    - `Remove-WorktreeSafe` ends with `rmdir /s` on the `\\?\` path, then lets the files' owner grant itself Full
+      Control on each leftover file. It never enters a reparse point.
+    - The warning now names the file that is still there.
+  - Suite `worktree v2`: both fixtures sort before the other orphans, and the pass must print its summary.
+
 - **`agentq status` takes 8 s instead of 19-28 s (2026-12-29).** The "jobs finished recently" notice parsed every
   job registry row (2,358 rows, 3 days of jobs: 8.5 s, ~12 s under load) to report the 22 written in its 45-minute
   window. `Get-AllJobs -ModifiedSinceUtc` leaves the older files unparsed: a row that ended inside the window was

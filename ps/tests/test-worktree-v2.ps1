@@ -61,6 +61,28 @@ try {
   # orphan dir with a unique file
   New-Item -ItemType Directory -Force "$fx\.wt\repo\_x-not-orphan", "$fx\.wt\repo\old-orphan" | Out-Null; 'unique' | Set-Content "$fx\.wt\repo\old-orphan\notes.txt"
   (Get-Item "$fx\.wt\repo\old-orphan").LastWriteTime = (Get-Date).AddDays(-2)
+  # 2026-12-29 (the hourly prune, live): an orphan holding a file with a RESERVED device name - brivio\task-2\NUL, 218 bytes
+  # an agent's `> nul` wrote in a POSIX shell - threw in Compress-Archive and ENDED the migrate pass (every repo after it
+  # unvisited, every hour); an orphan whose file grants even its owner only Read (marcai\scratch-2's SSH key, in a
+  # directory whose inherited Modify has no FILE_DELETE_CHILD) defeated rmdir /s. Sorted first, so the pass must go on.
+  New-Item -ItemType Directory -Force "$fx\.wt\repo\aa-reserved-orphan\sub", "$fx\.wt\repo\ab-acl-orphan\.copilot-tmp\t090", "$fx\acl-control" | Out-Null
+  [IO.File]::WriteAllText("\\?\$fx\.wt\repo\aa-reserved-orphan\NUL", '{"sessionId":"nul-redirect"}')
+  'beside it' | Set-Content "$fx\.wt\repo\aa-reserved-orphan\sub\b.txt"
+  function Lock-OwnerReadOnly([string]$dir) {
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $da = [Security.AccessControl.DirectorySecurity]::new(); $da.SetAccessRuleProtection($true, $false)
+    $da.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($me, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($dir), $da)
+    $f = Join-Path $dir 'id_drill'; [IO.File]::WriteAllText($f, 'key')
+    $fa = [Security.AccessControl.FileSecurity]::new(); $fa.SetAccessRuleProtection($true, $false)
+    $fa.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($me, 'Read', 'Allow'))
+    [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($f), $fa)
+  }
+  Lock-OwnerReadOnly "$fx\.wt\repo\ab-acl-orphan\.copilot-tmp\t090"
+  Lock-OwnerReadOnly "$fx\acl-control"
+  foreach ($d in 'aa-reserved-orphan', 'ab-acl-orphan') { (Get-Item -LiteralPath "$fx\.wt\repo\$d").LastWriteTime = (Get-Date).AddDays(-2) }
+  cmd /c rmdir /s /q "`"$fx\acl-control`"" 2>$null
+  Check 'fixture: rmdir /s cannot delete a file that grants even its owner only Read, in a Modify-only directory' (Test-Path -LiteralPath "$fx\acl-control\id_drill")
   $l2 = Run -File $Aq lease -Repo "$fx\repo" -Slot task-2 -Purpose 'live' -Json
   $o = Run -File $Tool migrate -Repo "$fx\repo" -OlderThanHours 0
   Check 'migrate removed legacy dirty worktree' (-not (Test-Path "$fx\.wt\repo\v3-legacy")) $o
@@ -70,6 +92,16 @@ try {
   Check 'backup holds the dirty + untracked content' ((git --git-dir="$fx\remote.git" show "${sha}:u.txt") -eq 'u')
   Check 'migrate removed junction worktree without touching target' ((-not (Test-Path "$fx\.wt\repo\junc")) -and (Test-Path "$fx\keep\f.txt")) $o
   Check 'migrate archived + removed orphan with unique file' ((-not (Test-Path "$fx\.wt\repo\old-orphan")) -and (Get-ChildItem "$fx\.wt\_bundles" -Filter 'repo-orphan-old-orphan-*.zip')) $o
+  $nulZip = @(Get-ChildItem "$fx\.wt\_bundles" -Filter 'repo-orphan-aa-reserved-orphan-*.zip' -ErrorAction SilentlyContinue)
+  $nulText = ''; $nulNames = @()
+  if ($nulZip.Count) {
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+    $za = [IO.Compression.ZipFile]::OpenRead($nulZip[0].FullName)
+    try { $nulNames = @($za.Entries | ForEach-Object FullName); $en = $za.GetEntry('NUL'); if ($en) { $sr = [IO.StreamReader]::new($en.Open()); try { $nulText = $sr.ReadToEnd() } finally { $sr.Dispose() } } } finally { $za.Dispose() }
+  }
+  Check 'migrate archives an orphan holding a reserved-name file (NUL) with its content and relative paths, then removes it' (-not [IO.Directory]::Exists("\\?\$fx\.wt\repo\aa-reserved-orphan") -and $nulText -eq '{"sessionId":"nul-redirect"}' -and $nulNames -contains 'sub/b.txt') "zip=$($nulZip.Name) entries=$($nulNames -join ',') NUL='$nulText' :: $o"
+  Check 'migrate removes an orphan whose file grants even its owner only Read' (-not (Test-Path -LiteralPath "$fx\.wt\repo\ab-acl-orphan")) $o
+  Check 'migrate finishes its pass after those orphans (summary line)' ($o -match 'worktree migrate: removed=\d+ kept=\d+') $o
   Check 'migrate left leased task-2 and standard task-1 alone' ((Test-Path "$fx\.wt\repo\task-2\a.txt") -and (Test-Path "$fx\.wt\repo\task-1\a.txt")) $o
   Check 'migrate ignores _-prefixed dirs' (Test-Path "$fx\.wt\repo\_x-not-orphan")
 
@@ -230,6 +262,10 @@ $out = Run -File $Deploy -Root "$fx\repo" -NoEnvCopy -NoInstall -Target web -Com
   if ($sleeper) { Stop-Process -Id $sleeper.Id -Force -ErrorAction SilentlyContinue }
     if ($aliasDrive) { cmd /c "subst $aliasDrive /d" 2>$null | Out-Null }
   foreach ($v in 'CODAI_WT_ROOT', 'AGENTQ_HOME', 'AGENTQ_SESSION', 'AGENTQ_BIN', 'AGENTQ_CONFIG', 'WORKTREE_ALLOW_ADHOC', 'AGENTQ_PARK_ROOT') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
-  cmd /c rmdir /s /q "`"$fx`"" 2>$null; Remove-Item "$fx-cfg.json" -ErrorAction SilentlyContinue
+  # the locked fixture files: their owner grants itself the file back, or rmdir cannot remove the temp root
+  foreach ($lf in @("$fx\acl-control\id_drill", "$fx\.wt\repo\ab-acl-orphan\.copilot-tmp\t090\id_drill")) {
+    if (Test-Path -LiteralPath $lf) { try { $fa = [Security.AccessControl.FileSecurity]::new(); $fa.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'Allow')); [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($lf), $fa) } catch { } }
+  }
+  cmd /c rmdir /s /q "`"$fx`"" 2>$null; if (Test-Path -LiteralPath $fx) { cmd /c rmdir /s /q "`"\\?\$fx`"" 2>$null }; Remove-Item "$fx-cfg.json" -ErrorAction SilentlyContinue
 }
 if ($fails) { Write-Host "$fails FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

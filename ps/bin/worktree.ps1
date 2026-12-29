@@ -427,12 +427,69 @@ function Remove-WorktreeSafe([string]$wtPath, [string]$main) {
     # rmdir /s removes junctions/symlinks as links and does not recurse into their targets.
     cmd /c rmdir /s /q "`"$wtPath`"" 2>$null
     if (Test-Path -LiteralPath $wtPath) { cmd /c rmdir /s /q "`"$wtPath`"" 2>$null }
-    if (Test-Path -LiteralPath $wtPath) { Write-Warning "could not fully delete $wtPath (file in use?)"; return $false }
+    if (Test-Path -LiteralPath $wtPath) {
+      $left = Remove-StubbornTree $wtPath
+      if ($left) { Write-Warning "could not fully delete $wtPath (file in use? still there: $left)"; return $false }
+    }
   }
   $lockFile = "$wtPath.lock"
   if (Test-Path -LiteralPath $lockFile) { Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue }
   Invoke-GitWorktreePrune $main
   return $true
+}
+
+# Remove-WorktreeSafe's last resort, for what `rmdir /s` leaves behind. Two classes measured 2026-12-29 (the hourly prune):
+#  - a file with a RESERVED device name: E:\gh\.wt\brivio\task-2\NUL (218 bytes, an agent's session header written through
+#    a `> nul` redirect in a POSIX shell). Win32 path parsing turns ...\NUL into the NUL device; only \\?\ names the file.
+#  - a file whose DACL grants even its OWNER only Read: marcai\scratch-2\.copilot-tmp\t090\id_drill (an SSH key a test
+#    locked down). Deleting it needs DELETE on it or FILE_DELETE_CHILD on its directory, and the inherited Modify grants
+#    neither; its owner may always rewrite the DACL, so it grants itself Full Control first (another user's file fails).
+# A reparse point is never entered (a junction's target is not this tree's: the final rmdir removes the link itself).
+# Returns '' when the tree is gone, else the first path still there and why.
+function Remove-StubbornTree([string]$path) {
+  $lp = '\\?\' + [IO.Path]::GetFullPath($path).TrimEnd('\')
+  cmd /c rmdir /s /q "`"$lp`"" 2>$null
+  if (-not [IO.Directory]::Exists($lp)) { return '' }
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+  $first = ''
+  $stack = [Collections.Generic.Stack[string]]::new(); $stack.Push($lp)
+  while ($stack.Count) {
+    $d = $stack.Pop()
+    $entries = @(try { [IO.DirectoryInfo]::new($d).GetFileSystemInfos() } catch { })
+    foreach ($e in $entries) {
+      if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+      if ($e -is [IO.DirectoryInfo]) { $stack.Push($e.FullName); continue }
+      try {
+        $acl = [Security.AccessControl.FileSecurity]::new()
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($me, 'FullControl', 'Allow'))
+        [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]$e, $acl)
+        $e.Attributes = [IO.FileAttributes]::Normal
+        $e.Delete()
+      } catch { if (-not $first) { $first = "$($e.FullName.Substring(4)): $($_.Exception.Message)" } }
+    }
+  }
+  cmd /c rmdir /s /q "`"$lp`"" 2>$null
+  if (-not [IO.Directory]::Exists($lp)) { return '' }
+  if ($first) { $first } else { $path }
+}
+
+# The migrate archive of an orphan's unique files. Compress-Archive takes Win32 paths, so ONE reserved-name file
+# (brivio\task-2\NUL) threw "not a valid file system path" and, uncaught, ended the whole migrate pass - every repo after
+# it went unvisited, hourly (2026-12-29). The zip is written here from \\?\ paths, entries relative to the orphan root.
+function New-OrphanArchive([string]$root, [object[]]$files, [string]$zip) {
+  Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+  $base = [IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
+  $za = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
+  try {
+    foreach ($f in $files) {
+      # FullName as enumerated, never GetFullPath: Win32 path parsing turns ...\NUL into \\.\NUL
+      $full = "$($f.FullName)"
+      if (-not $full.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)) { throw "not under the orphan root: $full" }
+      $rel = $full.Substring($base.Length).Replace('\', '/')
+      $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($za, '\\?\' + $full, $rel, [IO.Compression.CompressionLevel]::Fastest)
+    }
+  } finally { $za.Dispose() }
 }
 
 function Remove-BranchIfIntegrated([string]$branch, [string]$main) {
@@ -570,7 +627,10 @@ switch ($Action) {
         $zip = Join-Path $zipDir ("$repoName-orphan-$(Split-Path -Leaf $o.Path)-$((Get-Date).ToString('yyyyMMdd-HHmmss')).zip")
         if (-not $PSCmdlet.ShouldProcess($o.Path, "archive unique files to $zip + remove")) { continue }
         $files = @(Get-ChildItem -LiteralPath $o.Path -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\(node_modules|\.next|\.turbo|dist|target|\.git)\\' -and $_.Length -lt 50MB })
-        if ($files.Count) { Compress-Archive -LiteralPath ($files.FullName) -DestinationPath $zip -CompressionLevel Fastest }
+        try { if ($files.Count) { New-OrphanArchive $o.Path $files $zip } } catch {
+          Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+          $kept++; Write-Host ("KEEP    {0,-55} archive failed: {1}" -f $o.Path, $_.Exception.Message); continue
+        }
         if ($files.Count -and -not (Test-Path -LiteralPath $zip)) { $kept++; Write-Host ("KEEP    {0,-55} archive failed" -f $o.Path); continue }
         if (Remove-WorktreeSafe $o.Path $main) { $removed++; Write-Host ("removed {0,-55} archived {1} file(s) -> {2}" -f $o.Path, $files.Count, $zip) } else { $kept++ }
       }
