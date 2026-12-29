@@ -6,6 +6,18 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A gate no longer kills the machine's console-flash catcher (2026-12-29).**
+  - Symptom: the live catcher restarted 4 times in 2 h. Pid 44360 lived 9 s past the 10:08 gate, and the machine
+    had no catcher until the task's next 5-min tick.
+  - Cause: suite `console flash catcher` kills the live catcher and resurrects it through `ensure`, on purpose. But
+    `ensure` started it with ShellExecute, which keeps the CALLER's job object. From inside a gate that is a
+    kill-on-close job: `agentq run` W2-4, a job-start runner's own job, or an app tool shell. The gate's end then took
+    the catcher with it.
+  - Fix: `ensure` creates the catcher through WMI (wscript + `hidden-run.vbs`), in no job object; ShellExecute stays
+    the fallback. Measured from a tool shell: before, the started catcher was `IsProcessInJob = True`; after, `False`.
+  - Suite `console flash catcher`: a source check (red on the previous `ensure`), and a live check that the
+    resurrected catcher is in no job. The live check runs where the installed `ensure` is this source.
+
 - **A take-over notice no longer tells the slot's new holder that its own lease ended (2026-12-29, live on
   agentq/task-1).**
   - Symptom: right after `agentq lease` handed this session a slot it had held earlier, its next call printed
