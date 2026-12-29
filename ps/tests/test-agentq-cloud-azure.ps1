@@ -5,8 +5,10 @@
 # not RUNNING at submit is "unavailable, nothing submitted" (exit 4), a dead one ends the wait instead of being
 # healed, and -Suspend/-IdleSuspend never touch it. Mutation-checked at the end.
 [CmdletBinding()]
-param([string]$Cloud = (Join-Path $PSScriptRoot '..\bin\agentq-cloud.ps1'))
+param([string]$Cloud)
 $ErrorActionPreference = 'Stop'
+# Resolved in the body: Windows PowerShell 5.1 binds $PSScriptRoot EMPTY in an advanced script's param default.
+if (-not $Cloud) { $Cloud = Join-Path $PSScriptRoot '..\bin\agentq-cloud.ps1' }
 $pass = 0; $fail = 0
 function Check([string]$name, [bool]$ok, [string]$detail = '') {
   if ($ok) { $script:pass++; Write-Host "PASS $name" } else { $script:fail++; Write-Host "FAIL $name  $detail" }

@@ -81,6 +81,21 @@ try {
     $r = Invoke-Disp $p
     Ok ($r.Out -match 'BROKEN') 'real post-edit-verify reports a broken .ps1 through the dispatcher' "out=$($r.Out)"
   } else { Write-Host "  skip  post-edit-verify.ps1 not beside the dispatcher" }
+
+  # 6. (2026-12-29) the payload is read as UTF-8: a child finds the file the tool touched when its name has
+  #    diacritics. [Console]::In decoded the redirected stdin with the console code page (437), so the child looked
+  #    under a mangled name. Echoing the text back cannot show it - 437 in and out round-trips the bytes - a lookup
+  #    does. The JSON is built by hand so the name travels as raw UTF-8, never \u-escaped.
+  $seenChild = @'
+$p = $null; try { $p = ([Console]::In.ReadToEnd() | ConvertFrom-Json).tool_input.filePath } catch { }
+$m = if ($p -and (Test-Path -LiteralPath $p)) { 'PATH-SEEN' } else { 'PATH-MISSING' }
+@{ hookSpecificOutput = @{ hookEventName = 'PostToolUse'; additionalContext = $m } } | ConvertTo-Json -Compress -Depth 4
+'@
+  New-Rig @{ 'big-output-nudge.ps1' = 'exit 0'; 'post-create-format.ps1' = 'exit 0'; 'post-edit-verify.ps1' = $seenChild }
+  $diaFile = Join-Path $tmp ('f' + [char]0x219 + [char]0x21B + [char]0x103 + '.txt')
+  [IO.File]::WriteAllText($diaFile, 'x')
+  $r = Invoke-Disp ('{"tool_name":"create_file","tool_input":{"filePath":"' + $diaFile.Replace('\', '\\') + '"}}')
+  Ok ($r.Out -match 'PATH-SEEN') 'a child finds the file whose name has diacritics (the payload is read as UTF-8)' "out=$($r.Out)"
 } finally {
   if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }

@@ -19,11 +19,15 @@
 # Exit: 0 every landGate is accounted for, 1 at least one is not. Summary line `pass=N fail=N`.
 [CmdletBinding(PositionalBinding = $false)]
 param(
-    [string]$Ps = (Join-Path $PSScriptRoot '..'),
-    [string]$Allow = (Join-Path $PSScriptRoot 'land-gate-pool.allow.json'),
-    [string]$V2 = (Join-Path $PSScriptRoot '..\bin\agentq-v2.ps1')
+    [string]$Ps,
+    [string]$Allow,
+    [string]$V2
 )
 $ErrorActionPreference = 'Continue'
+# Resolved in the body: Windows PowerShell 5.1 binds $PSScriptRoot EMPTY in an advanced script's param default.
+if (-not $Ps) { $Ps = Join-Path $PSScriptRoot '..' }
+if (-not $Allow) { $Allow = Join-Path $PSScriptRoot 'land-gate-pool.allow.json' }
+if (-not $V2) { $V2 = Join-Path $PSScriptRoot '..\bin\agentq-v2.ps1' }
 $pass = 0; $fail = 0
 function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
     if ($Ok) { $script:pass++; Write-Output "PASS $Name" } else { $script:fail++; Write-Output "FAIL $Name$(if ($Detail) { ' - ' + $Detail })" }

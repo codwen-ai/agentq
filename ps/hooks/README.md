@@ -80,6 +80,9 @@ with `if (-not $script:LastHookTimedOut) { ... }` and the suite continues.
   `git hash-object --path <rel> -- <file>` against `git rev-parse origin/main:<rel>`.
 - **No literal fence inside a double-quoted string.** In `"```text"` PowerShell reads a backtick,
   then `` `t `` (a TAB), then `ext`. Single-quote it (`'```text'`); the reason-rendering case proves it.
+- **Bytes in, UTF-8 out, BOM on non-ASCII.** A hook started as a fresh `powershell.exe` reads its stdin
+  as UTF-8 BYTES (never `[Console]::In`, which decodes with the console code page) and writes through
+  UTF-8 writers; a `ps\hooks` script with any non-ASCII byte starts with a UTF-8 BOM (Round 24).
 
 ## Evidence (2026-11-30)
 
@@ -162,3 +165,55 @@ PowerShell 5.1 that threw `Stream was not readable` and ended the run there, ide
 installed suite, so every case after it had never run in the engine VS Code launches the hooks with.
 The suite now appends through `Add-TranscriptEvents` (one .NET `AppendAllText`, UTF-8 without BOM):
 **PASS 217 FAIL 0 under both pwsh 7 and powershell.exe 5.1**.
+
+## Round 24 — the classic path read every payload in code page 437, and no guard advice reached the model (2026-12-29)
+
+Reported by codai's configuration-integrity test: `guard-tooluse.ps1` is not ASCII and has no BOM, so
+Windows PowerShell 5.1 reads it as Windows-1252, and its stop-option regex (`opre[sș]te[- ]te dup[ăa]
+acest tur`) never matched the spelling WITH diacritics. Plus six param defaults naming `$PSScriptRoot`.
+
+**1. A BOM alone did not fix it.** Measured through the dispatcher, the diacritic stop option was
+still reported with and without a BOM on the guard. The classic path - VS Code's own spawn and hookc's
+fallback, a fresh `powershell.exe` per call - read the payload through `[Console]::In`, which decodes a
+redirected stdin with the console code page (437 here), so every guard compared mangled text. The answer
+left through the same code page, the bytes round-tripped, and nothing that only echoed text could see it.
+`hook-pre.ps1` and `hook-post.ps1` now read the stdin BYTES as UTF-8 and answer through new UTF-8 writers
+on the raw handles (not `[Console]::OutputEncoding`, whose setter changes a console other processes share).
+The resident host already hands over decoded UTF-8 and is unchanged. A `hook-post` child looked for the
+touched file under the mangled name.
+
+**2. The resident host sent `blocked/??a.txt` to the AXIOM gate** for `blocked/șță.txt` whenever the
+daemon did not answer: `$OutputEncoding = [Console]::InputEncoding` was right only while the payload had
+been decoded per byte with that same code page, and the host's hidden console is on 437. The gate
+answered `ERR_PATH_INVALID_CHAR`, and its answer was decoded as 437 too (an em dash came back as three
+characters). The pipe to `axiom.cmd` is UTF-8 now, and a single-byte decode of the answer is undone.
+
+**3. BOM on the non-ASCII hooks:** `guard-tooluse.ps1` and `resident/verify-resident.ps1`;
+`run-build.ps1` is ASCII again. `text encoding` fails on a `ps\hooks` script with a non-ASCII byte and
+no BOM (under 5.1 a comment survives the misreading; a string or a regex does not).
+
+**4. Round 16 was wider than its detector.** codai's hygiene test matches the literal
+`[CmdletBinding()]`; 5.1 does the same for `[CmdletBinding(PositionalBinding = $false)]` and for a
+script whose only advanced marker is a `[Parameter()]` attribute. 12 sites in `ps/` (3 in tools, 9 in 7
+suites), all resolved in the body now; `script scope` rule D (AST, every `.ps1` under `ps/`) reports a new one.
+
+**5. Every Copilot CLI closing step drew the advisory** (found while measuring 1): the CLI's `ask_user`
+names its options `choices`, the guard read only `options`, and `@($null)` has one element, so two
+correct choices were reported as "the closing step has 1 option(s)". It reads `choices` too now.
+
+**6. No guard advice reached the model through the dispatcher** (found while measuring 5). On exit 0
+VS Code gives the model stdout's `additionalContext`, not stderr. A guard that allows says what it has
+that way - the D-40 soft-rule `WARNING (allowed)`, the closing step, `NO LEASE` on a slot, the shared
+clone - but `hook-pre.ps1` relayed only a child's DENY, so since it took over (2026-11-12) all of that
+stopped at stderr; the `hook pre` case for a soft rule even expected a bare `allow`. The dispatcher now
+relays it as ONE object, merged into the AXIOM gate's answer when both speak (VS Code reads only the first
+JSON document); the soft-rule case expects the warning on stdout.
+
+Evidence: red on the previous code, green now - `hook pre` (the diacritic stop option on the classic
+path; a non-ASCII path through `axiom.cmd` in a resident host on a unique pipe, which the old code
+answered with `ERR_PATH_INVALID_CHAR`; the closing-step advice on stdout; a guard advisory and the gate's
+warning in one object), `hook post` (a child finds a file named with diacritics),
+`guard ask closing` (under `powershell.exe` with a `\u`-escaped payload, so only the BOM is tested; and
+the CLI's `choices`), `text encoding` (exactly the 3 files) and `script scope` (exactly the 12 sites). A
+mutant without the undo of the gate's answer fails 3 `hook pre` cases. Every Romanian case of `guard ask
+closing` had been ASCII, which is why the diacritic branch was never exercised.

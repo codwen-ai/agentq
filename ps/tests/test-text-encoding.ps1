@@ -29,14 +29,16 @@
 # Exit 0 only if every check passes; 1 otherwise (the run-all convention).
 [CmdletBinding(PositionalBinding = $false)]
 param(
-  # Default = the repository this file lives in (tests/ -> ps/ -> repo root).
-  [string]$Root = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
+  # Default = the repository this file lives in (tests/ -> ps/ -> repo root), resolved in the body: Windows
+  # PowerShell 5.1 binds $PSScriptRoot EMPTY in an advanced script's param default.
+  [string]$Root,
   # Scan a directory tree instead of the git index. Used by the mutation arms so they never touch the repo.
   [string]$Dir = '',
   # The escape marker, assembled so THIS file does not contain it (see the header).
   [string]$Marker = ('encoding-guard' + ': ' + 'allow')
 )
 $ErrorActionPreference = 'Stop'
+if (-not $Root) { $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
 $script:pass = 0
 $script:fail = 0
 function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
@@ -305,6 +307,43 @@ if (-not $Dir) {
   }
   Check 'exactly one line in the tree claims the escape marker' ($markedLines.Count -eq 1) "marked: $($markedLines -join ', ')"
   Check 'the deliberate CP437 matchers in agentq-flakes.mjs are the marked line' (($markedLines.Count -eq 1) -and $markedLines[0].StartsWith('ps\bin\agentq-flakes.mjs:')) "marked: $($markedLines -join ', ')"
+}
+
+# --- 4. a hook that is not pure ASCII starts with a byte-order mark ----------------------------------
+# VS Code starts the hooks with powershell.exe, and so does hookc's fallback. Windows PowerShell 5.1 reads a
+# script WITHOUT a BOM in the ANSI code page (1252 here), so each non-ASCII character becomes two or three: the
+# stop-option regex of guard-tooluse.ps1 never matched its own diacritic spelling (2026-12-29). A comment
+# survives that and a string or a regex does not; telling them apart is not this suite's job, so under ps\hooks
+# a non-ASCII byte means a BOM, or the file is made ASCII. Everything else runs under pwsh 7, which reads UTF-8.
+function Test-NeedsBom([string]$Path) {
+  $b = [IO.File]::ReadAllBytes($Path)
+  if ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) { return $false }
+  [Text.Encoding]::GetEncoding(28591).GetString($b) -match '[^\x00-\x7F]'
+}
+function Get-BomFindings([string]$TheRoot, [string]$TheDir) {
+  $files = @(Get-TargetFiles $TheRoot $TheDir | Where-Object { $_ -match '\.psm?1$' })
+  if (-not $TheDir) { $files = @($files | Where-Object { $_.Substring($TheRoot.Length).TrimStart('\') -like 'ps\hooks\*' }) }
+  [pscustomobject]@{ Files = $files.Count; Missing = @($files | Where-Object { Test-NeedsBom $_ }) }
+}
+$bomTmp = Join-Path ([IO.Path]::GetTempPath()) ('te-bom-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$null = New-Item -ItemType Directory -Path $bomTmp -Force
+try {
+  $rx = "opre$(U @(0x219))te"
+  [IO.File]::WriteAllText((Join-Path $bomTmp 'no-bom.ps1'), "`$x = '$rx'`n", [Text.UTF8Encoding]::new($false))
+  [IO.File]::WriteAllText((Join-Path $bomTmp 'bom.ps1'), "`$x = '$rx'`n", [Text.UTF8Encoding]::new($true))
+  [IO.File]::WriteAllText((Join-Path $bomTmp 'ascii.ps1'), "`$x = 'opreste'`n", [Text.UTF8Encoding]::new($false))
+  [IO.File]::WriteAllText((Join-Path $bomTmp 'module.psm1'), "# $(U @($mdash))`n", [Text.UTF8Encoding]::new($false))
+  $bt = Get-BomFindings '' $bomTmp
+  $missing = @($bt.Missing | ForEach-Object { Split-Path -Leaf $_ } | Sort-Object)
+  Check 'MUTATION: a non-ASCII script without a BOM is reported (a .psm1 too)' (($missing -join ',') -eq 'module.psm1,no-bom.ps1') "reported: $($missing -join ',')"
+  Check 'the BOM scan read every fixture (not vacuous)' ($bt.Files -eq 4) "files=$($bt.Files)"
+} finally {
+  Remove-Item -LiteralPath $bomTmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+if (-not $Dir) {
+  $hb = Get-BomFindings $Root ''
+  Check 'the BOM rule reads the hooks (not vacuous)' ($hb.Files -ge 10) "files=$($hb.Files)"
+  Check 'every hook script with a non-ASCII byte starts with a UTF-8 BOM' ($hb.Missing.Count -eq 0) "no BOM: $(@($hb.Missing | ForEach-Object { $_.Substring($Root.Length).TrimStart('\') }) -join ', ')"
 }
 
 if ($script:fail -gt 0) { Write-Output "text-encoding suite: $script:pass passed, $script:fail failed"; exit 1 }

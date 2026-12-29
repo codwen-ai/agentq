@@ -5,8 +5,10 @@
 # checks that the assertions can actually fail. It also pins that the parser accepts the two flags and
 # that the handler keeps the exit-4 contract, because those are the parts a pure extract cannot see.
 [CmdletBinding()]
-param([string]$Cloud = (Join-Path $PSScriptRoot '..\bin\agentq-cloud.ps1'))
+param([string]$Cloud)
 $ErrorActionPreference = 'Stop'
+# Resolved in the body: Windows PowerShell 5.1 binds $PSScriptRoot EMPTY in an advanced script's param default.
+if (-not $Cloud) { $Cloud = Join-Path $PSScriptRoot '..\bin\agentq-cloud.ps1' }
 $pass = 0; $fail = 0
 function Check([string]$name, [bool]$ok, [string]$detail = '') {
   if ($ok) { $script:pass++; Write-Host "PASS $name" } else { $script:fail++; Write-Host "FAIL $name  $detail" }

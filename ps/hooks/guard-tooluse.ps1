@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   PreToolUse guard: destructive shell commands AND clobbering whole-file writes.
 
@@ -282,9 +282,13 @@ if ($tool -match '(?i)ask(questions|user|_user)') {
   $askQs = @()
   if ($askIn) {
     $askQs = @($askIn.questions | Where-Object { $_ })
-    # A single-question call arrives flattened: `question` + `options` at the top level.
+    # A single-question call arrives flattened: `question` + `options` at the top level. The Copilot CLI's ask_user
+    # names them `choices` (plain strings) and always offers free text (2026-12-29: two correct choices were reported
+    # as "1 option(s)" - @($null) has one element - so every CLI closing step drew the advisory).
     if (-not $askQs.Count -and $askIn.question) {
-      $askQs = @([pscustomobject]@{ question = "$($askIn.question)"; options = @($askIn.options); allowFreeformInput = $askIn.allowFreeformInput })
+      $flatOpts = @()
+      if ($null -ne $askIn.options) { $flatOpts = @($askIn.options) } elseif ($null -ne $askIn.choices) { $flatOpts = @($askIn.choices) }
+      $askQs = @([pscustomobject]@{ question = "$($askIn.question)"; options = $flatOpts; allowFreeformInput = $askIn.allowFreeformInput })
     }
   }
   if ($askQs.Count) {

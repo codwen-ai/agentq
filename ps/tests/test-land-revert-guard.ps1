@@ -20,8 +20,10 @@
 #   E. AGENTQ_NO_LAND_REVERT_GUARD=1 is off (the documented escape hatch).
 # Non-vacuity: the same fixture is run with the guard's intersection emptied, and pin A must go RED.
 [CmdletBinding(PositionalBinding = $false)]
-param([string]$V2 = (Join-Path $PSScriptRoot '..\bin\agentq-v2.ps1'))
+param([string]$V2)
 $ErrorActionPreference = 'Stop'
+# Resolved in the body: Windows PowerShell 5.1 binds $PSScriptRoot EMPTY in an advanced script's param default.
+if (-not $V2) { $V2 = Join-Path $PSScriptRoot '..\bin\agentq-v2.ps1' }
 $pass = 0; $fail = 0
 function Check([string]$name, $ok, [string]$extra = '') {
   if ($ok) { $script:pass++; Write-Host "PASS $name" }

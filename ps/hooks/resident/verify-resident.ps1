@@ -1,4 +1,4 @@
-# Focused acceptance check for the resident hook (run after ANY change to hookc4/resident-server).
+﻿# Focused acceptance check for the resident hook (run after ANY change to hookc4/resident-server).
 #   powershell -NoProfile -File verify-resident.ps1 [-N 5] [-BindMs 30000] [-CheckSource]
 #       [-SourceRoot <resident dir|repo root>] [-AllowUnprovenSource]
 # Prints ONE verdict block and writes its scratch (the report plus the per-case captures) under %TEMP%.

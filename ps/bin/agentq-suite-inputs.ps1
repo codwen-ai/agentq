@@ -184,7 +184,10 @@ $script:AqSuiteInputMap = [ordered]@{
         'journal ts'              = @('ps/tests/test-agentq-journal-ts.ps1')
         'dev vm guard'            = @('ps/tests/test-dev-vm-guard.ps1')
         'dev vm provision ticket' = @('ps/tests/test-dev-vm-provision-ticket.ps1', 'ps/devcloud/dev-vm-provision.ps1')
-        'text encoding'           = @('ps/tests/test-text-encoding.ps1')
+        # It reads EVERY tracked text file (and, since 2026-12-29, the BOM of every hook), so any change is its
+        # input; derived from the names in its source alone, it said only itself, and a mojibake CHANGELOG - the
+        # very commit it was written for - would have skipped it. 6 s.
+        'text encoding'           = @('**')
         'resident freshness'      = @('ps/tests/test-verify-resident-freshness.ps1')
         'resident deadline'       = @('ps/tests/test-resident-deadline.ps1')
         'task actions hidden'     = @('ps/tests/test-task-actions-hidden.ps1')

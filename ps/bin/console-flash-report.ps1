@@ -5,10 +5,12 @@
 [CmdletBinding()]
 param(
     [int]$Last = 15,
-    [string]$LogPath = (Join-Path $PSScriptRoot 'console-flash-catch.jsonl'),
+    # Default resolved in the body (Windows PowerShell 5.1 binds $PSScriptRoot empty here; ps/hooks/README.md Round 16).
+    [string]$LogPath,
     [switch]$WindowsOnly
 )
 $ErrorActionPreference = 'Continue'
+if (-not $LogPath) { $LogPath = Join-Path $PSScriptRoot 'console-flash-catch.jsonl' }
 if (-not (Test-Path $LogPath)) { 'no catch log yet: ' + $LogPath; exit 0 }
 $raw = Get-Content $LogPath -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*\{' }
 if (-not $raw) { 'log empty: ' + $LogPath; exit 0 }

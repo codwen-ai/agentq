@@ -6,6 +6,40 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **The tool hooks: UTF-8 on the classic path, the guards' advice reaches the model again, a non-ASCII hook carries a
+  BOM, and no advanced script reads `$PSScriptRoot` in a parameter default (2026-12-29).**
+  - Reported by codai's integrity test: `guard-tooluse.ps1` is not ASCII and has no BOM, so 5.1 read its stop-option
+    regex as Windows-1252 and the askQuestions closing step spelled WITH diacritics was flagged as having no stop
+    option; and six parameter defaults naming `$PSScriptRoot`.
+  - A BOM alone did not fix it (measured through the dispatcher, with and without one). The classic path - VS Code's
+    spawn and hookc's fallback, a fresh `powershell.exe` - read the payload through `[Console]::In`, which decodes a
+    redirected stdin with the console code page (437): every guard compared mangled text, and the answer went back
+    through the same code page, so the bytes round-tripped and nothing visibly broke. `hook-pre.ps1` and
+    `hook-post.ps1` read the stdin BYTES as UTF-8 and answer through UTF-8 writers on the raw handles; the resident
+    host already hands over decoded UTF-8. A `hook-post` child looked for the touched file under the mangled name.
+  - The resident host sent `blocked/??a.txt` for `blocked/șță.txt` to the AXIOM gate whenever the daemon did not
+    answer (`$OutputEncoding = [Console]::InputEncoding` on its hidden 437 console): the gate answered
+    `ERR_PATH_INVALID_CHAR`, and its answer was decoded as 437 as well. The pipe to `axiom.cmd` is UTF-8 now and a
+    single-byte decode of the answer is undone.
+  - BOM on `guard-tooluse.ps1` and `resident/verify-resident.ps1`; `run-build.ps1` made ASCII. `text encoding` now
+    fails on a `ps\hooks` script with a non-ASCII byte and no BOM; its selection input is `**`, since it reads every
+    tracked text file (declared as only itself, a mojibake CHANGELOG would have skipped it).
+  - Parameter defaults: 12 sites, not 6 - 5.1 also empties `$PSScriptRoot` for `[CmdletBinding(args)]` and for a
+    script made advanced only by a `[Parameter()]` attribute, which codai's detector does not match. All resolved in
+    the body; `script scope` rule D (AST) reports a new one.
+  - Every Copilot CLI closing step drew the askQuestions advisory: the CLI's `ask_user` names its options `choices`,
+    the guard read only `options`, and `@($null)` has one element ("the closing step has 1 option(s)" for two
+    correct choices). It reads `choices` too.
+  - No guard advice reached the model through `hook-pre.ps1`: on exit 0 VS Code gives the model stdout's
+    `additionalContext`, not stderr, and the dispatcher relayed only a child's deny - so since 2026-11-12 the D-40
+    `WARNING (allowed)`, the closing step, `NO LEASE` on a slot and the shared-clone advisories all stopped at
+    stderr (the `hook pre` soft-rule case even expected a bare `allow`). They are relayed as ONE object now, merged
+    into the AXIOM gate's answer when both speak.
+  - Red on the previous code: `hook pre` (diacritic stop option on the classic path; a non-ASCII path through
+    `axiom.cmd` in a resident host on a unique pipe; advice on stdout; one merged object), `hook post`,
+    `guard ask closing` (5.1, `\u`-escaped payload; CLI `choices`), `text encoding` (the 3 files), `script scope`
+    (the 12 sites). `ps/hooks/README.md` Round 24.
+
 - **`agentq doctor` 86 s -> 15 s, and three of its rows tell the truth again (2026-12-29).**
   - Speed. `cloud-live` read each workspace's heartbeat with its own `gcloud storage cat` - a Python start each, 60.6 s
     of the 86 s. It now reads them all from ONE `gcloud storage ls -l`: an object's time is its last write (checked

@@ -22,8 +22,10 @@
 #      (last writer wins), an escaping one writes outside ~/.copilot. Both are file-level facts, so they
 #      are checked statically; MUTATION proves the two checks fire.
 [CmdletBinding(PositionalBinding = $false)]
-param([string]$Ps = (Join-Path $PSScriptRoot '..'))
+param([string]$Ps)
 $ErrorActionPreference = 'Continue'
+# Resolved in the body: Windows PowerShell 5.1 binds $PSScriptRoot EMPTY in an advanced script's param default.
+if (-not $Ps) { $Ps = Join-Path $PSScriptRoot '..' }
 $pass = 0; $fail = 0
 function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
   if ($Ok) { $script:pass++; Write-Output "PASS $Name" } else { $script:fail++; Write-Output "FAIL $Name$(if ($Detail) { ' - ' + $Detail })" }

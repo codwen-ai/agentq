@@ -36,9 +36,9 @@ $script:Pass = 0; $script:Fail = 0
 # the child would abort the suite on the exact behaviour under test. Capture both pipes with a real
 # process instead - the same shape test-no-permission-stop.ps1 uses for its hook.
 function Invoke-GuardRaw {
-    param([string]$GuardPath, [string]$Json)
+    param([string]$GuardPath, [string]$Json, [string]$Exe)
     $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = if ($PSVersionTable.PSEdition -eq 'Desktop') { Join-Path $PSHOME 'powershell.exe' } else { Join-Path $PSHOME 'pwsh.exe' }
+    $start.FileName = if ($Exe) { $Exe } elseif ($PSVersionTable.PSEdition -eq 'Desktop') { Join-Path $PSHOME 'powershell.exe' } else { Join-Path $PSHOME 'pwsh.exe' }
     $start.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $GuardPath + '"'
     $start.UseShellExecute = $false; $start.CreateNoWindow = $true
     $start.RedirectStandardInput = $true; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
@@ -56,12 +56,16 @@ function Invoke-GuardRaw {
 }
 
 function Assert-Ask {
-    param([string]$Name, [hashtable]$ToolInput, [bool]$ShouldWarn, [string]$GuardPath = $guard, [string]$Session = '')
+    param([string]$Name, [hashtable]$ToolInput, [bool]$ShouldWarn, [string]$GuardPath = $guard, [string]$Session = '', [string]$Exe = '', [switch]$AsciiJson, [switch]$Cli)
     # Each case gets its OWN session id: the advisory is throttled per session, so a shared id would
     # make the second case silent and the suite would read a throttle as a wrong verdict.
     if (-not $Session) { $Session = "ask-$([guid]::NewGuid())" }
-    $payload = @{ hook_event_name = 'PreToolUse'; tool_name = 'vscode_askQuestions'; session_id = $Session; tool_input = $ToolInput } | ConvertTo-Json -Compress -Depth 12
-    $r = Invoke-GuardRaw -GuardPath $GuardPath -Json $payload
+    # -Cli: the Copilot CLI's shape as the guard receives it from hook-pre.ps1 (toolArgs parsed into toolInput).
+    $payload = if ($Cli) { @{ toolName = 'ask_user'; session_id = $Session; toolInput = $ToolInput } | ConvertTo-Json -Compress -Depth 12 }
+    else { @{ hook_event_name = 'PreToolUse'; tool_name = 'vscode_askQuestions'; session_id = $Session; tool_input = $ToolInput } | ConvertTo-Json -Compress -Depth 12 }
+    # \u-escaped JSON is pure ASCII: no code page can change it on the way in, so only the guard's own reading is tested.
+    if ($AsciiJson) { $payload = [regex]::Replace($payload, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value }) }
+    $r = Invoke-GuardRaw -GuardPath $GuardPath -Json $payload -Exe $Exe
     $warned = ("$($r.Out) $($r.Err)" -match 'askQuestions closing step')
     if ($warned -eq $ShouldWarn) {
         $script:Pass++; if (-not $Quiet) { Write-Host "  PASS  $Name" -ForegroundColor DarkGreen }
@@ -120,6 +124,32 @@ Assert-Ask 'ideas multiSelect left LAST (no closing step)' @{ questions = @(
 Write-Host "`n== flattened single-question form (question + options at the top level) ==" -ForegroundColor Cyan
 Assert-Ask 'flattened, proper closing step' @{ question = 'Anything to add?'; options = (Closing 'Termina tot si opreste-te dupa acest tur') } $false
 Assert-Ask 'flattened, no options' @{ question = 'Anything to add?' } $true
+
+Write-Host "`n== the Copilot CLI's ask_user (choices, not options) ==" -ForegroundColor Cyan
+# 2026-12-29: the CLI names the options `choices` (plain strings); the guard read only `options`, so two correct
+# choices were reported as "1 option(s)" and every CLI closing step drew the advisory.
+Assert-Ask 'CLI ask_user: continue + stop choices -> no warning' @{ question = 'Ceva de adaugat?'; choices = @('Nimic de adaugat - continua', 'Termina tot si opreste-te dupa acest tur') } $false -Cli
+Assert-Ask 'CLI ask_user: two choices but no way to stop' @{ question = 'Ceva de adaugat?'; choices = @('Nimic de adaugat', 'Reia intrebarile') } $true -Cli
+Assert-Ask 'CLI ask_user: a single choice' @{ question = 'Ceva de adaugat?'; choices = @('Nimic de adaugat - continua') } $true -Cli
+
+Write-Host "`n== Windows PowerShell 5.1 reads the guard's diacritics (2026-12-29) ==" -ForegroundColor Cyan
+# The hooks also run under powershell.exe 5.1 (VS Code starts them that way, and so does hookc's fallback), which
+# reads a file WITHOUT a byte-order mark as Windows-1252: the s-comma and a-breve of the stop-option regex became
+# two characters each and the diacritic spelling never matched. Every Romanian case above is ASCII, so nothing saw
+# it. The payload goes in \u-escaped; the dispatcher's own stdin decoding is pinned in test-hook-pre.ps1.
+$ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+if (Test-Path -LiteralPath $ps51) {
+    $diaStop = 'Termin' + [char]0x103 + ' tot ' + [char]0x219 + 'i opre' + [char]0x219 + 'te-te dup' + [char]0x103 + ' acest tur'
+    Assert-Ask 'powershell.exe 5.1: a stop option spelled WITH diacritics is accepted' @{ questions = @(
+            [ordered]@{ header = 'Altceva?'; question = 'Ceva de adaugat?'; options = (Closing $diaStop) }
+        ) } $false -Exe $ps51 -AsciiJson
+    Assert-Ask 'powershell.exe 5.1: control - a closing step without a stop option is still reported' @{ questions = @(
+            [ordered]@{ header = 'Altceva?'; question = 'Ceva de adaugat?'; options = @(
+                    [ordered]@{ label = 'Nimic de ad' + [char]0x103 + 'ugat'; recommended = $true },
+                    [ordered]@{ label = 'Reia ' + [char]0xEE + 'ntreb' + [char]0x103 + 'rile' }) }
+        ) } $true -Exe $ps51 -AsciiJson
+}
+else { Write-Host "  SKIP  Windows PowerShell 5.1 is not installed ($ps51)" }
 
 Write-Host "`n== other tools are untouched ==" -ForegroundColor Cyan
 $r = Invoke-GuardRaw -GuardPath $guard -Json (@{ hook_event_name = 'PreToolUse'; tool_name = 'run_in_terminal'; tool_input = @{ command = 'git status' } } | ConvertTo-Json -Compress -Depth 6)

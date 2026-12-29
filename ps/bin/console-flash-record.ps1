@@ -14,9 +14,12 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$In,
-    [string]$LogPath = (Join-Path $PSScriptRoot 'console-flash-catch.jsonl')
+    # Default resolved in the body: under Windows PowerShell 5.1 an advanced script sees $PSScriptRoot EMPTY
+    # while it binds a param default (Join-Path then throws before line 1). ps/hooks/README.md Round 16.
+    [string]$LogPath
 )
 $ErrorActionPreference = 'Continue'
+if (-not $LogPath) { $LogPath = Join-Path $PSScriptRoot 'console-flash-catch.jsonl' }
 
 try {
     if (-not (Test-Path -LiteralPath $In)) { exit 0 }

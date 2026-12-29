@@ -14,9 +14,11 @@
 param(
     [string[]]$Roots = @('E:\gh'),
     [switch]$Fail,
-    [string]$Out = (Join-Path $PSScriptRoot 'console-spawn-scan.txt')
+    # Default resolved in the body (Windows PowerShell 5.1 binds $PSScriptRoot empty here; ps/hooks/README.md Round 16).
+    [string]$Out
 )
 $ErrorActionPreference = 'Continue'
+if (-not $Out) { $Out = Join-Path $PSScriptRoot 'console-spawn-scan.txt' }
 $console = 'pwsh','powershell','cmd','node','python','python3','py','wsl','bash','git','npm','npx','pnpm','yarn','gcloud','gsutil','conhost','OpenConsole'
 $rx = '(?i)start-process\b[^\r\n]{0,200}?\b(' + ($console -join '|') + ')'
 $skip = @('\node_modules\', '\.git\', '\.wt\', '\.copilot-tmp\', '\.scratch\', '\.husky\', '\.venv\', '\dist\', '\out\', '\build\')

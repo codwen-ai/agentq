@@ -18,6 +18,13 @@
   [Console]::SetIn, and `exit` inside a script called with & only ends that script.
   Other harnesses (no hook_event_name, e.g. Copilot CLI): stderr + exit 2 as before.
 
+  A child that ALLOWS but has something to tell the model (D-40 soft-rule warnings, the askQuestions closing step,
+  an edit in a slot nobody holds, a shared-clone write) prints additionalContext JSON; it is relayed as ONE object,
+  merged with the AXIOM gate's answer when both speak (VS Code reads the first JSON document only). Until
+  2026-12-29 only a child's deny was relayed, and every advisory stopped at stderr, which on exit 0 VS Code does
+  not give the model. The classic path (a fresh powershell.exe) reads its stdin as UTF-8 bytes and answers in
+  UTF-8 since the same day; see the encoding note at the stdin read.
+
   Source of truth: the agentq repository, ps/hooks/hook-pre.ps1 (ADR 0009 stage 0, OQ-010), installed
   by ps/install.ps1. Until 2026-11 this file existed only in the installed folder.
 
@@ -72,7 +79,23 @@ try {
   # the field is null, not a lie. Never fall back to the host's uptime.
 } catch { }
 $raw = ''
-try { $raw = [Console]::In.ReadToEnd() } catch { $raw = '' }
+# Encoding (2026-12-29). The RESIDENT host hands this script the payload it already decoded as UTF-8, through
+# [Console]::In. The CLASSIC path - a fresh `powershell.exe` per call: hookc's fallback, and how VS Code starts
+# the hooks - reads the REAL stdin, and [Console]::In decodes a redirected stdin with the console code page (437
+# here). A UTF-8 payload's diacritics then reached every guard mangled: the askQuestions closing-step check never
+# matched `opreste-te dupa acest tur` WRITTEN WITH ITS DIACRITICS on that path and advised against a correct closing
+# step (measured through this dispatcher, with and without a BOM on the guard). Read the BYTES and decode them as
+# UTF-8, as hook-stop.ps1 and user-prompt-resume.ps1 already do. Output goes back as UTF-8 too (below): the code page
+# in AND out used to round-trip the bytes, so changing only one side would turn an echoed s-comma into '?'.
+if ($resident) { try { $raw = [Console]::In.ReadToEnd() } catch { $raw = '' } }
+else {
+  try {
+    $inBuf = [IO.MemoryStream]::new()
+    [Console]::OpenStandardInput().CopyTo($inBuf)
+    $raw = [Text.UTF8Encoding]::new($false).GetString($inBuf.ToArray())
+    if ($raw.Length -and $raw[0] -eq [char]0xFEFF) { $raw = $raw.Substring(1) }
+  } catch { $raw = '' }
+}
 $rawIn = $raw   # the payload exactly as the harness sent it (the AXIOM gate reads its own dialects)
 $isVsCode = $raw -match '"hook_event_name"'
 # Copilot CLI sends {toolName, toolArgs:"<json string>"}; the guards read tool_input/toolInput only,
@@ -85,6 +108,17 @@ if (-not $isVsCode -and $raw -match '"toolArgs"') {
       $p | Add-Member -NotePropertyName toolInput -NotePropertyValue $ti -Force
       $raw = $p | ConvertTo-Json -Compress -Depth 8
     }
+  } catch { }
+}
+# Classic path: what this script writes leaves as UTF-8 as well (see the stdin note above). New writers on the raw
+# handles, NOT [Console]::OutputEncoding: that setter changes the code page of the CONSOLE, which other processes
+# attached to it share. The resident host captures Out/Err itself and replies UTF-8, so it keeps its writers.
+if (-not $resident) {
+  try {
+    $utf8NoBom = [Text.UTF8Encoding]::new($false)
+    $out8 = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), $utf8NoBom); $out8.AutoFlush = $true
+    $err8 = [IO.StreamWriter]::new([Console]::OpenStandardError(), $utf8NoBom); $err8.AutoFlush = $true
+    [Console]::SetOut($out8); [Console]::SetError($err8)
   } catch { }
 }
 $realOut = [Console]::Out
@@ -298,6 +332,29 @@ function Test-ChildCanAct([string]$Name) {
 }
 
 $warnings = [System.Collections.Generic.List[string]]::new()
+# The children's ALLOW-path advisories (2026-12-29). A guard that allows can still have something to tell the model
+# - the askQuestions closing step, an edit in a slot nobody holds, a write in a shared clone - and says it as
+# additionalContext on stdout: on exit 0 that is the only channel VS Code gives the model, stderr is not context.
+# This dispatcher relayed only a child's DENY, so since it took over (2026-11-12) every such advisory stopped at
+# stderr. Collected here and written as ONE object (Write-Context): VS Code reads the first JSON document only.
+$contexts = [System.Collections.Generic.List[string]]::new()
+$ctxDone = $false
+function Write-Context([string]$GateOut) {
+  if (-not $contexts.Count) { if ($GateOut.Trim()) { $realOut.WriteLine($GateOut); $realOut.Flush() }; return }
+  $obj = $null
+  if ($GateOut.Trim()) {
+    # The gate's answer stays the document, with every field it set; the advisories join its context. An answer
+    # that is not one JSON object goes out unchanged, and the advisories stay on stderr as before.
+    try { $obj = $GateOut.Trim() | ConvertFrom-Json } catch { $obj = $null }
+    if (-not $obj -or -not $obj.hookSpecificOutput) { $realOut.WriteLine($GateOut); $realOut.Flush(); return }
+    $all = @($contexts)
+    $prev = "$($obj.hookSpecificOutput.additionalContext)"; if ($prev) { $all = @($prev) + $all }
+    $obj.hookSpecificOutput | Add-Member -NotePropertyName additionalContext -NotePropertyValue ($all -join "`n`n") -Force
+  } else {
+    $obj = @{ hookSpecificOutput = @{ hookEventName = 'PreToolUse'; additionalContext = (@($contexts) -join "`n`n") } }
+  }
+  $realOut.WriteLine(($obj | ConvertTo-Json -Compress -Depth 8)); $realOut.Flush()
+}
 $script:guardMs = 0; $script:gateMs = 0; $script:gateVia = ''
 $phaseSw = [Diagnostics.Stopwatch]::StartNew()
 foreach ($child in 'guard-tooluse.ps1', 'guard-rules-surface.ps1', 'guard-dev-vm.ps1') {
@@ -308,6 +365,13 @@ foreach ($child in 'guard-tooluse.ps1', 'guard-rules-surface.ps1', 'guard-dev-vm
   if ($json) { Deny $r.Err $json }
   if ($r.Rc -eq 2) { Deny $r.Err $null }
   if ($r.Err) { $warnings.Add($r.Err) }
+  if ($isVsCode -and $r.Out -match '"additionalContext"') {
+    foreach ($ln in @($r.Out -split "`n")) {
+      $t = $ln.Trim()
+      if (-not $t.StartsWith('{')) { continue }
+      try { $c = "$(($t | ConvertFrom-Json).hookSpecificOutput.additionalContext)"; if ($c) { $contexts.Add($c) } } catch { }
+    }
+  }
 }
 $script:guardMs = $phaseSw.ElapsedMilliseconds
 # Allowed: physical signal (never blocks, never fails the call).
@@ -324,7 +388,10 @@ if ($toolName -match 'askQuestions' -or (Test-Path -LiteralPath $askMark)) { $nu
 # mode). AFTER the guards on purpose: if the gate hangs, the hook timeout fails open and only the
 # gate's verdict is lost, never a guard deny. A call a guard denied is not sent to the gate.
 if ($axOwnRun) {
-  $OutputEncoding = [Console]::InputEncoding   # PS 5.1 pipes ASCII by default: a non-ASCII path would reach the gate as '?'
+  # The gate reads UTF-8. This was [Console]::InputEncoding, right only while the payload text had been decoded per
+  # byte with that same code page (the classic path before 2026-12-29); on the resident host it turned an s-comma
+  # into '?'. No BOM: Windows PowerShell 5.1 writes the preamble of an encoding that has one into the native stdin.
+  $OutputEncoding = [Text.UTF8Encoding]::new($false)
   $axOut = ''; $axRc = 0
   # 2026-12-05 r2: ask the resident daemon (scheduled task 'axiom-daemon') FROM THIS PROCESS over
   # loopback, speaking the native client's protocol 2 (axiom crates/axiom-hook/src/http.rs). The
@@ -340,6 +407,10 @@ if ($axOwnRun) {
   } else {
     $script:gateVia = 'cmd'
     try { $axOut = (($rawIn | & $axiomCmd gate --stdin --fail-open --format auto 2>$null) | ForEach-Object { "$_" }) -join "`n"; $axRc = [int]$LASTEXITCODE } catch { $axOut = '' }
+    # PowerShell decoded the gate's UTF-8 answer with the console code page: take those bytes back and read them as
+    # UTF-8. A single-byte code page maps every byte to one character and back, so nothing is lost on the way; a
+    # console already on UTF-8 decoded it right and is left alone.
+    if ($axOut) { try { $ce = [Console]::OutputEncoding; if ($ce.IsSingleByte) { $axOut = [Text.UTF8Encoding]::new($false).GetString($ce.GetBytes($axOut)) } } catch { } }
   }
   $script:gateMs = $gateSw.ElapsedMilliseconds
   if ($isVsCode) {
@@ -349,13 +420,14 @@ if ($axOwnRun) {
       Deny $axWhy $axDeny
     }
   }
-  if ($axOut.Trim()) { $realOut.WriteLine($axOut); $realOut.Flush() }
+  if ($axOut.Trim() -or $contexts.Count) { Write-Context $axOut; $ctxDone = $true }
   if (-not $isVsCode -and $axRc -ne 0) {
     if ($warnings.Count) { $realErr.WriteLine(($warnings -join "`n")) }
     Write-HookCost $true
     exit $axRc
   }
 }
+if (-not $ctxDone) { Write-Context '' }
 if ($warnings.Count) { $realErr.WriteLine(($warnings -join "`n")) }
 Write-HookCost $false
 exit 0

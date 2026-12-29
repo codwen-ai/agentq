@@ -8,7 +8,7 @@
 # soft slots (quick burst, beside-batch) and the priority order never fired, and three cases of
 # test-agentq-v3.ps1 went red. The same commit put `$script:ReadOnly = $null` at the top of agentq-v2.ps1,
 # which agentq.ps1 dot-sources AFTER computing `$script:ReadOnly`, turning every read-only verb into a
-# writer. Three rules, one per shape:
+# writer. Four rules, one per shape:
 #   A (intra-file)  : a column-0 `NAME = $null` in file F, where F assigned NAME a non-null value earlier
 #                     and references NAME later.
 #   B (cross-file)  : a column-0 `NAME = $null` at a dot-sourced child's top level, where the parent's last
@@ -20,6 +20,9 @@
 #                     `-PoolParallel 7` was accepted, then read back as the child's default 4 (it printed 7 at
 #                     the top of the script and 4 thirty lines later). B is blind to it - B only looks for a
 #                     column-0 `$script:NAME = $null` reset in C, and a `param()` declaration is not that.
+#   D (5.1 default) : an ADVANCED script (CmdletBinding, or a [Parameter()] parameter) whose parameter DEFAULT
+#                     reads $PSScriptRoot / $PSCommandPath / $MyInvocation - Windows PowerShell 5.1 binds them
+#                     empty there (2026-12-29: 12 sites; the hooks and their tools run under 5.1). AST-based.
 # The test also mutates temp copies to prove it would catch every defect again.
 param([string]$Ps = (Join-Path $PSScriptRoot '..'))
 $ErrorActionPreference = 'Stop'
@@ -228,6 +231,57 @@ $parentC2 = @('param([string]$Workspace = ''agentq'')', '. (Join-Path $PSScriptR
 [IO.File]::WriteAllText((Join-Path $rc2 'parent.ps1'), $parentC2)
 $mC2 = @(Get-RuleC (Get-SourceMap $rc2))
 Check '6 mutation control: a non-colliding dot-source yields ZERO rule C findings' ($mC2.Count -eq 0) ('C=' + (@($mC2 | ForEach-Object { "$($_.Parent):$($_.Name)" }) -join ','))
+
+# 7) rule D (2026-12-29): Windows PowerShell 5.1, started with -File, binds $PSScriptRoot and $PSCommandPath EMPTY
+#    (and $MyInvocation.MyCommand.Path to null) while it evaluates a PARAMETER DEFAULT of an ADVANCED script - any
+#    [CmdletBinding(...)], or any parameter carrying [Parameter()]. A bare reference binds '' without an error; a
+#    cmdlet call such as Join-Path throws at bind time, before the first line runs. The hooks and the tools next to
+#    them run under 5.1 (VS Code, hookc's fallback), and the idiom spread by copying: 12 sites in ps/, tests
+#    included. The fix is a parameter without a default, resolved in the body. A plain script (no CmdletBinding,
+#    no [Parameter()]) is not affected under 5.1 or pwsh, so it is not reported.
+function Get-RuleD([string]$Dir) {
+  $files = 0; $advanced = 0; $found = @()
+  foreach ($f in (Get-ChildItem -LiteralPath $Dir -Recurse -Filter '*.ps1' -File)) {
+    $files++
+    $tokens = $null; $errs = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errs)
+    $pb = $ast.ParamBlock
+    if (-not $pb) { continue }
+    $adv = @($pb.Attributes | Where-Object { $_.TypeName.Name -match '^(System\.Management\.Automation\.)?CmdletBinding(Attribute)?$' }).Count -gt 0
+    if (-not $adv) {
+      foreach ($p in $pb.Parameters) {
+        if (@($p.Attributes | Where-Object { $_.TypeName.Name -match '^(System\.Management\.Automation\.)?Parameter(Attribute)?$' }).Count) { $adv = $true; break }
+      }
+    }
+    if (-not $adv) { continue }
+    $advanced++
+    foreach ($p in $pb.Parameters) {
+      if (-not $p.DefaultValue) { continue }
+      $hits = @($p.DefaultValue.FindAll({ param($n) $n -is [Management.Automation.Language.VariableExpressionAst] -and $n.VariablePath.UserPath -in @('PSScriptRoot', 'PSCommandPath', 'MyInvocation') }, $true))
+      if ($hits.Count) {
+        $found += [pscustomobject]@{ File = $f.FullName.Substring($Dir.Length).TrimStart('\', '/'); Line = $p.Extent.StartLineNumber; Name = $p.Name.VariablePath.UserPath; Uses = (@($hits | ForEach-Object { '$' + $_.VariablePath.UserPath } | Sort-Object -Unique) -join ',') }
+      }
+    }
+  }
+  [pscustomobject]@{ Files = $files; Advanced = $advanced; Findings = @($found) }
+}
+$rD = Get-RuleD $Ps
+Check '7 rule D reads the tree (not vacuous)' ($rD.Files -ge 100 -and $rD.Advanced -ge 20) "files=$($rD.Files) advanced=$($rD.Advanced)"
+Check '7 rule D: no advanced script resolves $PSScriptRoot/$PSCommandPath/$MyInvocation in a parameter default' ($rD.Findings.Count -eq 0) ((@($rD.Findings | ForEach-Object { "$($_.File):$($_.Line) `$$($_.Name) <- $($_.Uses)" })) -join ' | ')
+$rdTmp = Join-Path ([IO.Path]::GetTempPath()) ('aqruled-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+New-Item -ItemType Directory -Force $rdTmp | Out-Null
+$dFix = [ordered]@{
+  'd-cmdletbinding.ps1' = @('[CmdletBinding()]', 'param([string]$Log = (Join-Path $PSScriptRoot ''x.log''))', '$Log')
+  'd-parameter.ps1'     = @('param([Parameter()][string]$Self = $PSCommandPath)', '$Self')
+  'd-binding-args.ps1'  = @('[CmdletBinding(PositionalBinding = $false)]', 'param([string]$Me = $MyInvocation.MyCommand.Path)', '$Me')
+  'ok-plain.ps1'        = @('param([string]$Log = (Join-Path $PSScriptRoot ''x.log''))', '$Log')
+  'ok-body.ps1'         = @('[CmdletBinding()]', 'param([string]$Log)', '# resolved in the body: 5.1 binds $PSScriptRoot empty in a default', 'if (-not $Log) { $Log = Join-Path $PSScriptRoot ''x.log'' }')
+}
+foreach ($k in $dFix.Keys) { [IO.File]::WriteAllText((Join-Path $rdTmp $k), (($dFix[$k]) -join "`n") + "`n") }
+$mD = Get-RuleD $rdTmp
+$mDNames = @($mD.Findings | ForEach-Object { $_.File } | Sort-Object)
+Check '7 mutation: rule D reports [CmdletBinding()], [CmdletBinding(args)] and [Parameter()] scripts, and nothing else' (($mDNames -join ',') -eq 'd-binding-args.ps1,d-cmdletbinding.ps1,d-parameter.ps1') ('D=' + ($mDNames -join ','))
+Remove-Item -Recurse -Force $rdTmp -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $bare -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $rc -ErrorAction SilentlyContinue

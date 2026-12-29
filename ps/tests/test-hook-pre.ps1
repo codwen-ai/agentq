@@ -65,14 +65,57 @@ $oldHome = $env:AGENTQ_HOME; $oldWt = $env:CODAI_WT_ROOT
 $env:AGENTQ_HOME = $coord
 function Invoke-Hook([hashtable]$p) {
   $tmp = Join-Path $env:TEMP ("hook-pre-in-{0}.json" -f [guid]::NewGuid().ToString('N'))
-  [IO.File]::WriteAllText($tmp, ($p | ConvertTo-Json -Compress -Depth 6), [Text.UTF8Encoding]::new($false))
-  # stdout is read as raw UTF-8 bytes: that is what the harness receives
-  $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', "/d /c `"powershell.exe -ExecutionPolicy Bypass -NoProfile -NoLogo -Command $hook < `"$tmp`" 2>NUL`"")
+  $errTmp = "$tmp.err"
+  [IO.File]::WriteAllText($tmp, ($p | ConvertTo-Json -Compress -Depth 10), [Text.UTF8Encoding]::new($false))
+  # stdout is read as raw UTF-8 bytes: that is what the harness receives. stderr (the advisories) goes to a file.
+  $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', "/d /c `"powershell.exe -ExecutionPolicy Bypass -NoProfile -NoLogo -Command $hook < `"$tmp`" 2>`"$errTmp`"`"")
   $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
   $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
   $pr = [Diagnostics.Process]::Start($psi); $o = $pr.StandardOutput.ReadToEnd(); $pr.WaitForExit()
-  Remove-Item $tmp -Force -ErrorAction SilentlyContinue
-  [pscustomobject]@{ Out = $o; Rc = $pr.ExitCode }
+  $e = ''; try { if (Test-Path -LiteralPath $errTmp) { $e = [IO.File]::ReadAllText($errTmp, [Text.UTF8Encoding]::new($false)) } } catch { }
+  Remove-Item $tmp, $errTmp -Force -ErrorAction SilentlyContinue
+  [pscustomobject]@{ Out = $o; Err = $e; Rc = $pr.ExitCode }
+}
+# The RESIDENT host (resident/resident-server.ps1 - what hookc.exe reaches on almost every call) runs this
+# dispatcher IN ITS OWN PROCESS: the payload arrives already decoded as UTF-8 and the answer leaves as UTF-8, but
+# the host owns a console (the live one starts hidden), and PowerShell talks to a native child such as axiom.cmd
+# through that console's code page. One request to a host on a unique pipe, started without a window, speaking
+# the binary framing hookc.exe uses: int32 -(len+1), the payload; back int32 exit, stdout length, stderr length.
+function Invoke-Resident([hashtable]$p) {
+  $pw = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $pw) { return [pscustomobject]@{ Skip = 'pwsh is not installed'; Out = ''; Err = ''; Rc = -1 } }
+  $srvCopy = Join-Path $stage 'resident-server.ps1'   # its log goes next to it, never into the repo
+  if (-not (Test-Path -LiteralPath $srvCopy)) { Copy-Item -LiteralPath (Join-Path $hookDir 'resident\resident-server.ps1') -Destination $srvCopy }
+  $pipe = 'hook-pre-test-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+  $savedOverride = $env:HOOKS_DIR_OVERRIDE; $env:HOOKS_DIR_OVERRIDE = $stage
+  $psi = [Diagnostics.ProcessStartInfo]::new($pw.Source, "-NoProfile -ExecutionPolicy Bypass -File `"$srvCopy`" -GuardName hook-pre.ps1 -PipeName $pipe -HostMode subst -MaxRequests 1")
+  $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+  $srv = $null; $cp = $null
+  try {
+    $srv = [Diagnostics.Process]::Start($psi)
+    $cp = [IO.Pipes.NamedPipeClientStream]::new('.', $pipe, [IO.Pipes.PipeDirection]::InOut)
+    # Causal wait: until the host listens or dies. The ceiling only stops a hang (pwsh start has taken 40 s here).
+    $until = [DateTime]::UtcNow.AddMinutes(3); $up = $false
+    while (-not $up -and -not $srv.HasExited -and [DateTime]::UtcNow -lt $until) { try { $cp.Connect(500); $up = $true } catch { } }
+    if (-not $up) {
+      $log = @(Get-ChildItem -LiteralPath $stage -Filter "server-$pipe-*.log" -ErrorAction SilentlyContinue | ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 5 })
+      return [pscustomobject]@{ Out = ''; Err = "the host never listened (exited=$($srv.HasExited)) $($log -join ' | ')"; Rc = -1 }
+    }
+    $pl = [Text.Encoding]::UTF8.GetBytes(($p | ConvertTo-Json -Compress -Depth 10))
+    $cp.Write([BitConverter]::GetBytes([int](-($pl.Length + 1))), 0, 4); $cp.Write($pl, 0, $pl.Length); $cp.Flush()
+    $head = New-Object byte[] 12; $got = 0
+    while ($got -lt 12) { $n = $cp.Read($head, $got, 12 - $got); if ($n -le 0) { break }; $got += $n }
+    if ($got -lt 12) { return [pscustomobject]@{ Out = ''; Err = "short reply header ($got bytes)"; Rc = -1 } }
+    $ol = [BitConverter]::ToInt32($head, 4); $el = [BitConverter]::ToInt32($head, 8)
+    $body = New-Object byte[] ($ol + $el); $got = 0
+    while ($got -lt $body.Length) { $n = $cp.Read($body, $got, $body.Length - $got); if ($n -le 0) { break }; $got += $n }
+    [pscustomobject]@{ Out = [Text.Encoding]::UTF8.GetString($body, 0, $ol); Err = [Text.Encoding]::UTF8.GetString($body, $ol, $el); Rc = [BitConverter]::ToInt32($head, 0) }
+  }
+  finally {
+    if ($cp) { $cp.Dispose() }
+    if ($srv -and -not $srv.HasExited) { try { $srv.Kill() } catch { } }
+    if ($null -ne $savedOverride) { $env:HOOKS_DIR_OVERRIDE = $savedOverride } else { Remove-Item Env:HOOKS_DIR_OVERRIDE -ErrorAction SilentlyContinue }
+  }
 }
 function Get-Decision($r) { if ($r.Out -match '"permissionDecision":"deny"') { 'deny-json' } elseif ($r.Rc -ne 0) { 'deny-exit' } elseif ($r.Out -match '"additionalContext"') { 'allow-context' } else { 'allow' } }
 function Case($name, [hashtable]$p, [string]$expect, [string]$match) {
@@ -130,7 +173,9 @@ try {
   $vs = @{ hook_event_name = 'PreToolUse'; session_id = 'test-hook-pre'; cwd = $plain }
   Case 'VS Code read_file is allowed' ($vs + @{ tool_name = 'read_file'; tool_input = @{ filePath = "$plain\README.md" } }) 'allow'
   Case 'VS Code benign terminal command is allowed' ($vs + @{ tool_name = 'run_in_terminal'; tool_input = @{ command = 'git status' } }) 'allow'
-  Case 'VS Code soft guard rule (stage everything) only warns since 2026-10-19: allowed' ($vs + @{ tool_name = 'run_in_terminal'; tool_input = @{ command = $addAll } }) 'allow'
+  # D-40 (2026-10-19): a soft rule ALLOWS and WARNS - the warning is for the model, so it arrives as additionalContext.
+  # Until 2026-12-29 this case expected a bare `allow`: the dispatcher dropped every allow-path context of its children.
+  Case 'VS Code soft guard rule (stage everything) only warns since 2026-10-19: allowed, the warning reaches the model' ($vs + @{ tool_name = 'run_in_terminal'; tool_input = @{ command = $addAll } }) 'allow-context' 'WARNING \(allowed\)'
   Case 'VS Code HARD guard rule (force push) arrives as JSON + exit 0' ($vs + @{ tool_name = 'run_in_terminal'; tool_input = @{ command = $forcePush } }) 'deny-json' 'Force-push'
   With-NoTicket { Case 'VS Code guard-rules-surface deny arrives as JSON + exit 0' ($vs + @{ tool_name = 'create_file'; tool_input = @{ filePath = $surface; content = '{}' } }) 'deny-json' }
   Case 'VS Code ordinary repo write is allowed' ($vs + @{ tool_name = 'create_file'; tool_input = @{ filePath = "$plain\x.txt"; content = 'x' } }) 'allow'
@@ -140,6 +185,33 @@ try {
   # run against a rules dir that carries no ticket - otherwise it reports a false failure.
   With-NoTicket { Case 'CLI rules-surface write is denied' @{ toolName = 'str_replace'; toolArgs = (@{ path = "$env:USERPROFILE\.claude\rules\zz.md"; old_str = 'a'; new_str = 'b' } | ConvertTo-Json -Compress); cwd = $plain } 'deny-exit' }
   Case 'malformed payload is allowed (fail open, no crash)' @{ junk = 1 } 'allow'
+
+  # --- encoding (2026-12-29): the classic path decodes the payload as UTF-8 ---
+  # VS Code and hookc's fallback start this dispatcher as a fresh powershell.exe whose stdin is the payload.
+  # [Console]::In decoded it with the console code page (437), so every guard saw a diacritic mangled: the
+  # askQuestions closing step spelled WITH its diacritics was reported as having no stop option. The ASCII
+  # spelling and an option-less control (the advisory MUST reach stderr) bracket that case. Staged layout only:
+  # in the installed one an ask call runs the real signal script, which pulses the room lights.
+  if ($stage) {
+    $diaStop = 'Termin' + [char]0x103 + ' tot ' + [char]0x219 + 'i opre' + [char]0x219 + 'te-te dup' + [char]0x103 + ' acest tur'
+    foreach ($ac in @(
+        @{ n = 'a stop option spelled in ASCII is accepted'; l = 'Termina tot si opreste-te dupa acest tur'; warn = $false },
+        @{ n = 'a stop option spelled WITH diacritics is accepted'; l = $diaStop; warn = $false },
+        @{ n = 'no stop option is reported (control: the advisory reaches stderr)'; l = 'Reia intrebarile'; warn = $true })) {
+      $askSid = 'test-hook-pre-ask-' + [guid]::NewGuid().ToString('N')
+      $r = Invoke-Hook @{ hook_event_name = 'PreToolUse'; session_id = $askSid; cwd = $plain; tool_name = 'vscode_askQuestions'
+        tool_input = @{ questions = @(@{ header = 'Altceva?'; question = 'Ceva de adaugat?'; options = @(@{ label = 'Nimic de adaugat - continua'; recommended = $true }, @{ label = $ac.l }) }) } }
+      $saw = "$($r.Out) $($r.Err)" -match 'askQuestions closing step'
+      $errShort = "$($r.Err)".Trim(); if ($errShort.Length -gt 160) { $errShort = $errShort.Substring(0, 160) + '...' }
+      Ok ($saw -eq $ac.warn) ('classic path, askQuestions closing step: ' + $ac.n) "advisory=$saw rc=$($r.Rc) err=$errShort"
+      if ($ac.warn) {
+        # The advisory is for the MODEL: on exit 0 VS Code reads stdout only, so it must arrive there as
+        # additionalContext. Until 2026-12-29 this dispatcher relayed only a child's deny and the advisory ended on stderr.
+        Ok ((Get-Decision $r) -eq 'allow-context' -and $r.Out -match 'askQuestions closing step') 'the advisory reaches the model: additionalContext on stdout, not only stderr' "decision=$(Get-Decision $r) out=$("$($r.Out)".Trim())"
+      }
+      Remove-Item -LiteralPath (Join-Path $env:TEMP "askwarn-$askSid.stamp") -Force -ErrorAction SilentlyContinue
+    }
+  } else { Write-Host '  SKIP  4 encoding cases (installed layout: an ask call runs the real signal script)' }
 
   # --- AXIOM gate in-process (repo with its own profile) ---
   if ($hasAxiom) {
@@ -156,7 +228,37 @@ try {
     Case 'warn-mode profile: allowed, the warning reaches the model as additionalContext' ($vw + @{ tool_name = 'create_file'; tool_input = @{ filePath = "$warn\blocked\x.txt"; content = 'x' } }) 'allow-context' 'AXIOM GATE WARN path\.deny'
     $ro = "$([char]0x219)$([char]0x21B)$([char]0x103)"   # s-comma, t-comma, a-breve: outside ASCII and outside the OEM code page
     Case 'non-ASCII path reaches the gate and comes back byte for byte' ($vw + @{ tool_name = 'create_file'; tool_input = @{ filePath = "$warn\blocked\$ro.txt"; content = 'x' } }) 'allow-context' ([regex]::Escape("blocked/$ro.txt"))
-  } else { Write-Host '  SKIP  9 AXIOM gate cases (the axiom command is not installed on this machine)' }
+    # The same round trip through axiom.cmd, the path taken whenever the daemon does not answer: PowerShell pipes
+    # the payload to the native gate with $OutputEncoding and decodes the answer with the console code page, and
+    # both have to stay UTF-8. Classic path, then the resident host - which sent 'blocked/??a.txt' to the gate and
+    # read its answer as code page 437 (an em dash came back as three characters) until 2026-12-29.
+    $savedAxState = $env:AXIOM_DAEMON_STATE
+    $env:AXIOM_DAEMON_STATE = Join-Path $coord 'no-daemon.json'
+    try {
+      Case 'non-ASCII path through axiom.cmd (no daemon), classic path: byte for byte' ($vw + @{ tool_name = 'create_file'; tool_input = @{ filePath = "$warn\blocked\$($ro)-c.txt"; content = 'x' } }) 'allow-context' ([regex]::Escape("blocked/$($ro)-c.txt"))
+      if ($stage) {
+        $rr = Invoke-Resident ($vw + @{ tool_name = 'create_file'; tool_input = @{ filePath = "$warn\blocked\$($ro)-r.txt"; content = 'x' } })
+        if ($rr.PSObject.Properties['Skip']) { Write-Host "  SKIP  resident host case ($($rr.Skip))" }
+        else {
+          $rrGot = Get-Decision $rr
+          Ok ($rrGot -eq 'allow-context' -and $rr.Out -match [regex]::Escape("blocked/$($ro)-r.txt")) 'non-ASCII path through axiom.cmd (no daemon), RESIDENT host: byte for byte' "got $rrGot rc=$($rr.Rc) out=$("$($rr.Out)".Trim()) err=$("$($rr.Err)".Trim())"
+        }
+      } else { Write-Host '  SKIP  resident host case (installed layout: the host would serve the live guards)' }
+    }
+    finally { if ($null -ne $savedAxState) { $env:AXIOM_DAEMON_STATE = $savedAxState } else { Remove-Item Env:AXIOM_DAEMON_STATE -ErrorAction SilentlyContinue } }
+    if ($stage) {
+      # A guard advisory and the gate's warning on the SAME call arrive as ONE object carrying both: VS Code reads the
+      # first JSON document only. The stand-in rules-surface guard advises for one marker path, for this case only.
+      $rsPath = Join-Path $stage 'guard-rules-surface.ps1'; $rsSaved = [IO.File]::ReadAllText($rsPath)
+      [IO.File]::WriteAllText($rsPath, ($rsSaved -replace '(?m)^exit 0\s*$', "if (`$raw -match 'ctx-merge') { '{""hookSpecificOutput"":{""hookEventName"":""PreToolUse"",""additionalContext"":""STANDIN-ADVICE""}}' }`nexit 0`n"))
+      try {
+        $r = Invoke-Hook ($vw + @{ tool_name = 'create_file'; tool_input = @{ filePath = "$warn\blocked\ctx-merge.txt"; content = 'x' } })
+        $docs = @("$($r.Out)" -split "`n" | Where-Object { $_.Trim().StartsWith('{') })
+        $ctx = ''; try { $ctx = "$(($docs[0] | ConvertFrom-Json).hookSpecificOutput.additionalContext)" } catch { }
+        Ok ($docs.Count -eq 1 -and $ctx -match 'AXIOM GATE WARN' -and $ctx -match 'STANDIN-ADVICE') 'a guard advisory and the gate warning on one call: ONE JSON object carrying both' "docs=$($docs.Count) out=$("$($r.Out)".Trim())"
+      } finally { [IO.File]::WriteAllText($rsPath, $rsSaved) }
+    }
+  } else { Write-Host '  SKIP  13 AXIOM gate cases (the axiom command is not installed on this machine)' }
 
   # --- F1/F2 (2026-11-23): the read fast path skips the AXIOM gate and the signal script ---
   # Contract: hook-pre.ps1 must not run the path/command-based AXIOM gate for a tool that can only READ

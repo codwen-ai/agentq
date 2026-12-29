@@ -20,9 +20,11 @@
 # Exit: 0 all checks pass, 1 otherwise. Summary line `agentq-timings: pass=N fail=N`.
 [CmdletBinding(PositionalBinding = $false)]
 param(
-    [string]$Module = (Join-Path $PSScriptRoot '..\bin\agentq-timings.ps1')
+    [string]$Module
 )
 $ErrorActionPreference = 'Continue'
+# Resolved in the body: Windows PowerShell 5.1 binds $PSScriptRoot EMPTY in an advanced script's param default.
+if (-not $Module) { $Module = Join-Path $PSScriptRoot '..\bin\agentq-timings.ps1' }
 $pass = 0; $fail = 0
 function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
     if ($Ok) { $script:pass++; Write-Output "PASS $Name" } else { $script:fail++; Write-Output "FAIL $Name$(if ($Detail) { ' - ' + $Detail })" }

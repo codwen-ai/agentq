@@ -15,10 +15,31 @@
   PS 5.1 compatible, ASCII only.
 #>
 $ErrorActionPreference = 'Continue'
+# Encoding (2026-12-29), the same as hook-pre.ps1. The resident host hands this script the payload it already
+# decoded as UTF-8, through [Console]::In. The classic path - hookc-post's fallback, a fresh powershell.exe -
+# reads the REAL stdin, which [Console]::In decodes with the console code page (437 here): a child looked for
+# the file the tool touched under a mangled name as soon as that name had a diacritic. Read the bytes as UTF-8,
+# and answer through UTF-8 writers on the raw handles (not [Console]::OutputEncoding: that setter changes the
+# code page of a console other processes share).
+$resident = ($env:CODAI_HOOK_RESIDENT -eq '1') -or ([Environment]::CommandLine -match 'resident-server')
+$raw = ''
+if ($resident) { try { $raw = [Console]::In.ReadToEnd() } catch { } }
+else {
+  try {
+    $inBuf = [IO.MemoryStream]::new()
+    [Console]::OpenStandardInput().CopyTo($inBuf)
+    $raw = [Text.UTF8Encoding]::new($false).GetString($inBuf.ToArray())
+    if ($raw.Length -and $raw[0] -eq [char]0xFEFF) { $raw = $raw.Substring(1) }
+  } catch { $raw = '' }
+  try {
+    $utf8NoBom = [Text.UTF8Encoding]::new($false)
+    $out8 = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), $utf8NoBom); $out8.AutoFlush = $true
+    $err8 = [IO.StreamWriter]::new([Console]::OpenStandardError(), $utf8NoBom); $err8.AutoFlush = $true
+    [Console]::SetOut($out8); [Console]::SetError($err8)
+  } catch { }
+}
 $realOut = [Console]::Out
 $realErr = [Console]::Error
-$raw = ''
-try { $raw = [Console]::In.ReadToEnd() } catch { }
 if (-not $raw) { exit 0 }
 
 # The children named literally, in order: the integrity and reachability suites read them from here.
