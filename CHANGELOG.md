@@ -6,6 +6,18 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`install` carries the whole console-flash subsystem, and a tracked tool it never installs is a red suite
+  (2026-12-29).**
+  - Five tracked files - the catcher's record runner `console-flash-record.ps1`, and the three auxiliary tasks'
+    scripts with their register script (`scan-console-spawns.ps1`, `console-flash-report-weekly.ps1`,
+    `sync-console-flash.ps1`, `register-console-flash-tasks.ps1`) - had no install map entry, so their live copies
+    stayed at 12-17 while fixes landed (the 5.1 param-default fix below, the PSHOME `pwsh.exe` fix). `install -Check`
+    could not see it: it compares mapped files only. The same class hit the snapshotter on 2026-11-28.
+  - `install wiring` check 13: every tracked file under `ps\bin` and `ps\hooks` is a map key, an `$externalOwned`
+    key, or named in install.ps1's new `$notInstalled` with its reason (8: the ADR 0016 prototypes, two documents,
+    three reference copies of hooks another installer owns); a stale entry is red as well. Red on the previous
+    `install.ps1` (13 files in no list); its mutation drops a map key.
+
 - **The tool hooks: UTF-8 on the classic path, the guards' advice reaches the model again, a non-ASCII hook carries a
   BOM, and no advanced script reads `$PSScriptRoot` in a parameter default (2026-12-29).**
   - Reported by codai's integrity test: `guard-tooluse.ps1` is not ASCII and has no BOM, so 5.1 read its stop-option
