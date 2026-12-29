@@ -886,6 +886,16 @@ scripts/ci/cloud-gate-verdict.mjs verify --tree {tree}`), run in the land slot, 
 
 ### Added
 
+- **The in-lock cloud-gate wrapper can run without the `verify:<repo>` hop (2026-12-28, ADR 0038 W1, AGENTQ-PERF
+  7dde91d2, reviewed by AGENTQ r3).** `landGateDirect.<repo>` (default off; `AGENTQ_NO_GATE_DIRECT=1` turns it off for
+  one call): an in-lock gate that IS the repo's `landGateCloud` wrapper, placed local, runs `run-build.ps1` directly
+  instead of through `agentq run -Resource verify:<repo>` (a pwsh start, a script load, placement and a queue wait
+  inside the cap-1 land lock; p50 31 + 16 s on codai). The holder re-declares the gate while it runs, so the stall
+  reaper still sees it. Every other gate keeps the hop; journal `land-gate-direct` / `-done` / `-skipped`.
+  - Review follow-up (2026-12-29): the direct gate runs in its own kill-on-close job object (`New-AgentqJob`, weight 9),
+    as the hop's `agentq run` did, so a detached leftover of the gate dies when it ends; `land-gate-direct-done`
+    carries `jobProcs` and `jobCpuSec`. `land gate attest` W1d pins it.
+
 - **A pre-commit step deferred to the land gate is journalled with the sha it rode in (2026-12-25, F2-agentq,
   coordinator ba444d3f, ADR 0024).** Agent processes on the fleet's Windows host cannot load prettier or start pnpm
   (os error 448, Windows RedirectionGuard on a restricted token), so HUSKY=0 - which skips every step - became the

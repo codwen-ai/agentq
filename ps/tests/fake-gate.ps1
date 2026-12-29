@@ -72,6 +72,13 @@ if ($env:FAKE_GATE_REUSE) {
   )
   [IO.File]::WriteAllLines((Join-Path $ld "$rid-fake-gate.log"), [string[]]$body)
 }
+# A gate that leaves a DETACHED grandchild behind (W1 review, AGENTQ r3 2026-12-28): for purposes matching
+# FAKE_GATE_SPAWN_FOR it starts a 10-min sleeper and does not wait for it, recording "<pid>|<start utc>" in
+# FAKE_GATE_SPAWN_FILE. A gate tree in a kill-on-close job object loses the sleeper when the job is closed.
+if ($env:FAKE_GATE_SPAWN_FOR -and $env:FAKE_GATE_SPAWN_FILE -and $Purpose -match $env:FAKE_GATE_SPAWN_FOR) {
+  $gc = Start-Process -FilePath ([Environment]::ProcessPath) -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 600' -WindowStyle Hidden -PassThru
+  Add-Content -LiteralPath $env:FAKE_GATE_SPAWN_FILE -Value ("{0}|{1}" -f $gc.Id, $gc.StartTime.ToUniversalTime().ToString('o'))
+}
 if ($bad) { exit 1 }
 # A PASSING gate records its verdict for the exact tree it judged, as codai's cloud gate wrapper does since 67b9d97d
 # (scripts/ci/cloud-gate-verdict.mjs): an empty file named after HEAD^{tree} in $env:FAKE_GATE_VERDICT_DIR (B5' tests,
