@@ -554,6 +554,7 @@ $notInstalled = [ordered]@{
   'bin\spawn-broker.ps1'        = 'ADR 0016 wave-1 prototype: its suite runs it from the checkout'
   'bin\spawn-broker-client.ps1' = 'ADR 0016 wave-1 prototype: its suite runs it from the checkout'
   'bin\suite-host.ps1'          = 'ADR 0016 wave-1 prototype: its suite runs it from the checkout'
+  'bin\prune-build-logs.ps1'    = 'standalone ops pruner, run from the checkout (sweeps per-repo build-logs; tested by tests\test-prune-build-logs.ps1)'
   'hooks\README.md'             = 'the history of these hooks, read in the repo'
   'hooks\codai-hooks.json'      = 'the live hook registration is not written by this installer: reference copy'
   'hooks\copilot-signal.ps1'    = 'the physical-signal hook is not written by this installer: reference copy'
