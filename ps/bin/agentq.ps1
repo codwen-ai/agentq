@@ -41,6 +41,8 @@ COMMANDS (all accept -Repo <path>; default = current dir's repo. -ExpectRepo <pa
   agentq commit  -Purpose "why" -Message "type(scope): msg" -Paths a,b [-NoPush]
                   under commit:<repo>: add+commit ONLY those paths, trailers
                   Agent-Session / Agent-Purpose, then fetch+merge+push with retry.
+  agentq merge   -Ref <ref> -Purpose "why" [-Message "merge: ..."] [-Reconciled a,b] [-NoPush]
+                  under commit:<repo>: a real two-parent merge of <ref> into the current branch.
   agentq status  [-All] [-Json]    holders, waiters, stale, marks (this repo or all);
                                   -Json/--json prints the SAME data as JSON (see JSON OUTPUT)
   agentq log     [-Last 30] [-All] recent journal entries
@@ -232,6 +234,8 @@ $PerfKind = $null; $PerfTool = $null; $PerfVerb = $null; $PerfGate = $null; $Per
 $Where = $null; $Ws = $null
 # ADR 0005 (W4-2): advisory path claims.
 $Claims = @()
+# merge: -Reconciled a,b = the paths the caller resolved by hand; Invoke-Merge verifies every other changed path.
+$Reconciled = @()
 # ADR 0007: `agentq workspace take|release|list -Name <ws>` (sub-verb is the first bare word after the verb).
 $WsName = $null; $Sub = $null
 # ADR 0009 stage 0: prune (-WhatIf, -Days), doctor (-Src <checkout>/ps).
@@ -298,6 +302,12 @@ while ($i -lt $argv.Count) {
     }
     'repo' { $Repo = & $next }
     'claims' { $Claims = @((& $next) -split ',' | ForEach-Object { $_.Trim().Replace('\', '/') } | Where-Object { $_ }) }
+    'reconciled' {
+      $vals = @($argv[$i + 1]); if ($i + 1 -ge $argv.Count) { throw "agentq: $a needs a value" }
+      $script:i++
+      while ($i + 1 -lt $argv.Count -and "$($argv[$i + 1])" -notlike '-*') { $script:i++; $vals += "$($argv[$i])" }
+      $Reconciled = @($vals | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    }
     'expectrepo' { $ExpectRepo = & $next }
     'state' { $State = & $next }
     'reason' { $Reason = & $next }
@@ -3114,6 +3124,93 @@ function Invoke-Run {
   }
 }
 
+# The push phase of `commit` and `merge` (ADR 0014 D1). The caller reads $script:PushTicket (to drop it) and
+# $script:PushDone (the verdict) in its finally: both are set here because a throw returns nothing.
+function Invoke-PushPhase($repo, [string]$res, [string]$sha) {
+  $script:PushTicket = $null; $script:PushDone = $false
+  $resPush = "push:$($repo.Name)"
+  Assert-NotMarked $resPush
+  $tPush = New-Ticket $resPush $Purpose "push $($repo.Name)" $repo.Top
+  $script:PushTicket = $tPush
+  Write-Journal @{ event = 'queued'; resource = $resPush; ticket = $tPush.id; purpose = $Purpose; repo = $repo.Name }
+  Wait-Turn $tPush $TimeoutMin $null
+  $env:AGENTQ_HELD = (@($env:AGENTQ_HELD, $resPush) | Where-Object { $_ }) -join ','
+  Push-Location $repo.Top
+  try {
+    $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
+    # A DETACHED worktree (the state `agentq land` can leave a slot in) answers `HEAD` here, and the
+    # refspec below then became `HEAD:HEAD` - git refused it with "The destination you provided is not a
+    # full refname" and the commit stayed LOCAL while the error read like a remote refusal (measured
+    # 2026-12-01: two commits in a row, `cfc7d8e` and `0f1057a`, needed a manual `git push
+    # HEAD:refs/heads/<branch>`). Recover the branch from the worktree's upstream when it tracks one;
+    # otherwise say exactly what to do instead of printing git's refspec error.
+    if ($branch -eq 'HEAD') {
+      $up = (& git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>$null)
+      if ($LASTEXITCODE -eq 0 -and "$up".Trim() -match '^origin/(.+)$') {
+        $branch = $Matches[1]
+        Write-Output "agentq: worktree is DETACHED; pushing to its upstream branch origin/$branch"
+      } else {
+        throw "push failed: this worktree is DETACHED and tracks no upstream, so there is no branch to push. Run `git -C `"$($repo.Top)`" checkout <branch>` first. Commit $sha is local."
+      }
+    }
+    $pushed = $false
+    # Ticket 63 (2026-12-28): the commit step honours a caller's HUSKY=0 / SKIP_HOOKS (the os-error-448 allowance for a
+    # PRE-COMMIT hook that cannot run in an agent process), but this process then pushed with them too: husky 9 exits 0
+    # at once (`[ "${HUSKY-}" = "0" ] && exit 0`) and the PRE-PUSH gates never ran - 5 brivio pushes went out unhooked
+    # that day. The push child gets the land's own list removed (Get-HookBypassEnv); this process keeps them, and the
+    # removal is said and journalled.
+    $bypass = @(Get-HookBypassEnv)
+    $unset = @($bypass | ForEach-Object { $_.names })
+    $bypassLabels = @($bypass | ForEach-Object { $_.label })
+    if ($bypass.Count) {
+      Write-Output "agentq: removed $($bypassLabels -join ', ') from the push's environment - the push runs the repo's real pre-push hook (the commit step kept your setting)"
+      Write-Journal @{ event = 'push-env-scrubbed'; resource = $resPush; vars = $bypassLabels; sha = $sha; branch = $branch; reason = 'a push runs the repo''s real pre-push hook; these switches would have skipped it'; repo = $repo.Name }
+    }
+    for ($i = 1; $i -le 4 -and -not $pushed; $i++) {
+      $pushOut = @(Invoke-GitNet @('-C', $repo.Top, 'push', '-q', 'origin', "HEAD:$branch") -TimeoutSec (Get-GitPushTimeoutSec) -UnsetEnv $unset)
+      if ($LASTEXITCODE -eq 0) { $pushed = $true; break }
+      # Only a lost race (remote moved) is worth fetch+merge+retry. A pre-push hook
+      # rejection (failing gates) would re-run the gates 4x in silence and look frozen.
+      # A LOST RACE, not a refusal. Two pushes to the same branch may now overlap (push:<repo>, cap 2),
+      # and a bare/remote repo answers the loser with `! [remote rejected] HEAD -> main (failed to
+      # update ref)` - which the old pattern (non-fast-forward|fetch first|rejected .*(stale|Updates
+      # were rejected) did NOT match, so the loser threw and its commit stayed local (caught by
+      # test-agentq-commit-fast, 2026-11-21). "cannot lock ref" is the same race seen by a second pusher.
+      if (-not ($pushOut -match 'non-fast-forward|fetch first|rejected .*\(stale|Updates were rejected|failed to update ref|cannot lock ref')) {
+        $pushOut | Select-Object -Last 25 | ForEach-Object { [Console]::Error.WriteLine($_) }
+        Write-Journal @{ event = 'push-failed'; resource = $res; sha = $sha; branch = $branch; repo = $repo.Name }
+        throw "push failed (not a race: pre-push hook or remote refused; output above).$(if ($bypass.Count) { " The pre-push hook ran for real: agentq removed $($bypassLabels -join ', ') for the push, so fix what it reports - setting them again cannot skip it." }) Commit $sha is local - fix and push again."
+      }
+      Invoke-GitNet @('-C', $repo.Top, 'fetch', '-q', 'origin', $branch) | Out-Null
+      # A merge in a shared clone must never touch another agent's uncommitted files.
+      # Distinguish a real content conflict from "incoming change overlaps a dirty file".
+      $incoming = @(& git diff --name-only "HEAD...origin/$branch")
+      $dirtyNow = @(& git status --porcelain | ForEach-Object { $_.Substring(3).Trim('"') })
+      $overlap = @($incoming | Where-Object { $dirtyNow -contains $_ })
+      if ($overlap) {
+        Write-Journal @{ event = 'push-deferred'; resource = $res; sha = $sha; branch = $branch; overlap = $overlap; repo = $repo.Name }
+        throw "push deferred: origin/$branch changes files with UNCOMMITTED local edits (other agents'): $($overlap -join ', '). Commit $sha stays local and rides the next push from this clone; do NOT stash/reset them."
+      }
+      & git merge-tree --write-tree HEAD "origin/$branch" *> $null
+      if ($LASTEXITCODE) { throw "push rejected: merge of origin/$branch has content conflicts — resolve by hand (commit $sha is local)" }
+      $mergeOut = @(& git merge -q --no-edit "origin/$branch" 2>&1 | ForEach-Object { "$_" })
+      $mergeCode = $LASTEXITCODE
+      if ($mergeCode) {
+        if (Test-Path (Join-Path (& git rev-parse --git-dir) 'MERGE_HEAD')) { & git merge --abort 2>$null }
+        $mergeOut | Select-Object -Last 15 | ForEach-Object { [Console]::Error.WriteLine($_) }
+        throw "push rejected: git merge origin/$branch failed ($mergeCode) — commit $sha is local"
+      }
+    }
+    if (-not $pushed) { throw "push failed after 4 attempts (commit $sha is local)" }
+    $head = (& git rev-parse --short HEAD).Trim()
+    Write-Journal @{ event = 'push'; resource = $res; sha = $head; branch = $branch; repo = $repo.Name }
+    Write-Output "pushed $head -> origin/$branch"
+    $acts = @(Notify-Landing $repo.Name $branch "$(& git rev-parse HEAD)".Trim() '')
+    if ($acts) { Write-Output "releases following origin/${branch}: $($acts -join ', ')" }
+  } finally { Pop-Location }
+  $script:PushDone = [bool]$pushed
+}
+
 # F2-agentq (2026-12-25, coordinator ba444d3f; ADR 0024). A repo's pre-commit may DEFER a step it cannot run in this
 # process (os error 448) to the land gate, which re-runs it on the exact tree; the hook appends one JSON line per
 # deferral ({at, step, reason, indexTree, files}) to `git rev-parse --git-path agentq-hook-deferrals.jsonl`. The commit
@@ -3295,85 +3392,7 @@ function Invoke-Commit {
       [Console]::Error.WriteLine("agentq: no 'origin' remote in $($repo.Top) - commit $sha stays LOCAL (nothing pushed)")
     }
     if (-not $NoPush -and $hasOrigin) {
-      $resPush = "push:$($repo.Name)"
-      Assert-NotMarked $resPush
-      $tPush = New-Ticket $resPush $Purpose "push $($repo.Name)" $repo.Top
-      Write-Journal @{ event = 'queued'; resource = $resPush; ticket = $tPush.id; purpose = $Purpose; repo = $repo.Name }
-      Wait-Turn $tPush $TimeoutMin $null
-      $env:AGENTQ_HELD = (@($env:AGENTQ_HELD, $resPush) | Where-Object { $_ }) -join ','
-      Push-Location $repo.Top
-      try {
-        $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
-        # A DETACHED worktree (the state `agentq land` can leave a slot in) answers `HEAD` here, and the
-        # refspec below then became `HEAD:HEAD` - git refused it with "The destination you provided is not a
-        # full refname" and the commit stayed LOCAL while the error read like a remote refusal (measured
-        # 2026-12-01: two commits in a row, `cfc7d8e` and `0f1057a`, needed a manual `git push
-        # HEAD:refs/heads/<branch>`). Recover the branch from the worktree's upstream when it tracks one;
-        # otherwise say exactly what to do instead of printing git's refspec error.
-        if ($branch -eq 'HEAD') {
-          $up = (& git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>$null)
-          if ($LASTEXITCODE -eq 0 -and "$up".Trim() -match '^origin/(.+)$') {
-            $branch = $Matches[1]
-            Write-Output "agentq: worktree is DETACHED; pushing to its upstream branch origin/$branch"
-          } else {
-            throw "push failed: this worktree is DETACHED and tracks no upstream, so there is no branch to push. Run `git -C `"$($repo.Top)`" checkout <branch>` first. Commit $sha is local."
-          }
-        }
-        $pushed = $false
-        # Ticket 63 (2026-12-28): the commit step honours a caller's HUSKY=0 / SKIP_HOOKS (the os-error-448 allowance for a
-        # PRE-COMMIT hook that cannot run in an agent process), but this process then pushed with them too: husky 9 exits 0
-        # at once (`[ "${HUSKY-}" = "0" ] && exit 0`) and the PRE-PUSH gates never ran - 5 brivio pushes went out unhooked
-        # that day. The push child gets the land's own list removed (Get-HookBypassEnv); this process keeps them, and the
-        # removal is said and journalled.
-        $bypass = @(Get-HookBypassEnv)
-        $unset = @($bypass | ForEach-Object { $_.names })
-        $bypassLabels = @($bypass | ForEach-Object { $_.label })
-        if ($bypass.Count) {
-          Write-Output "agentq: removed $($bypassLabels -join ', ') from the push's environment - the push runs the repo's real pre-push hook (the commit step kept your setting)"
-          Write-Journal @{ event = 'push-env-scrubbed'; resource = $resPush; vars = $bypassLabels; sha = $sha; branch = $branch; reason = 'a push runs the repo''s real pre-push hook; these switches would have skipped it'; repo = $repo.Name }
-        }
-        for ($i = 1; $i -le 4 -and -not $pushed; $i++) {
-          $pushOut = @(Invoke-GitNet @('-C', $repo.Top, 'push', '-q', 'origin', "HEAD:$branch") -TimeoutSec (Get-GitPushTimeoutSec) -UnsetEnv $unset)
-          if ($LASTEXITCODE -eq 0) { $pushed = $true; break }
-          # Only a lost race (remote moved) is worth fetch+merge+retry. A pre-push hook
-          # rejection (failing gates) would re-run the gates 4x in silence and look frozen.
-          # A LOST RACE, not a refusal. Two pushes to the same branch may now overlap (push:<repo>, cap 2),
-          # and a bare/remote repo answers the loser with `! [remote rejected] HEAD -> main (failed to
-          # update ref)` - which the old pattern (non-fast-forward|fetch first|rejected .*(stale|Updates
-          # were rejected) did NOT match, so the loser threw and its commit stayed local (caught by
-          # test-agentq-commit-fast, 2026-11-21). "cannot lock ref" is the same race seen by a second pusher.
-          if (-not ($pushOut -match 'non-fast-forward|fetch first|rejected .*\(stale|Updates were rejected|failed to update ref|cannot lock ref')) {
-            $pushOut | Select-Object -Last 25 | ForEach-Object { [Console]::Error.WriteLine($_) }
-            Write-Journal @{ event = 'push-failed'; resource = $res; sha = $sha; branch = $branch; repo = $repo.Name }
-            throw "push failed (not a race: pre-push hook or remote refused; output above).$(if ($bypass.Count) { " The pre-push hook ran for real: agentq removed $($bypassLabels -join ', ') for the push, so fix what it reports - setting them again cannot skip it." }) Commit $sha is local - fix and push again."
-          }
-          Invoke-GitNet @('-C', $repo.Top, 'fetch', '-q', 'origin', $branch) | Out-Null
-          # A merge in a shared clone must never touch another agent's uncommitted files.
-          # Distinguish a real content conflict from "incoming change overlaps a dirty file".
-          $incoming = @(& git diff --name-only "HEAD...origin/$branch")
-          $dirtyNow = @(& git status --porcelain | ForEach-Object { $_.Substring(3).Trim('"') })
-          $overlap = @($incoming | Where-Object { $dirtyNow -contains $_ })
-          if ($overlap) {
-            Write-Journal @{ event = 'push-deferred'; resource = $res; sha = $sha; branch = $branch; overlap = $overlap; repo = $repo.Name }
-            throw "push deferred: origin/$branch changes files with UNCOMMITTED local edits (other agents'): $($overlap -join ', '). Commit $sha stays local and rides the next push from this clone; do NOT stash/reset them."
-          }
-          & git merge-tree --write-tree HEAD "origin/$branch" *> $null
-          if ($LASTEXITCODE) { throw "push rejected: merge of origin/$branch has content conflicts — resolve by hand (commit $sha is local)" }
-          $mergeOut = @(& git merge -q --no-edit "origin/$branch" 2>&1 | ForEach-Object { "$_" })
-          $mergeCode = $LASTEXITCODE
-          if ($mergeCode) {
-            if (Test-Path (Join-Path (& git rev-parse --git-dir) 'MERGE_HEAD')) { & git merge --abort 2>$null }
-            $mergeOut | Select-Object -Last 15 | ForEach-Object { [Console]::Error.WriteLine($_) }
-            throw "push rejected: git merge origin/$branch failed ($mergeCode) — commit $sha is local"
-          }
-        }
-        if (-not $pushed) { throw "push failed after 4 attempts (commit $sha is local)" }
-        $head = (& git rev-parse --short HEAD).Trim()
-        Write-Journal @{ event = 'push'; resource = $res; sha = $head; branch = $branch; repo = $repo.Name }
-        Write-Output "pushed $head -> origin/$branch"
-        $acts = @(Notify-Landing $repo.Name $branch "$(& git rev-parse HEAD)".Trim() '')
-        if ($acts) { Write-Output "releases following origin/${branch}: $($acts -join ', ')" }
-      } finally { Pop-Location }
+      try { Invoke-PushPhase $repo $res $sha } finally { $tPush = $script:PushTicket; $pushed = $script:PushDone }
     }
   } catch {
     # DC-015: ~30 % of commit tickets ended with no commit and no journaled reason. Record it.
@@ -4152,7 +4171,7 @@ if (-not $script:ReadOnly -and $Verb.ToLowerInvariant() -notin 'renew', 'lease-c
 # call touched the very heartbeat that decides whether the holder is alive.
 # Session renewal only for verbs that mean "this agent is working"; maintenance verbs (sweep, break,
 # unlease, metrics, rotate) from the same session must not keep a lease alive they are judging.
-if ($Verb.ToLowerInvariant() -in 'run', 'commit', 'publish', 'land', 'note', 'acquire', 'release', 'bump', 'propose', 'lease', 'backup', 'since') { Renew-ForSession }
+if ($Verb.ToLowerInvariant() -in 'run', 'commit', 'merge', 'publish', 'land', 'note', 'acquire', 'release', 'bump', 'propose', 'lease', 'backup', 'since') { Renew-ForSession }
 # B1 (2026-12-24, ADR 0017): the holder SESSION's heartbeat, <SysRoot>/sessions/<session>.beat. A lease's owner
 # pid is the agent HOST (one shared `copilot` server per app instance, or a detached task's shell that exits at
 # once), so "pid gone" is not "holder gone": 2026-12-24 03:10Z the reaper freed 13 of 15 leases after an app
@@ -4268,6 +4287,7 @@ $script:AqHelp = [ordered]@{
   'probe' = @{ g = 'Fairness & overrides (v3)'; u = 'probe [-Force] [-Json]'; d = 'take a load sample now (start latency + seconds since input) -> == LOAD / == AGENTS'; e = 'agentq probe -Force' }
   'rotate' = @{ g = 'Fairness & overrides (v3)'; u = 'rotate'; d = 'archive the journal now (sweep does it above journalRotateMB)'; e = 'agentq rotate' }
   'commit' = @{ g = 'Commit'; u = 'commit -Purpose "why" -Message "type(scope): msg" -Paths a,b [-NoPush]'; d = 'add+commit ONLY those paths under commit:<repo>, trailers, fetch+merge+push with retry; the push always runs the repo''s real pre-push hook (HUSKY=0, SKIP_HOOKS & co. are removed for the push only)'; e = 'agentq commit -Purpose "fix the parser" -Message "fix(agentq): accept -help" -Paths ps/bin/agentq.ps1' }
+  'merge' = @{ g = 'Commit'; u = 'merge -Ref <ref> -Purpose "why" [-Message "merge: ..."] [-Reconciled a,b,...] [-NoPush]'; d = 'record a REAL two-parent merge of <ref> into the current branch under commit:<repo>, without running git merge: clean = the git merge-tree result; conflicting = HEAD''s own tree, only when every path <ref> changed is already integrated in HEAD (identical to <ref>, the clean merge result, or named in -Reconciled) - otherwise exit 5 and nothing is created. Refuses (exit 2) staged changes, modified tracked files and an operation in progress; never commits working-tree changes'; e = 'agentq merge -Ref origin/integration -Purpose "take integration into my topic" -Reconciled docs/CONTINUE.md,scripts/gate.ps1 -NoPush' }
   'mark' = @{ g = 'Marks'; u = 'mark -Resource R -State frozen|blocked|clear -Reason "..."'; d = 'freeze/block a resource: run and acquire refuse it and print the reason'; e = 'agentq mark -Resource deploy:codai:gateway -State frozen -Reason "incident: 500s since 08:12Z"' }
   'break' = @{ g = 'Marks'; u = 'break -Resource R [-Id <ticket>] -Reason "..."'; d = 'remove a stale/stuck/dead ticket (never a live, healthy holder)'; e = 'agentq break -Resource build:codai -Reason "holder pid is dead"' }
   'lease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease -Purpose "why" [-Slot task-2|scratch-1|release] [-Branch b] [-Ref r] [-Wait [-MaxMin n]] [-Hold [-HoldMin n]] [-Exclusive] [-Class p1|high|normal|low -Reason "..."]'; d = 'take a worktree slot; prints the path (exit 0). -Wait polls, exit 7 = bound expired, 3 = frozen. -Exclusive = own the worktree: never reuse a slot this session holds, never take one whose holder is still alive (deploy-clean). -Class = your place in the admission line while the machine is saturated (p1 goes first, still on the line''s clock; p1/high need -Reason, journaled and budgeted like bump)'; e = 'agentq lease -Purpose "long task" -Wait -MaxMin 5' }
@@ -4451,6 +4471,7 @@ switch ($Verb.ToLowerInvariant()) {
   'help' { Show-AgentqHelp $Sub; if ($Sub -and -not $script:AqHelp.Contains($Sub)) { exit 2 }; exit 0 }
   'run' { Invoke-Run }
   'commit' { Invoke-Commit }
+  'merge' { . (Join-Path $PSScriptRoot 'agentq-merge.ps1'); Invoke-Merge }
   'status' { Show-Status }
   'identity' { Show-Identity }
   'log' { Show-Log }

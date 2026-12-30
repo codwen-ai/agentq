@@ -425,6 +425,9 @@ $map = [ordered]@{
   # ticket removal - and its own suite drives a REAL `agentq run`, so it needs the installed copy. Paired
   # with the run-all.ps1 entries in this same slice; 'install wiring' pins the two lists together.
   'bin\agentq-perf.ps1' = 'bin\agentq-perf.ps1'
+  # 2026-12-30: `agentq merge` (dot-sourced by the verb's dispatch arm) and its suite, paired with run-all.ps1.
+  'bin\agentq-merge.ps1' = 'bin\agentq-merge.ps1'
+  'tests\test-agentq-merge.ps1' = 'bin\test-agentq-merge.ps1'
   'tests\test-agentq-perf.ps1' = 'bin\test-agentq-perf.ps1'
   # 2026-11-21: `agentq run` runs its child at the resolved repo root when the caller is OUTSIDE the
   # repo, and keeps the caller's nested directory when INSIDE (commit 37fdf67, "a brand-new slot
