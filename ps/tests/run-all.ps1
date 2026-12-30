@@ -414,6 +414,8 @@ $suites = [ordered]@{
   'trackers'        = @('-File', (Join-Path $PSScriptRoot 'test-agentq-trackers.ps1'))
   'resume hook'     = @('-File', (Join-Path $PSScriptRoot 'test-user-prompt-resume.ps1'))
   'commit fast'     = @('-File', (Join-Path $PSScriptRoot 'test-agentq-commit-fast.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-30: `agentq merge` - a real two-parent merge in a slot (clean, or reconciled and verified path by path).
+  'merge'           = @('-File', (Join-Path $PSScriptRoot 'test-agentq-merge.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'fair share'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-fairshare.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-12-25: a land holder's in-lock gate is admitted before every pre-gate on verify:<repo> - starvation promotion
   # and fair share both used to put it behind them (coordinator ba444d3f; land:codai held 54 min on its own gate).

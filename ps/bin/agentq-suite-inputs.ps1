@@ -121,6 +121,7 @@ $script:AqSuiteInputMap = [ordered]@{
     'land gate attest'        = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/bin/agentq-config.json', 'ps/tests/fake-gate.ps1', 'ps/tests/test-land-gate-attest.ps1')
     # F2-agentq (ADR 0024): the commit path journals the hook's deferral lines with the sha
     'commit hook deferred'    = @('ps/bin/agentq.ps1', 'ps/tests/test-commit-hook-deferred.ps1')
+    'merge'                   = @('ps/bin/agentq.ps1', 'ps/bin/agentq-merge.ps1', 'ps/tests/test-agentq-merge.ps1')
     # release-slot-at-land-queue (ADR 0017 addendum): drives the engine with its own config (AGENTQ_CONFIG)
     'land release slot'       = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-land-release-slot.ps1')
     # L3b nits (2026-12-28): a real `agentq land` on a CHANGELOG union, the 1.5x size refusal and the bundle fallback
