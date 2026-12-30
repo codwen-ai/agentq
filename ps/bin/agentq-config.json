@@ -140,7 +140,8 @@
     "caelia": "pwsh -NoProfile -File tool/verify_cloud.ps1 -Resource verify",
     "vmui": "pwsh -NoProfile -File infra/devcloud/gate.ps1",
     "agentq": "pwsh -NoProfile -File ps/devcloud/gate.ps1 -LocalOnly",
-    "watch-faces": "pwsh -NoProfile -File tools/land-gate.ps1"
+    "watch-faces": "pwsh -NoProfile -File tools/land-gate.ps1",
+    "continuity-center": "pwsh -NoProfile -File scripts/land-gate.ps1"
   },
   "landGateCloud": {
     "_comment": "ADR 0021 (coordinator ba444d3f, 2026-12-25, option (a)): a repo whose land gate runs on devcloud members. A land gate/pre-gate whose cmd names `wrapper` is a CLOUD gate: exempt from the machine load hold, and verify:<repo> gives it its own pool, capacity = the wrapper's `-ListLive -Json` liveCount + extra (cached cacheSec, refreshed outside the scheduler; older than maxAgeMin or failed -> the sticky capacity). Every other ticket of the queue keeps the sticky capacity. Remove the repo's entry to go back to one pool.",
