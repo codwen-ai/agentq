@@ -1,5 +1,5 @@
 {
-  "exportedAt": "2026-12-30T16:47:02.444Z",
+  "exportedAt": "2026-12-30T17:02:02.292Z",
   "plans": [
     {
       "goal": "kodwen-5: complete curriculum gaps (KB-28 synthetic-stem-sympy + SFT corpus v1), run SFT v1 on TPU, prepare kodwen-5-xxx adapter, land competitor research",
@@ -20,6 +20,13 @@
       "next": [],
       "sessionId": "91dc7253-72a7-4ee7-9516-0497a3bcea51",
       "updatedAt": "2026-12-28T13:15:08.184Z",
+      "version": 1
+    },
+    {
+      "goal": "uvocash wave 12 from E:/gh/uvocash-w12 on 4fccee5: byte-stable desktop screenshots, the four walk sleeps as waits, keys field with real keys and paste, daemon refusal sentences, Romanian diacritics as escapes on every platform, Android instrumented tests on emulator-5560 and the S25, build-linux.sh in WSL, the gate on the Mac guest, the 84 images read; then gate, Mac lanes, release walk, note, land, owner questions",
+      "next": [],
+      "sessionId": "9d78ad86-e823-4e54-b3b3-131bda1bd287",
+      "updatedAt": "2026-12-30T16:48:44.111Z",
       "version": 1
     },
     {
