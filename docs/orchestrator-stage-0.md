@@ -60,8 +60,8 @@ evidence and what is still open for each row.
 
 - `agentq status`, `log`, `metrics` and `doctor` only read the state folder. Dead tickets are reaped by working verbs
   and by `sweep`.
-- `agentq prune` (`-WhatIf`, `-Days`, `-All`, `-Json`) removes old agent, job, notice, release and batch files and idle
-  queue folders. `sweep` runs it.
+- `agentq prune` (`-WhatIf`, `-Days`, `-All`, `-Json`) removes old agent, job, notice, release and batch files, idle
+  queue folders and the message store's old per-session markers (never a message). `sweep` runs it.
 - A queue folder is created under the queue mutex, so `prune` cannot remove it between the check and the first write.
 - `agentq doctor` (`-All`, `-Src`, `-Json`) reports stale index locks, empty package-store folders, install and config
   drift, dead owners and keepers, old marks, state size and scheduled tasks.

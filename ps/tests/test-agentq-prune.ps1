@@ -116,6 +116,11 @@ try {
   # chats
   $null = Put 'chats\old.json' @{ id = 1 } $old
   $null = Put 'chats\new.json' @{ id = 2 } 1
+  # message-store markers (a message itself is never touched, however old)
+  $null = Put 'msgs\.notice-nostable-1-2' (Iso $NowU.AddDays(-10)) $old
+  $null = Put 'msgs\.ack-s1-stop' (Iso $NowU.AddDays(-10)) $old
+  $null = Put 'msgs\.notice-live' (Iso $NowU) 1
+  $null = Put 'msgs\ab12cd34.json' @{ id = 'ab12cd34'; to = 'any'; state = 'answered'; message = 'm' } $old
   # never touched
   $null = Put 'leases\repo\task-1.json' @{ leaseId = 'l1'; repo = 'repo'; slot = 'task-1'; pid = $dead; created = (Iso $NowU.AddDays(-30)) } (24 * 30)
   $null = Put 'leases\repo\task-1.json.hb' '' (24 * 30)
@@ -126,7 +131,7 @@ try {
   $null = Put 'quarantine\x.json' '{}' (24 * 30)
   $jl = '{"ts":"2025-01-01T00:00:00.0000000Z","event":"note","resource":"note","message":"seed"}'
   $J = Put 'journal.jsonl' ($jl + "`n") (24 * 30)
-  $untouched = @('leases\repo\task-1.json', 'leases\repo\task-1.json.hb', 'marks\build_repo.json', 'flakes\repo.json', 'journal-archive\journal-20250101-000000.jsonl', 'agentq.db', 'quarantine\x.json', 'load\other-20250101.jsonl')
+  $untouched = @('leases\repo\task-1.json', 'leases\repo\task-1.json.hb', 'marks\build_repo.json', 'flakes\repo.json', 'journal-archive\journal-20250101-000000.jsonl', 'agentq.db', 'quarantine\x.json', 'load\other-20250101.jsonl', 'msgs\ab12cd34.json')
 
   # ---- 1 -WhatIf changes nothing and reports the right counts ----------------------------
   $before = Snapshot
@@ -142,7 +147,8 @@ try {
   $r = Row $o 'queueFolders'; Check '1 whatif queueFolders 1/6' ($r -and $r.removed -eq 1 -and $r.kept -eq 6) ''
   $r = Row $o 'queueFiles'; Check '1 whatif queueFiles 3/3' ($r -and $r.removed -eq 3 -and $r.kept -eq 3) ''
   $r = Row $o 'tmp'; Check '1 whatif tmp 2/1' ($r -and $r.removed -eq 2 -and $r.kept -eq 1) ''
-  $r = Row $o 'total'; Check '1 whatif total 23' ($r -and $r.removed -eq 23) ($o -split "`n" | Select-Object -Last 14 | Out-String)
+  $r = Row $o 'msgMarks'; Check '1 whatif msgMarks 2/1' ($r -and $r.removed -eq 2 -and $r.kept -eq 1) ''
+  $r = Row $o 'total'; Check '1 whatif total 25' ($r -and $r.removed -eq 25) ($o -split "`n" | Select-Object -Last 14 | Out-String)
   Check '1 whatif no journal event' (-not ((Get-Content $J -Raw) -match '"event":"prune"')) ''
   Check '1 no hashtable leaked into output' ($o -notmatch '(?m)^\s*Name\s+Value' -and $o -notmatch 'System\.Collections') ''
 
@@ -174,13 +180,14 @@ try {
   Check '2 batches: a subfolder written to recently stays (its old file goes)' ((Has 'batches\busy') -and -not (Has 'batches\busy\old.json')) ''
   Check '2 day files: old removed by name date, today kept' (-not (Has 'hooks\cost-20250101.jsonl') -and (Has "hooks\cost-$today.jsonl") -and -not (Has 'load\probe-20250101.jsonl') -and (Has "load\probe-$today.jsonl")) ''
   Check '2 chats: old removed, new kept' (-not (Has 'chats\old.json') -and (Has 'chats\new.json')) ''
+  Check '2 msgMarks: old notice + ack markers removed, a fresh one kept' (-not (Has 'msgs\.notice-nostable-1-2') -and -not (Has 'msgs\.ack-s1-stop') -and (Has 'msgs\.notice-live')) ''
   $still = @($untouched | Where-Object { -not (Has $_) })
   Check '2 leases, marks, journal archive, db, flakes, quarantine untouched' ($still.Count -eq 0) ($still -join ', ')
   $jlines = @(Get-Content $J | Where-Object { $_ })
   Check '2 journal: seed line intact' ($jlines[0] -eq $jl) ''
   $pe = @($jlines | Where-Object { $_ -match '"event":"prune"' } | ForEach-Object { $_ | ConvertFrom-Json })
-  Check '2 journal: exactly one prune event with total 23' ($pe.Count -eq 1 -and [int]$pe[0].removed -eq 23 -and "$($pe[0].reason)" -match 'agents=3' -and "$($pe[0].reason)" -match 'queueFolders=1') ($pe | ConvertTo-Json -Compress)
-  $r = Row $o 'total'; Check '2 report total 23' ($r -and $r.removed -eq 23 -and $r.skipped -eq 0) ($o -split "`n" | Select-Object -Last 14 | Out-String)
+  Check '2 journal: exactly one prune event with total 25' ($pe.Count -eq 1 -and [int]$pe[0].removed -eq 25 -and "$($pe[0].reason)" -match 'agents=3' -and "$($pe[0].reason)" -match 'queueFolders=1' -and "$($pe[0].reason)" -match 'msgMarks=2') ($pe | ConvertTo-Json -Compress)
+  $r = Row $o 'total'; Check '2 report total 25' ($r -and $r.removed -eq 25 -and $r.skipped -eq 0) ($o -split "`n" | Select-Object -Last 14 | Out-String)
 
   # ---- 3 stable: a second run removes 0 and journals nothing ---------------------------------
   $snap2 = Snapshot
