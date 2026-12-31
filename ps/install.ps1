@@ -377,6 +377,8 @@ $map = [ordered]@{
   # The hook itself: without this line the module and its suites install and the resume hook never does,
   # so the installed suite went red looking for a file nobody shipped (found 2026-11-28).
   'hooks\user-prompt-resume.ps1' = 'hooks\user-prompt-resume.ps1'
+  # 2026-12-31: the crash-recovery UserPromptSubmit hook and (below, beside the resume suite) its suite.
+  'hooks\user-prompt-recover.ps1' = 'hooks\user-prompt-recover.ps1'
   # 2026-11-29: the STOP-hook family was the last unmapped one -- it lived only in
   # ~\.copilot\hooks, so it was not in git and no fresh install could reproduce it.
   # Mirrored whole: the dispatched hook, its classifier module, capture-handoff
@@ -419,6 +421,7 @@ $map = [ordered]@{
   # A suite for a REGISTERED hook installs beside it in hooks\ - test-config-integrity.ps1 reads the
   # hook suites that sit there, so a suite parked in bin\ leaves the hook counted as untested.
   'tests\test-user-prompt-resume.ps1' = 'hooks\test-user-prompt-resume.ps1'
+  'tests\test-user-prompt-recover.ps1' = 'hooks\test-user-prompt-recover.ps1'
   'tests\test-agentq-approve.ps1' = 'bin\test-agentq-approve.ps1'
   # 2026-11-28 (per-run lane timing): the perf module records EVERY lane run and answers `agentq perf`.
   # agentq.ps1 dot-sources it unconditionally, so an installed agentq without it would fail at the first

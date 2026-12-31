@@ -217,3 +217,43 @@ warning in one object), `hook post` (a child finds a file named with diacritics)
 the CLI's `choices`), `text encoding` (exactly the 3 files) and `script scope` (exactly the 12 sites). A
 mutant without the undo of the gate's answer fails 3 `hook pre` cases. Every Romanian case of `guard ask
 closing` had been ASCII, which is why the diacritic branch was never exercised.
+
+## Round 25 — a turn the extension host lost is rebuilt on the next prompt (owner, 2026-12-31)
+
+**Symptom.** When the VS Code extension host restarts, every running chat stops at once with no
+Try Again button, and a typed "@agent Try Again" made the agent redo work it had already done.
+
+**Cause (measured on this machine, 2026-12-28..31).** Copilot keeps a turn's tool calls only in the
+`metadata` of that turn's result and rebuilds the next request's history from it. A turn the extension
+host never finished has none: VS Code closes it with `{"errorDetails":{"message":"Canceled"}}`. All 11
+requests cut by the 3 crashes in `main.log` (exit 134 twice, -36861 once; 9 chats of one window at
+06:14:14) carry exactly that signature, each within 2 s of a crash; 106 of 106 normal ends and
+transport errors (Copilot's own Try Again) kept their metadata. The chat's transcript
+(`GitHub.copilot-chat\transcripts\<session>.jsonl`, flushed before every hook) still holds the whole
+lost turn, minus tool results.
+
+**Fix.** `user-prompt-recover.ps1`, a `UserPromptSubmit` hook registered first under
+`userPromptSubmitted` (`timeoutSec` 15). On any prompt it exits after one tail read when the previous
+turn ended normally; otherwise it takes the verdict of the chat store's last result (with metadata =
+intact = silent) and, for a lost turn, injects the turn rebuilt from the transcript: the request, every
+round's text and tool calls marked ok / FAILED / INTERRUPTED / NOT RUN, the subagents it launched
+(never their own steps), the output tail of the last terminal commands (from the chat store), the last
+reasoning, and what to do next. Up to 3 consecutive lost turns, mapped to their requests by completion
+time; bounded by `AGENTQ_RECOVER_MAX_CHARS` (24000), intro and instructions always kept. Replayed on
+the 10 real cut requests: every digest correct, 1.1-4.9 s under a 100 % CPU load.
+
+**Found on the way.**
+
+1. Windows PowerShell spawned by Node - the way VS Code runs every hook - writes stdout in the OEM
+   code page: a-breve came out as `a`, i-circumflex as byte 0x8C (U+FFFD after UTF-8 decoding), s- and
+   t-comma as `?`. The hook therefore answers in pure-ASCII JSON (`\uXXXX`), and drops lone surrogates
+   that a clip at N characters can leave (the model API rejects them). `user-prompt-resume.ps1` and
+   `fleet-stop-notice.ps1` still answer through the same raw path; not changed here.
+2. `lib\FleetStop.ps1` reads the latch with `ConvertFrom-Json -AsHashtable`, which 5.1 does not have:
+   under VS Code's engine an armed latch reads as **not armed** (`Get-FleetStop` returns `$null`; pwsh 7
+   sees it). The recover hook reads the latch itself (unreadable = armed) and, while it is armed, keeps
+   the record but tells the agent not to resume. The module is not changed here.
+
+Evidence: `recover hook` suite, 41 checks green under pwsh 7 and powershell.exe 5.1, spawned exactly
+as VS Code does, seven mutations caught (metadata verdict, subagent exclusion, chat-store gate on earlier
+turns, budget, surrogate filter, ASCII output, fleet-stop latch).

@@ -413,6 +413,9 @@ $suites = [ordered]@{
   # slice - 'install wiring' pins the two lists, so a suite the installed gate cannot run is impossible.
   'trackers'        = @('-File', (Join-Path $PSScriptRoot 'test-agentq-trackers.ps1'))
   'resume hook'     = @('-File', (Join-Path $PSScriptRoot 'test-user-prompt-resume.ps1'))
+  # 2026-12-31: the crash-recovery hook - when the extension host died mid-turn, VS Code keeps none of that
+  # turn's tool calls; the hook rebuilds them from the chat's transcript on the next prompt.
+  'recover hook'    = @('-File', (Join-Path $PSScriptRoot 'test-user-prompt-recover.ps1'))
   'commit fast'     = @('-File', (Join-Path $PSScriptRoot 'test-agentq-commit-fast.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-12-30: `agentq merge` - a real two-parent merge in a slot (clean, or reconciled and verified path by path).
   'merge'           = @('-File', (Join-Path $PSScriptRoot 'test-agentq-merge.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
