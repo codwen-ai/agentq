@@ -1636,6 +1636,31 @@ test are mapped together. Proven by running the three suites through the sanctio
 
 ### Changed
 
+- **The barrier suites wait seconds, not real minutes: fractional engine bounds and settable beats (ADR 0019 D3.2,
+  2026-12-31).**
+  - `landWaitMin` and `landSlotWaitMin` are read as `[double]` (they were `[int]`, so `0.5` read as 0 and fell back to
+    the default), and `Wait-All`, `Wait-Turn` and `New-Lease` take a `[double]` bound. The CLI `-TimeoutMin` is
+    unchanged (whole minutes).
+  - New config `landHeartbeatSec` (default 20, clamped 1..60) for the land ticket and `land` lease beat, and
+    `runHeartbeatSec` (default 20, clamped 1..60) for `agentq run`'s beat, whose idle watchdog samples every 3 beats.
+    `idleYieldMin` is read as `[double]`, and the watchdog's jitter allowance is half a sample period (0.5 min at the
+    default beat, exactly as before). Production values are unchanged; `land share lock` case 3d pins them.
+  - The serial-only suites use them: `land share lock` (case 2a `landWaitMin` 0.2, case 3 `landSlotWaitMin` 0.5 and a
+    2 s beat instead of a 2 min bound and a 50 s sleep), `land holder reap` (HW at `landWaitMin` 0.5 with a 15 s
+    analysis period, the production 2:1 ratio; C1 a 2 s beat and a 12 s look instead of 45 s) and `agentq v3` case
+    11 (a 2 s beat and `idleYieldMin` 0.2 instead of a 60 s sample). Each check keeps its meaning.
+  - Measured on a quiet box, each suite alone: `land share lock` 227 -> 89 s, `land holder reap` 222 -> 151 s,
+    `agentq v3` 103 -> 53 s; the serial-only phase of the full gate list 805 -> ~546 s.
+
+- **A suite-table-only edit of `run-all.ps1` narrows the gate, and the local pool is 8 wide (88337cf1, 2026-12-31).**
+  - `run-all.ps1` is a global input, so any edit of it ran all 109 suites; 21 of its 40 commits in 30 days only
+    touched the suite table. `Select-AqSuites` now runs, for such an edit, the touched entries plus the suites that
+    declare `run-all.ps1` itself (`gate suites exist`); any other change of the file still widens to all.
+    `gate input selection` (g) pins it, with a mutation.
+  - `poolParallel.agentq` 4 -> 8 (the 4..8 band `land gate pool` pins). The gate's process tree used 0.03-1.4 of 32
+    cores at 4: its suites wait on timers, not on compute. Measured, full list on a quiet box: 2095.9 s at 4, 1460 s
+    at 8 (805 s of it the serial-only phase, which no width shortens).
+
 - **`landBatchMax` defaults to 3 (was 4): one holder absorbs up to TWO waiters.** With `agentq` in
   `landBatch`, two extra 43-suite land gates (~11 min of pool wall-clock each) now fold into the holder's
   single gate instead of running back to back, and the batch path and `Get-LandBatchSize` finally agree on one

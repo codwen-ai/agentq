@@ -2117,7 +2117,7 @@ function Set-WaitHooksRan([object[]]$tickets) {
 # Acquire ALL tickets of one run atomically (DC-013): nothing is held while any part waits, so a
 # run waiting for build:machine no longer blocks build:<repo> (96.5 h measured in 15 days).
 # Check+grant happens under one machine-wide mutex so two runs never both take the last slot.
-function Wait-All([object[]]$tickets, [hashtable]$gates, [int]$timeoutMin) {
+function Wait-All([object[]]$tickets, [hashtable]$gates, [double]$timeoutMin) {
   $deadline = (Now).AddMinutes($timeoutMin)
   $announced = [DateTime]::MinValue
   $ready = @{}; foreach ($t in $tickets) { $ready[$t.id] = $true }
@@ -2226,7 +2226,7 @@ function Wait-All([object[]]$tickets, [hashtable]$gates, [int]$timeoutMin) {
   }
 }
 
-function Wait-Turn($ticket, [int]$timeoutMin, [scriptblock]$extraGate, [object[]]$heldTickets = @()) {
+function Wait-Turn($ticket, [double]$timeoutMin, [scriptblock]$extraGate, [object[]]$heldTickets = @()) {
   # Kept for single-resource callers (commit, land, acquire): now priority-aware via Wait-All.
   Wait-All @($ticket) @{ $ticket.id = $extraGate } $timeoutMin
 }
@@ -2980,20 +2980,22 @@ function Invoke-Run {
     # run-build writes <ticket>.wedged beside these when its build log stops growing (WEDGED in status).
     $env:AGENTQ_TICKET_FILES = (@($env:AGENTQ_TICKET_FILES) + @($tickets | ForEach-Object file) | Where-Object { $_ }) -join ';'
 
-    # Heartbeat: a background job touches every ticket's .hb file every 20 s.
-    # Idle watchdog (DC-012): every 60 s it sums the CPU time of this run's process tree. A tree
+    # Heartbeat: a background job touches every ticket's .hb file every runHeartbeatSec (20 s).
+    # Idle watchdog (DC-012): every 3 beats (60 s) it sums the CPU time of this run's process tree. A tree
     # that burned < idleCpuSec over idleYieldMin minutes is doing nothing locally (waiting on a
     # cloud VM, network, a hung child): its build:machine ticket YIELDS (does not count against
     # the machine cap) until CPU comes back. The repo ticket stays held (correctness).
+    # Both are read as [double] (ADR 0019 D3.2): a suite proves the watchdog in seconds, not in a real minute.
     $hbFiles = @($tickets | ForEach-Object { "$($_.file).hb" })
     $machineFile = @($tickets | Where-Object resource -eq 'build:machine' | ForEach-Object file) | Select-Object -First 1
     $cfg = Get-Config
+    $runHbSec = if ($cfg.ContainsKey('runHeartbeatSec') -and [double]$cfg['runHeartbeatSec'] -gt 0) { [math]::Min(60.0, [math]::Max(1.0, [double]$cfg['runHeartbeatSec'])) } else { 20 }
     # pwsh 7.6 #28299: Stop-Job stops a ThreadJob on a new thread, and when that stop meets a pipeline being disposed
     # (this beat's own Get-Process sweep) the process dies with an unhandled ObjectDisposedException after the
     # command's work. The beat waits on this event instead of sleeping and ends by itself (Stop-HeartbeatJob).
     $runHbStop = [Threading.ManualResetEventSlim]::new($false)
-    $hb = Start-ThreadJob -ArgumentList $hbFiles, $machineFile, $PID, ([int]$cfg.idleYieldMin), ([double]$cfg.idleCpuSec), $Journal, $Session, $runHbStop -ScriptBlock {
-      param($files, $mfile, $rootPid, $yieldMin, $cpuSec, $journal, $session, $stop)
+    $hb = Start-ThreadJob -ArgumentList $hbFiles, $machineFile, $PID, ([double]$cfg.idleYieldMin), ([double]$cfg.idleCpuSec), $Journal, $Session, $runHbStop, $runHbSec -ScriptBlock {
+      param($files, $mfile, $rootPid, $yieldMin, $cpuSec, $journal, $session, $stop, $everySec = 20)
       $samples = [Collections.Generic.List[object]]::new(); $tick = 0; $yielded = $false
       function TreeCpu([int]$root) {
         # Get-Process + .Parent, NOT Get-CimInstance Win32_Process: each WMI enumeration cost
@@ -3035,7 +3037,8 @@ function Invoke-Run {
             while ($samples.Count -gt 2 -and ([DateTime]::UtcNow - $samples[1].t).TotalMinutes -ge $yieldMin) { $samples.RemoveAt(0) }
             $span = ([DateTime]::UtcNow - $samples[0].t).TotalMinutes
             $burn = $samples[$samples.Count - 1].cpu - $samples[0].cpu
-            $idle = ($span -ge ($yieldMin - 0.5)) -and ($burn -lt $cpuSec)
+            # Half a sample period of jitter (3 beats): 0.5 min at the default 20 s beat, as it always was.
+            $idle = ($span -ge ($yieldMin - (3.0 * $everySec / 120.0))) -and ($burn -lt $cpuSec)
             $busyAgain = $yielded -and $samples.Count -ge 2 -and (($samples[$samples.Count - 1].cpu - $samples[$samples.Count - 2].cpu) -ge $cpuSec)
             if ($idle -and -not $yielded) { $yielded = $true; SetFlag $mfile $true
               [void](Append-Line $journal ((@{ ts = [DateTime]::UtcNow.ToString('o'); event = 'idle-yield'; resource = 'build:machine'; session = $session; reason = "cpu $([math]::Round($burn,1))s in $([math]::Round($span,1)) min" } | ConvertTo-Json -Compress) + "`n")) }
@@ -3044,7 +3047,7 @@ function Invoke-Run {
           } catch {}
         }
         $tick++
-        if ($stop) { if ($stop.Wait(20000)) { break } } else { Start-Sleep -Seconds 20 }
+        if ($stop) { if ($stop.Wait([int]($everySec * 1000))) { break } } else { Start-Sleep -Milliseconds ([int]($everySec * 1000)) }
       }
     }
     # ADR 0003 W2-4: this process (and every child it starts) runs in a job object: leftover children die

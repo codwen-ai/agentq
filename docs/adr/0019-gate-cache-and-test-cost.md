@@ -153,6 +153,14 @@ Effect on the land above: one gate run instead of three; zero after a green full
    condition (b) forbids, so it comes back only as a proposal that keeps (b) honest.
 2. **Engine bounds settable in tests.** Fractional `landSlotWaitMin`, and the stall-probe throttle as config, so
    the barrier suites stop sleeping through real minutes. This is the 15-18 min floor.
+   - **Done 2026-12-31** for the waits the barrier suites actually slept through: `landWaitMin`, `landSlotWaitMin`
+     and `idleYieldMin` are `[double]`; `landHeartbeatSec` and `runHeartbeatSec` (default 20, clamped 1..60) set the
+     land and `agentq run` beats. Production values are unchanged (`land share lock` 3d pins them). The stall probe
+     needed no knob: a one-poll waiter takes at most one CPU sample (12 s, only in `land holder reap` H3), so its
+     60 s throttle never cost the suite a second.
+   - Measured on a quiet box, each suite alone: `land share lock` 227 -> 89 s, `land holder reap` 222 -> 151 s,
+     `agentq v3` 103 -> 53 s. The serial phase of the full gate list goes from 805 s to about 546 s; what is left
+     there is process start-up (D3.4) and the fixtures' real lands, not timers.
 3. **`agentq-config.json` stops being an all-suites global.** Only a change to `gateSuites` or `gateCacheExclude`
    should widen to every suite; today adding any unrelated key does.
 4. **Cheaper agentq start-up.** Cache `Register-Agent`'s ancestry walk per shell (~140 ms per mutating call), and
