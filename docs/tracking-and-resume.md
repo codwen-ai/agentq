@@ -235,6 +235,15 @@ not the same number and neither is derived from the other.
    owner-ticket edit — the gate has no repo mirror and no agent may write the trust surface).
 4. **`agentq plan`** prints the same record from a terminal, and the Vitals page
    shows it, so a person can see what "continue" will do before typing it.
+5. **A turn VS Code lost is rebuilt, whatever the next prompt says** (2026-12-31).
+   When the extension host dies mid-turn, the chat keeps none of that turn's tool
+   calls: its result is closed as `Canceled` with no metadata, the only place
+   Copilot keeps them. `ps/hooks/user-prompt-recover.ps1`, registered first under
+   the same `userPromptSubmitted` key, rebuilds that turn from the chat's own
+   transcript on the next prompt, so a plain `continua` or `Try Again` resumes where
+   the work stopped instead of starting over. It is silent when the previous turn is
+   intact (a normal end, a user Stop, a transport error with Copilot's own Try
+   Again). Mechanism and evidence: `ps/hooks/README.md`, round 25.
 
 The plan file is the one place a resume reads; the todo list, the subagent roster
 and the in-flight jobs are fields in it, not three separate memories.
