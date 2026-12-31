@@ -105,7 +105,8 @@
     "agentq": true
   },
   "landBatchMax": 4,
-  "poolParallel": 4,
+  "poolParallel": 8,
+  "_why_poolParallel": "2026-12-31, measured on this box during a full agentq land gate: with 4 suites pooled the gate's whole process tree used 0.1-1.4 of 32 cores (the suites WAIT on real timers - heartbeats, lease and queue bounds - they do not compute), and 99 pooled suites at 4 made the pooled phase the bulk of a ~1 h gate. 8 is the top of the 4..8 band test-land-gate-pool pins; the serial-only suites stay serial.",
   "machineCap": 2,
   "machineCapAdaptive": {
     "min": 2,
