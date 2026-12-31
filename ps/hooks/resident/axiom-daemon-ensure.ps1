@@ -35,6 +35,69 @@ function Get-Health($St) {
   if (-not $St -or -not $St.pid -or -not $St.port) { return $null }
   try { return (Invoke-RestMethod -TimeoutSec 3 "http://127.0.0.1:$([int]$St.port)/v1/health") } catch { return $null }
 }
+function Write-EnsureLog([string]$Text) {
+  try {
+    $f = Join-Path $axHome 'daemon-ensure.log'
+    if ([IO.File]::Exists($f) -and (Get-Item -LiteralPath $f).Length -gt 256KB) { Move-Item -LiteralPath $f "$f.old" -Force }
+    [IO.File]::AppendAllText($f, ('{0} {1}' -f [DateTime]::UtcNow.ToString('o'), $Text) + "`n", (New-Object Text.UTF8Encoding $false))
+  } catch { }
+}
+# 2027-01-01: /v1/health answering says nothing about how fast the GATE answers, and the daemon degrades with
+# use. The 2026-12-31 cost log: at 14Z the gate p50 was 546 ms and 60 % of the calls waited out hook-pre's
+# 1.5 s daemon timeout (each then paid the axiom.cmd fallback, ~3.4 s in all; 1 266 such calls that day),
+# while the in-process guards of the same calls kept their usual p50 of 54 ms, so the box was not the cause.
+# After a restart at 15:22Z: p50 15 ms, p90 19 ms. The verdict is read from hook-pre's own cost lines, i.e.
+# real traffic: a `cmd` gate of >= 1.4 s is a call the daemon did not answer in time. Only calls made since
+# THIS daemon started count, and only a daemon at least AXIOM_DAEMON_RESTART_MIN_AGE_SEC old (default 1200)
+# is replaced, so a cause a restart cannot cure costs at most one restart per 20 minutes. The cause itself
+# belongs to the axiom repo; this only bounds what it costs the fleet.
+function Get-GateDegradation([int]$DaemonPid) {
+  try {
+    $minAge = 1200
+    if ("$env:AXIOM_DAEMON_RESTART_MIN_AGE_SEC" -match '^\d+$') { $minAge = [int]$env:AXIOM_DAEMON_RESTART_MIN_AGE_SEC }
+    $born = (Get-Process -Id $DaemonPid -ErrorAction Stop).StartTime.ToUniversalTime()
+    $now = [DateTime]::UtcNow
+    if (($now - $born).TotalSeconds -lt $minAge) { return '' }
+    $since = $now.AddMinutes(-10)
+    if ($born -gt $since) { $since = $born }
+    $coord = if ($env:AGENTQ_HOME) { $env:AGENTQ_HOME } else { Join-Path $HOME '.codai\coord' }
+    $lineRe = [regex]'"ts":"([^"]+)".*"gateMs":(\d+),"gateVia":"(daemon|cmd)"'
+    $gated = 0; $slow = 0
+    foreach ($day in @($since.Date, $now.Date) | Select-Object -Unique) {
+      $file = Join-Path $coord ('hooks\cost-{0}.jsonl' -f $day.ToString('yyyyMMdd'))
+      if (-not [IO.File]::Exists($file)) { continue }
+      # hook-pre appends to this file concurrently; ten minutes at the busiest hour measured is ~40 KB.
+      $fs = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite')
+      try {
+        $tail = $fs.Length -gt 1MB
+        if ($tail) { [void]$fs.Seek(-1MB, 'End') }
+        $text = (New-Object IO.StreamReader $fs).ReadToEnd()
+      } finally { $fs.Dispose() }
+      $lines = $text -split "`n"
+      if ($tail) { $lines = @($lines | Select-Object -Skip 1) }
+      foreach ($l in $lines) {
+        $m = $lineRe.Match($l)
+        if (-not $m.Success) { continue }
+        if ([DateTime]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() -lt $since) { continue }
+        $gated++
+        if ($m.Groups[3].Value -eq 'cmd' -and [int]$m.Groups[2].Value -ge 1400) { $slow++ }
+      }
+    }
+    if ($gated -ge 20 -and $slow -ge 5 -and ($slow * 10) -ge $gated) {
+      return "$slow of $gated gated calls since $($since.ToString('HH:mm:ss'))Z waited out the 1.5 s daemon timeout"
+    }
+  } catch { }
+  ''
+}
+
+# This task is also the keeper of the resident HOOK servers (hookc.exe's pipes, resident-ensure.ps1). It is the
+# one periodic runner outside every client's process tree, so a server lost with a client is back within ten
+# minutes instead of at the next install (2026-12-29/30: lost for two days). Not in a sandbox (AXIOM_DAEMON_STATE
+# set): the machine's servers are not a test's business. resident-ensure.ps1 is silent and ~5 ms when all is up.
+if (-not $env:AXIOM_DAEMON_STATE) {
+  $residentEnsure = Join-Path $PSScriptRoot 'resident-ensure.ps1'
+  if (Test-Path -LiteralPath $residentEnsure) { try { $null = & $residentEnsure 2>$null } catch { } }
+}
 
 $cli = Join-Path $env:APPDATA 'npm\node_modules\@codai\axiom-mcp\dist\cli.js'
 if (-not (Test-Path -LiteralPath $cli)) {
@@ -51,9 +114,13 @@ $cur = Read-State
 if ($cur -and $cur.pid) {
   $h = Get-Health $cur
   if ($h -and $h.pid -eq $cur.pid) {
-    if (-not $want -or $h.version -eq $want) { Done }
-    # Alive but stale (the global install was upgraded): replace it so the native client stops
-    # getting 409 version mismatches and falling back to the slow path.
+    if (-not $want -or $h.version -eq $want) {
+      $slow = Get-GateDegradation ([int]$cur.pid)
+      if (-not $slow) { Done }
+      Write-EnsureLog "replacing daemon pid $($cur.pid): $slow"
+    }
+    # Alive but stale (the global install was upgraded: the native client would keep getting 409 version
+    # mismatches and falling back to the slow path) or too slow (above): replace it.
     Stop-Process -Id $cur.pid -Force
     Start-Sleep -Milliseconds 500
   } else {

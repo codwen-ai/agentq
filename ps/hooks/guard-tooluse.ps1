@@ -864,7 +864,10 @@ function Get-GuardSharedClone([string]$dir) {
   # agentq's own guard refused the commit: the two halves disagreed exactly where it mattered.
   # Both roots, per repo: the managed one (CODAI_WT_ROOT, else E:\gh\.wt - the same fallback Get-WtRoot
   # uses) and the legacy sibling, so a fleet mid-migration keeps working.
-  $wtRoot = if ($env:CODAI_WT_ROOT) { $env:CODAI_WT_ROOT } elseif ($IsWindows) { 'E:\gh\.wt' } else { '/work/.wt' }
+  # $IsWindows is $null on Windows PowerShell 5.1 (hookc's classic fallback runs this file there), which sent
+  # the managed root to /work/.wt and let every nested refuse-mode clone escape the deny (2026-12-31).
+  $wtOnWindows = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
+  $wtRoot = if ($env:CODAI_WT_ROOT) { $env:CODAI_WT_ROOT } elseif ($wtOnWindows) { 'E:\gh\.wt' } else { '/work/.wt' }
   $siblingSlots = Join-Path (Split-Path $top -Parent) ('.wt' + [IO.Path]::DirectorySeparatorChar + $scRepo)
   $managedSlots = Join-Path $wtRoot $scRepo
   if (-not (Test-Path -LiteralPath $siblingSlots) -and -not (Test-Path -LiteralPath $managedSlots)) { return $null }

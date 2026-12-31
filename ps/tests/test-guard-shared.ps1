@@ -192,6 +192,22 @@ Ok ($r.out -notmatch '"deny"') 'nested clone without a slot of its own keeps the
 if ($ps51) {
   $r = Call 'replace_string_in_file' @{ filePath = "$root\frontiers\nested\src\a.ts"; oldString = 'x'; newString = 'y' } $ps51
   Ok ($r.out -match '"permissionDecision":"deny"') 'nested clone refused under Windows PowerShell 5.1 too'
+  # 2026-12-31: with CODAI_WT_ROOT UNSET the managed root fell back on `$IsWindows`, which is $null on 5.1, so
+  # it became /work/.wt and a nested refuse clone whose slots live only under the default E:\gh\.wt was never
+  # denied on hookc's classic fallback. Needs a repo that really has slots there, i.e. a fleet machine.
+  $defRepo = 'agentq'
+  if (Test-Path -LiteralPath "E:\gh\.wt\$defRepo") {
+    New-Item -ItemType Directory "$root\frontiers\$defRepo\src" -Force | Out-Null
+    Push-Location "$root\frontiers\$defRepo"
+    try {
+      git init -q .
+      git -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -q --allow-empty -m init
+    } finally { Pop-Location }
+    "{`"sharedCloneModeRepos`":{`"$defRepo`":`"refuse`"}}" | Set-Content $cfg
+    $savedWt = $env:CODAI_WT_ROOT; Remove-Item Env:CODAI_WT_ROOT
+    try { $r = Call 'replace_string_in_file' @{ filePath = "$root\frontiers\$defRepo\src\a.ts"; oldString = 'x'; newString = 'y' } $ps51 } finally { $env:CODAI_WT_ROOT = $savedWt }
+    Ok ($r.out -match '"permissionDecision":"deny"' -and $r.out -match 'sharedCloneMode=refuse') 'nested clone refused under 5.1 via the DEFAULT managed root (CODAI_WT_ROOT unset)'
+  } else { "SKIP 5.1 default-root case (no E:\gh\.wt\$defRepo on this machine)" }
 }
 Remove-Item Env:AGENTQ_CONFIG
 Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue

@@ -35,13 +35,29 @@ function ConvertTo-FleetSafe([string]$s) {
   return ($s -replace '[^A-Za-z0-9._-]', '_')
 }
 
+# JSON text -> IDictionary on BOTH hosts. `ConvertFrom-Json -AsHashtable` exists only in PowerShell 6+, and VS
+# Code runs these hooks as Windows PowerShell 5.1: there it threw, every caller read the throw as "no latch",
+# and an ARMED fleet stop was invisible to the prompt notice and the resume hook in exactly the host that
+# delivers it (found 2026-12-31). JavaScriptSerializer returns a Dictionary[string,object] with the same
+# indexer and ContainsKey, as user-prompt-recover.ps1 already does.
+function ConvertFrom-FleetJson([string]$Text) {
+  if (-not $Text) { return $null }
+  if ($PSVersionTable.PSVersion.Major -ge 6) { return ($Text | ConvertFrom-Json -AsHashtable) }
+  if ($null -eq $script:FleetStopJs) {
+    Add-Type -AssemblyName System.Web.Extensions
+    $script:FleetStopJs = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $script:FleetStopJs.MaxJsonLength = [int]::MaxValue
+  }
+  return $script:FleetStopJs.DeserializeObject($Text)
+}
+
 # Armed when the latch file exists and its `armed` is not explicitly false.
 function Get-FleetStopLatch {
   try {
     $f = Get-FleetStopLatchPath
     if (-not $f -or -not [IO.File]::Exists($f)) { return $null }
     $j = $null
-    try { $j = [IO.File]::ReadAllText($f) | ConvertFrom-Json -AsHashtable } catch { return $null }
+    try { $j = ConvertFrom-FleetJson ([IO.File]::ReadAllText($f)) } catch { return $null }
     if (-not $j) { return $null }
     if ($j.ContainsKey('armed') -and -not [bool]$j['armed']) { return $null }
     return $j
@@ -99,7 +115,7 @@ function Close-FleetStopMessage {
       $raw = $null
       try { $raw = [IO.File]::ReadAllText($fl.FullName) } catch { continue }
       $j = $null
-      try { $j = $raw | ConvertFrom-Json -AsHashtable } catch { $skipped++; continue }
+      try { $j = ConvertFrom-FleetJson $raw } catch { $skipped++; continue }
       if (-not $j -or -not $j.ContainsKey('state')) { $skipped++; continue }
       if ("$($j['state'])" -eq 'answered') { $skipped++; continue }
       $msg = "$($j['message'])"
@@ -142,7 +158,7 @@ function Get-FleetStopTextFallback {
     foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
       if ($f.Name -like '.ack-*') { continue }
       $j = $null
-      try { $j = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json -AsHashtable } catch { continue }
+      try { $j = ConvertFrom-FleetJson ([IO.File]::ReadAllText($f.FullName)) } catch { continue }
       if (-not $j) { continue }
       if ("$($j['to'])" -ne 'any') { continue }
       $msg = "$($j['message'])"
