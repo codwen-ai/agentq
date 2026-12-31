@@ -33,6 +33,12 @@
 #   dayFiles  <Root>/hooks/cost-*.jsonl, <Root>/load/probe-*.jsonl  older than dayFilesDays (14) by the
 #                                       yyyyMMdd in the name (else file time).
 #   chats     <Root>/chats/*.json       older than chatsDays (7).
+#   msgMarks  <Root>/msgs/.notice-*, <Root>/msgs/.ack-*  older than msgMarksDays (2). A `.notice-<session>`
+#                                       only rate-limits the inbox line for one session (noticeMsgMin, 10 min)
+#                                       and a `.ack-<session>-<kind>` is a fleet-stop gate's per-session ack;
+#                                       a session without a stable id writes a new one per process, so
+#                                       14 265 had piled up by 2027-01-01 beside 872 messages. The MESSAGES
+#                                       themselves (*.json) are never touched.
 #   tmp       leftover *.tmp in agents/, jobs/, releases/ older than tmpHours (1).
 # NEVER touched: leases, marks, the journal + its archive, agentq.db*, flakes, green, quarantine,
 # cloud-down, leases-archive, workspaces, anything not listed, anything outside $Root/$QDir/$RDir.
@@ -43,7 +49,7 @@
 # locked file counts as `skipped`, never an error. -WhatIf deletes nothing and prints what it would remove
 # (20 paths per class; -All lists every path).
 
-$script:PruneClasses = @('agents', 'jobs', 'notices', 'releases', 'queueFolders', 'queueFiles', 'prep', 'batches', 'dayFiles', 'chats', 'tmp')
+$script:PruneClasses = @('agents', 'jobs', 'notices', 'releases', 'queueFolders', 'queueFiles', 'prep', 'batches', 'dayFiles', 'chats', 'msgMarks', 'tmp')
 
 function New-PruneState([bool]$dry) {
   $r = [ordered]@{}; $k = [ordered]@{}; $s = [ordered]@{}; $w = @{}
@@ -122,12 +128,14 @@ function Invoke-Prune {
   $chatsDays = Get-PruneNumber $pc 'chatsDays' 7
   $batchesDays = Get-PruneNumber $pc 'batchesDays' 1
   $prepDays = Get-PruneNumber $pc 'prepDays' 7
+  $msgMarksDays = Get-PruneNumber $pc 'msgMarksDays' 2
   $daysArg = [double]$script:Days
   if ($daysArg -gt 0) { $agentsDays = $daysArg; $jobsDays = $daysArg; $noticesDays = $daysArg; $releasesDays = $daysArg }
   $now = Now
   $cutAgents = $now.AddDays(-$agentsDays); $cutJobs = $now.AddDays(-$jobsDays); $cutNotices = $now.AddDays(-$noticesDays)
   $cutReleases = $now.AddDays(-$releasesDays); $cutQueue = $now.AddHours(-$queueIdleHours); $cutTmp = $now.AddHours(-$tmpHours)
   $cutDay = $now.AddDays(-$dayFilesDays); $cutChats = $now.AddDays(-$chatsDays); $cutBatches = $now.AddDays(-$batchesDays); $cutPrep = $now.AddDays(-$prepDays)
+  $cutMarks = $now.AddDays(-$msgMarksDays)
   $sfx = if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') } else { '' }
 
   # 1 agents
@@ -288,6 +296,16 @@ function Invoke-Prune {
   # 9 chats
   foreach ($f in Get-PruneFiles (Join-Path $Root 'chats') '.json') {
     if ((Get-PruneLastWrite $f) -lt $cutChats) { Remove-PruneItem $st 'chats' $f $false } else { Add-PruneKept $st 'chats' }
+  }
+
+  # 10 message-store markers (never a message: those are <id>.json)
+  $msgsDir = Join-Path $Root 'msgs'
+  if ([IO.Directory]::Exists($msgsDir)) {
+    foreach ($f in [IO.Directory]::EnumerateFiles($msgsDir)) {
+      $leaf = [IO.Path]::GetFileName($f)
+      if (-not ($leaf.StartsWith('.notice-', [StringComparison]::Ordinal) -or $leaf.StartsWith('.ack-', [StringComparison]::Ordinal))) { continue }
+      if ((Get-PruneLastWrite $f) -lt $cutMarks) { Remove-PruneItem $st 'msgMarks' $f $false } else { Add-PruneKept $st 'msgMarks' }
+    }
   }
 
   $sw.Stop()
