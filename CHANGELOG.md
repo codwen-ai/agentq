@@ -6,6 +6,30 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **The resident hook servers no longer die with the client that started them, the AXIOM keeper replaces a daemon
+  whose gate calls time out, and two Windows PowerShell 5.1 paths work again (2027-01-01).**
+  - All three hook servers vanished on 2026-12-29/30 with nothing in their logs. They had been launched with
+    `Start-Process`, so they sat in the job of the program that ran the launcher, and the Copilot app's job is
+    `KILL_ON_JOB_CLOSE` with no breakaway. A session start brought back ONE pre server and no post server. For two
+    days every postToolUse paid the ~900 ms classic fallback and every preToolUse queued behind one server
+    (2026-12-31: 1 675 calls, pre wait p50 792 ms, call p50 1 224 ms / p90 4 303 ms). The changes:
+    - `resident-ensure.ps1` now launches through `Win32_Process.Create`, so the server is in no client's job.
+    - Its fast path compares pipe instances with `count x HOOKC_POOL` instead of testing that a name exists.
+    - It fills the missing instance numbers.
+    - The `axiom-daemon` task (every 10 min) runs it.
+  - `axiom-daemon-ensure.ps1` replaced a daemon only when `/v1/health` failed. On 2026-12-31 the daemon answered
+    health while 1 266 gate calls waited out hook-pre's 1.5 s timeout (~3.4 s each with the `axiom.cmd` fallback),
+    peaking at 60 % at 14Z with the guards' own latency unchanged. It now reads hook-pre's cost lines and replaces
+    the daemon when, in the last 10 minutes, at least 10 % of at least 20 gated calls timed out. Only calls made
+    since the daemon started count, and only a daemon at least 20 minutes old (`AXIOM_DAEMON_RESTART_MIN_AGE_SEC`)
+    is replaced. Each replacement is logged to `daemon-ensure.log`. Suite cases K and L.
+  - `resident-server.ps1` drops the owner's shared-clone escapes from its environment. It is a launch-time snapshot
+    serving every agent for days, so a value persisted and cleared later would have stayed open here.
+  - `lib\FleetStop.ps1` used `ConvertFrom-Json -AsHashtable`, which Windows PowerShell 5.1 does not have, so the
+    resume hook could not see a fleet stop there. `hook stop` case 6 covers it.
+  - `guard-tooluse.ps1` tested `$IsWindows` (`$null` on 5.1) for the default managed-slot root. On hookc's classic
+    fallback a nested refuse clone was therefore never denied. `guard shared` covers it with `CODAI_WT_ROOT` unset.
+
 - **A narrowed land gate no longer runs two or three times on the same content after a tracker-mirror commit
   (2026-12-31).**
   - `Test-GreenTree` keys on the exact tree, and the gate cache records only full runs (ADR 0019 condition b). So a

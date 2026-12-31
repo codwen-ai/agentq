@@ -39,6 +39,11 @@ if (-not (Test-Path -LiteralPath $srv)) {
     return
 }
 
+# Every pipe instance a role should hold: each server arms a pool of HOOKC_POOL instances (default 4,
+# resident-server.ps1) on the shared name.
+$pool = 4
+if ($env:HOOKC_POOL -match '^\d+$' -and [int]$env:HOOKC_POOL -gt 0) { $pool = [int]$env:HOOKC_POOL }
+
 # CIM, not Get-Process: Get-Process exposes NO CommandLine in pwsh 7, so such a filter matches nothing
 # and would start a duplicate server (measured 2026-11-25). Match on the server path.
 function Get-ResidentServers {
@@ -48,12 +53,47 @@ function Get-ResidentServers {
 }
 # The pipe name is matched EXACTLY: `-like '*codai-hookc*'` also matched codai-hookc-post, so a running
 # post server would have hidden a dead pre server.
-function Test-HookPipe([string]$Name) {
-    @([IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -ieq "\\.\pipe\$Name" }).Count -gt 0
+# A live NAME is not a full role either: one surviving pre server keeps `codai-hookc` listed while the
+# second is dead, and every pre call then queues behind the survivor (2026-12-31: pre p50 792 ms with
+# 1 of 2 servers). The pipe file system lists a name once and reports its live instance count as the
+# entry's length, under Windows PowerShell 5.1 as under pwsh 7.
+function Get-PipeInstances([string]$Name) {
+    try {
+        $f = @(([IO.DirectoryInfo]::new('\\.\pipe\')).GetFiles("$Name*") | Where-Object { $_.Name -ieq $Name })
+        if ($f.Count) { return [long]$f[0].Length }
+    } catch { }
+    0
 }
 function Test-Role($Role, $Proc) {
     $cl = "$($Proc.CommandLine)"
     $cl -match ("(?i)-PipeName\s+'?" + [regex]::Escape($Role.Pipe) + "'?(\s|$)")
+}
+# A server started without -Instance (the launcher in older session-start.ps1 copies) is instance 0.
+function Get-InstanceNo($Proc) {
+    if ("$($Proc.CommandLine)" -match "(?i)-Instance\s+'?(\d+)") { return [int]$Matches[1] }
+    0
+}
+# Launch OUTSIDE the caller's process tree. Start-Process makes the server a child of whatever ran this
+# script, so it lives in that program's job object, and the Copilot app's job is KILL_ON_JOB_CLOSE without
+# breakaway (measured 2027-01-01). The app restarting, or the editor that ran session-start exiting, then takes
+# the fleet's hook servers down with it. 2026-12-29/30: all three servers vanished inside one hour with nothing
+# in their logs, and for two days every postToolUse paid the classic ~900 ms fallback while pre calls queued
+# behind the single server session-start restarted. Win32_Process.Create makes WMI the parent, so the server
+# belongs to no client's job (measured: inJob=False against True for a Start-Process launch). Start-Process
+# stays the fallback when WMI is unavailable.
+function Start-ResidentServer([string[]]$ServerArgs) {
+    $exe = $null
+    $cmd = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { $exe = $cmd.Source } elseif ($PSVersionTable.PSEdition -eq 'Core') { $exe = Join-Path $PSHOME 'pwsh.exe' }
+    if ($exe -and (Test-Path -LiteralPath $exe)) {
+        $line = (@($exe) + $ServerArgs | ForEach-Object { if ($_ -match '[\s"]' -or $_ -eq '') { '"' + $_ + '"' } else { $_ } }) -join ' '
+        try {
+            $si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
+            $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $line; CurrentDirectory = $here; ProcessStartupInformation = $si } -ErrorAction Stop
+            if ($r.ReturnValue -eq 0) { return }
+        } catch { }
+    }
+    Start-Process pwsh -ArgumentList $ServerArgs -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
 }
 
 $hooksDir = Split-Path -Parent $here
@@ -63,18 +103,26 @@ if ($Restart) {
     foreach ($p in Get-ResidentServers) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 300
 } else {
-    # Fast path for session-start: every pipe present = nothing to do, and no CIM query (~1 s under load).
-    if (@($active | Where-Object { -not (Test-HookPipe $_.Pipe) }).Count -eq 0) { return }
+    # Fast path for session-start and the keeper: every role at full strength = nothing to do, and no CIM
+    # query (~1 s under load). A short count (a server down, or one re-arming an instance) takes the slow
+    # path, which counts the server PROCESSES and starts only the missing ones.
+    if (@($active | Where-Object { (Get-PipeInstances $_.Pipe) -lt ($_.Count * $pool) }).Count -eq 0) { return }
     $running = Get-ResidentServers
 }
 
 $started = @()
 foreach ($r in $active) {
     if (-not (Test-Path -LiteralPath $r.Client)) { continue }
-    $have = @($running | Where-Object { Test-Role $r $_ }).Count
-    for ($n = $have; $n -lt $r.Count; $n++) {
-        Start-Process pwsh -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $srv, '-GuardName', $r.Guard, '-PipeName', $r.Pipe, '-HostMode', 'subst', '-Instance', "$n") -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+    # Fill the missing instance NUMBERS: with #0 dead and #1 alive, the next server is #0 (not a second #1
+    # writing #1's log).
+    $mine = @($running | Where-Object { Test-Role $r $_ })
+    $used = @($mine | ForEach-Object { Get-InstanceNo $_ })
+    $need = $r.Count - $mine.Count
+    for ($n = 0; $need -gt 0 -and $n -lt 64; $n++) {
+        if ($used -contains $n) { continue }
+        Start-ResidentServer @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $srv, '-GuardName', $r.Guard, '-PipeName', $r.Pipe, '-HostMode', 'subst', '-Instance', "$n")
         $started += "$($r.Pipe)#$n"
+        $need--
     }
 }
 if ($Restart) { "resident: started hook servers $($started -join ', ')" }

@@ -125,6 +125,11 @@ $modeName = "v6-$HostMode"
 # is meaningful: here it is NOT (it would be this server's uptime, which is how `agentq slo` reached
 # 318 162 h/day). Set once, before any request is served.
 $env:CODAI_HOOK_RESIDENT = '1'
+# The owner's shared-clone escapes are ONE-OFFS for the command at hand, and this process serves every agent
+# on the machine for days. Its environment is a snapshot taken at launch, so a value persisted at User scope
+# and cleared later would live on here, and the guard, which ignores only a value still persisted, would
+# read it as a process-scope escape for every call. Nothing a resident server runs is "the command at hand".
+Remove-Item Env:CODAI_SHARED_CLONE_WRITE_OK, Env:AGENTQ_SHARED_CLONE_COMMIT_OK -ErrorAction SilentlyContinue
 # Create the pipe BEFORE announcing it. The original order logged `listening on ...` and THEN constructed
 # the stream, so a constructor failure left a log line claiming a listener that did not exist, with the
 # error nowhere: the process is hidden, so an uncaught throw prints to a console nobody sees. Measured

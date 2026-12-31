@@ -64,7 +64,8 @@ function Read-Mark([string]$Box) { $m = Join-Path $Box 'axiom\daemon-ensure.err'
 function Get-FreePort { $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); $p = $l.LocalEndpoint.Port; $l.Stop(); $p }
 
 function Invoke-Ensure([string]$Box, [hashtable]$Vars = @{}, [switch]$NoNode) {
-  $v = @{ APPDATA = (Join-Path $Box 'appdata'); AXIOM_DAEMON_STATE = (Join-Path $Box 'axiom\daemon.json'); AXIOM_DAEMON_ENSURE_WAIT_SEC = '10'; FAKE_AXIOM_MODE = $null; FAKE_AXIOM_VERSION = $null }
+  $v = @{ APPDATA = (Join-Path $Box 'appdata'); AXIOM_DAEMON_STATE = (Join-Path $Box 'axiom\daemon.json'); AXIOM_DAEMON_ENSURE_WAIT_SEC = '10'; FAKE_AXIOM_MODE = $null; FAKE_AXIOM_VERSION = $null
+    AGENTQ_HOME = (Join-Path $Box 'coord'); AXIOM_DAEMON_RESTART_MIN_AGE_SEC = $null }
   foreach ($k in $Vars.Keys) { $v[$k] = $Vars[$k] }
   if ($NoNode) {
     $keep = foreach ($d in @($env:PATH -split ';')) {
@@ -174,6 +175,39 @@ try {
   $b = New-Box 'j-mute'
   $r = Invoke-Ensure $b @{ FAKE_AXIOM_MODE = 'mute'; AXIOM_DAEMON_ENSURE_WAIT_SEC = '2' }
   Check 'J daemon never answers: exit 5 after the wait' ($r.Code -eq 5 -and $r.Mark -match 'did not answer') "code=$($r.Code) mark=$($r.Mark)"
+
+  # K and L (2027-01-01). /v1/health answered while 60 % of the real gate calls waited out hook-pre's 1.5 s
+  # daemon timeout (2026-12-31 14Z). The verdict comes from hook-pre's cost lines since the daemon started.
+  function Write-CostLines([string]$Box, [int]$Total, [int]$SlowEvery) {
+    $dir = Join-Path $Box 'coord\hooks'; [void][IO.Directory]::CreateDirectory($dir)
+    $now = [DateTime]::UtcNow
+    $lines = foreach ($i in 1..$Total) {
+      $slow = $SlowEvery -gt 0 -and ($i % $SlowEvery) -eq 0
+      '{{"ts":"{0}","ms":90,"startMs":0,"tool":"read_file","verb":"","deny":false,"session":"t","guardMs":30,"gateMs":{1},"gateVia":"{2}"}}' -f $now.AddMilliseconds($i).ToString('o'), $(if ($slow) { 3300 } else { 40 }), $(if ($slow) { 'cmd' } else { 'daemon' })
+      if ($i % 7 -eq 0) { '{{"ts":"{0}","ms":20,"startMs":0,"tool":"list_dir","verb":"","deny":false,"session":"t","guardMs":12,"gateMs":0,"gateVia":""}}' -f $now.ToString('o') }
+    }
+    [IO.File]::AppendAllText((Join-Path $dir ('cost-{0}.jsonl' -f $now.ToString('yyyyMMdd'))), (($lines -join "`n") + "`n"))
+  }
+  $b = New-Box 'k-slow'
+  $slowD = Start-Fake $b
+  Write-CostLines $b 30 3
+  $r = Invoke-Ensure $b @{ AXIOM_DAEMON_RESTART_MIN_AGE_SEC = '0' }
+  $h = Get-Health $r.State
+  $logK = Join-Path $b 'axiom\daemon-ensure.log'
+  $logText = if (Test-Path -LiteralPath $logK) { [IO.File]::ReadAllText($logK) } else { '' }
+  Check 'K slow gate: the daemon whose calls time out is stopped' (-not (Test-Alive $slowD.Id)) "pid=$($slowD.Id)"
+  Check 'K slow gate: a new daemon answers, exit 0' ($r.Code -eq 0 -and $h -and $h.pid -ne $slowD.Id) "code=$($r.Code) err=$($r.Err) health=$($h | ConvertTo-Json -Compress)"
+  Check 'K slow gate: the reason is logged with the counts' ($logText -match "pid $($slowD.Id): 10 of 30 gated calls") "log=$logText"
+
+  $b = New-Box 'l-fast'
+  $fastD = Start-Fake $b
+  Write-CostLines $b 30 0
+  $r = Invoke-Ensure $b @{ AXIOM_DAEMON_RESTART_MIN_AGE_SEC = '0' }
+  Check 'L fast gate: a daemon whose calls are answered is kept' ($r.Code -eq 0 -and $r.State.pid -eq $fastD.Id -and (Test-Alive $fastD.Id)) "code=$($r.Code) pid=$($fastD.Id) now=$($r.State.pid)"
+
+  Write-CostLines $b 30 3
+  $r = Invoke-Ensure $b
+  Check 'L young daemon: slow calls do not replace a daemon younger than the minimum age (default 20 min)' ($r.Code -eq 0 -and $r.State.pid -eq $fastD.Id -and (Test-Alive $fastD.Id)) "code=$($r.Code) pid=$($fastD.Id) now=$($r.State.pid)"
 } finally {
   Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { "$($_.CommandLine)".IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0 } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }

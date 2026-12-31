@@ -58,6 +58,24 @@ if ($out.Count -eq 0) { Add-Pass 'SubagentStop emits nothing' } else { Add-Fail 
 $out = @(Invoke-Stop @{ })
 if ($out.Count -eq 0) { Add-Pass 'empty payload emits nothing' } else { Add-Fail 'empty payload emits nothing' "got: $out" }
 
+# 6. The fleet-stop latch is READ under Windows PowerShell 5.1, the host VS Code runs hooks in. FleetStop.ps1
+#    parsed it with ConvertFrom-Json -AsHashtable (PowerShell 6+ only), so on 5.1 an ARMED latch read as "no
+#    stop" and its broadcast could not be closed (2026-12-31).
+$ps51 = (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source
+$fleetLib = Join-Path $HookRoot 'lib\FleetStop.ps1'
+if ($ps51 -and (Test-Path -LiteralPath $fleetLib)) {
+    $fsHome = Join-Path $stateDir 'fleet-home'
+    New-Item -ItemType Directory -Force -Path (Join-Path $fsHome 'msgs') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fsHome 'fleet-stop.json'), '{"v":1,"armed":true,"at":"2026-12-31T22:00:00Z","by":"test","reason":"suite"}')
+    [IO.File]::WriteAllText((Join-Path $fsHome 'msgs\abcd1234.json'), '{"id":"abcd1234","to":"any","state":"open","message":"[STOP FLEET] suite stop"}')
+    $probe = "`$env:AGENTQ_HOME = '$fsHome'; . '$fleetLib'; `$fs = Get-FleetStop; 'latched=' + [bool](`$fs -and `$fs['latched']) + ';close=' + (Close-FleetStopMessage -Id 'abcd1234')"
+    $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $o = "$(& $ps51 -NoProfile -ExecutionPolicy Bypass -Command $probe 2>$null)" } finally { $ErrorActionPreference = $prev }
+    if ($o -match 'latched=True' -and $o -match 'close=closed 1') { Add-Pass 'Windows PowerShell 5.1 reads an armed fleet-stop latch and closes its broadcast' }
+    else { Add-Fail 'Windows PowerShell 5.1 reads an armed fleet-stop latch and closes its broadcast' "got: $o" }
+}
+else { Write-Host '  SKIP  fleet-stop 5.1 case (no powershell.exe, or no lib\FleetStop.ps1 beside the hooks)' }
+
 # 5. Registration: the fused entry is the ONLY Stop entry, and the notice hook is registered.
 $cfg = Join-Path $HookRoot 'codai-hooks.json'
 if (Test-Path $cfg) {
