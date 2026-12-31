@@ -83,6 +83,12 @@ function AdvanceDev([string]$file, [string]$text) {
   git -C $repo fetch -q origin; git -C $repo checkout -q -B dev origin/dev
   Set-Content (Join-Path $repo $file) $text; git -C $repo add $file; git -C $repo commit -qm "other $file"; git -C $repo push -q origin dev 2>$null
 }
+# Move origin/dev by a tracker-mirror commit: only .agentq/state.json changes - the path gateCacheExclude names (case 9).
+function AdvanceDevMirror([string]$text) {
+  git -C $repo fetch -q origin; git -C $repo checkout -q -B dev origin/dev
+  New-Item -ItemType Directory -Force (Join-Path $repo '.agentq') | Out-Null
+  Set-Content (Join-Path $repo '.agentq\state.json') $text; git -C $repo add .agentq/state.json; git -C $repo commit -qm 'chore(track): mirror'; git -C $repo push -q origin dev 2>$null
+}
 function LandFrom([string]$dir, [string[]]$more) {
   Push-Location $dir
   try { $a = @('land', '-Onto', 'dev', '-TimeoutMin', '5') + $more; AQ @a } finally { Pop-Location }
@@ -427,6 +433,39 @@ try {
   $o = LandFrom $l12.path @('-Branch', 'p12', '-Gate', 'pnpm other:gate', '-Purpose', 'land p12')
   Check '8 another gate command on a new tree runs its own pre-gate' ($code -eq 0 -and @(Gates 'land pregate p12').Count -eq 1) $o
 
+  # 9. ADR 0019 D1 on the land's OWN green ledger (2026-12-31): main moves under the pre-gate. When it moved ONLY in a
+  #    gateCacheExclude path (the tracker mirror, every ~15 min in production), the verdict holds for the new tree -
+  #    round 2 (9a) and the in-queue gate (9c, one round) do not run the same gate again; any other path still re-gates
+  #    (9b). The fake gate parks a 'blocker' topic while FAKE_GATE_HOLD exists, so main moves while the gate runs.
+  #    The topics reuse l11's slot, as case 8 does: the 'all' fixture has no slot to spare.
+  function Land9([string]$branch, [string]$file, [scriptblock]$move) {
+    git -C $l11.path fetch -q origin; git -C $l11.path checkout -q -B $branch origin/dev 2>$null; git -C $l11.path reset -q --hard origin/dev
+    Commit $l11 $file $branch $branch
+    $env:FAKE_GATE_HOLD = Join-Path $tmp "hold-$branch"; [IO.File]::WriteAllText($env:FAKE_GATE_HOLD, '')
+    $sf = Join-Path $tmp "land-$branch.ps1"; $of = Join-Path $tmp "land-$branch.out"
+    [IO.File]::WriteAllText($sf, (@("Set-Location -LiteralPath '$($l11.path)'", "& pwsh -NoProfile -File '$Aq' land -Branch $branch -Onto dev -TimeoutMin 5 -Purpose 'land $branch' *>&1 | Out-File -Encoding utf8 '$of'", "exit `$LASTEXITCODE") -join "`n"))
+    $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $sf) -PassThru -WindowStyle Hidden; $script:bgProcs += $p
+    $parked = WaitGates "land pregate $branch" 90
+    if ($parked) { & $move }
+    Remove-Item -LiteralPath $env:FAKE_GATE_HOLD -ErrorAction SilentlyContinue; Remove-Item Env:FAKE_GATE_HOLD -ErrorAction SilentlyContinue
+    if (-not $p.WaitForExit(150000)) { try { $p.Kill() } catch {} }
+    git -C $repo fetch -q origin 2>$null
+    [pscustomobject]@{ parked = $parked; exit = $(if ($p.HasExited) { $p.ExitCode } else { -1 }); out = (Get-Content -LiteralPath $of -Raw -ErrorAction SilentlyContinue); ok = @(Ev 'land-pregate-ok' $branch) }
+  }
+  Cfg ",`"gateCacheExclude`":{`"$repoName`":[`".agentq/**`"]}"
+  $r9 = Land9 'blocker9a' 'p9a.txt' { AdvanceDevMirror 'mirror 9a' }
+  Check '9a fixture: the pre-gate parked and main moved under it by a mirror commit' $r9.parked $r9.out
+  Check '9a main moved ONLY in .agentq/** -> round 2 does not run the gate again, and the topic lands' ($r9.exit -eq 0 -and (Remote 'p9a.txt') -eq 'blocker9a' -and @(Gates 'land pregate blocker9a').Count -eq 1) ("exit=$($r9.exit) gates=$((Gates 'blocker9a') -join ' | ') || $($r9.out)")
+  Check '9a ... journaled: round 2 is a cached land-pregate-ok naming the green tree and the excluded path' ($r9.ok.Count -eq 2 -and $r9.ok[1].cached -and "$($r9.ok[1].of)" -eq "$($r9.ok[0].tree)" -and @($r9.ok[1].excludedOnly) -contains '.agentq/state.json') ($r9.ok | ConvertTo-Json -Compress)
+  Check '9a ... the queue did not gate either (the new tree went into the green ledger), and it is the tree that landed' (@(Gates '^land gate blocker9a').Count -eq 0 -and $r9.ok.Count -eq 2 -and @(Ev 'land-gate-skipped-green' | Where-Object { "$($_.tree)" -eq "$($r9.ok[1].tree)" }).Count -eq 1 -and (git -C $repo rev-parse 'origin/dev^{tree}') -eq "$($r9.ok[1].tree)") ((Gates 'blocker9a') -join ' | ')
+  $r9 = Land9 'blocker9b' 'p9b.txt' { AdvanceDev 'dev9b.txt' 'dev moved' }
+  Check '9b control: main moved in a path a suite may read -> round 2 runs the gate again, and it lands' ($r9.parked -and $r9.exit -eq 0 -and (Remote 'p9b.txt') -eq 'blocker9b' -and @(Gates 'land pregate blocker9b').Count -eq 2 -and -not @($r9.ok | Where-Object { $_.PSObject.Properties['excludedOnly'] }).Count) ("exit=$($r9.exit) gates=$((Gates 'blocker9b') -join ' | ') || $($r9.out)")
+  Cfg ",`"gateCacheExclude`":{`"$repoName`":[`".agentq/**`"]},`"landPregateRounds`":1"
+  $r9 = Land9 'blocker9c' 'p9c.txt' { AdvanceDevMirror 'mirror 9c' }
+  $eq9c = @(Ev 'land-gate-green-excluded-only' 'blocker9c')
+  Check '9c one pre-gate round, main moved ONLY in .agentq/** -> the in-queue gate keeps the pre-gate verdict, and it lands' ($r9.parked -and $r9.exit -eq 0 -and (Remote 'p9c.txt') -eq 'blocker9c' -and @(Gates 'blocker9c').Count -eq 1 -and @(Gates '^land gate blocker9c').Count -eq 0) ("exit=$($r9.exit) gates=$((Gates 'blocker9c') -join ' | ') || $($r9.out)")
+  Check '9c ... journaled: land-gate-green-excluded-only names the pre-gate tree and the excluded path' ($eq9c.Count -eq 1 -and $r9.ok.Count -eq 1 -and "$($eq9c[0].of)" -eq "$($r9.ok[0].tree)" -and @($eq9c[0].excludedOnly) -contains '.agentq/state.json') ($eq9c | ConvertTo-Json -Compress)
+  Cfg
   }
   if (InPart 'c') {
   # B1. a topic whose PRE-GATE failed is QUARANTINED (a per-repo negative ledger) and comes back as soon as
