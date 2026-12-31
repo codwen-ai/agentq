@@ -6,6 +6,18 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A prompt and a turn end no longer parse every message ever sent, and `prune` clears the message store's
+  per-session markers (2027-01-01).**
+  - `Get-FleetStopTextFallback` (`lib\FleetStop.ps1`) runs in both prompt hooks and in the Stop chain's fleet gate.
+    It read and parsed every `msgs\*.json` (872 files) before checking the age, and only a `STOP FLEET` broadcast
+    younger than 24 h can be its answer. It now tests the file time, then the text, and only then parses, with the
+    same result. Measured under Windows PowerShell 5.1 on that store: `Get-FleetStop` 465-501 ms -> 45-70 ms; per VS
+    Code prompt `user-prompt-resume.ps1` 1 386 -> 912 ms and `fleet-stop-notice.ps1` 1 180 -> 797 ms (p50).
+  - `agentq prune` has a `msgMarks` class: `msgs\.notice-*` (the inbox line's per-session rate limit) and
+    `msgs\.ack-*` (a fleet-stop gate's per-session ack) older than `msgMarksDays` (2). A session without a stable id
+    writes a new marker per process, and nothing removed them: 14 265 beside 872 messages on 2027-01-01. Messages
+    themselves are never touched. `prune` suite: fixtures and totals 23 -> 25.
+
 - **The resident hook servers no longer die with the client that started them, the AXIOM keeper replaces a daemon
   whose gate calls time out, and two Windows PowerShell 5.1 paths work again (2027-01-01).**
   - All three hook servers vanished on 2026-12-29/30 with nothing in their logs. They had been launched with

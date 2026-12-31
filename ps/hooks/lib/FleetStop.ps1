@@ -148,6 +148,10 @@ function Clear-FleetStopLatch {
 
 # The newest broadcast that carries the instruction text (for the notice body); the LATCH decides whether
 # a stop is in force, this only supplies the wording.
+# Cheapest test first. Both prompt hooks and the Stop chain's gate run this on every prompt and every turn end,
+# and the store keeps every message ever sent: parsing all of them cost ~0.45 s per call under Windows PowerShell
+# 5.1 with 872 files (2027-01-01), while only a broadcast younger than MaxAgeMin that names STOP FLEET can be the
+# answer. So the file time is checked before the file is read, and the text before it is parsed.
 function Get-FleetStopTextFallback {
   param([int]$MaxAgeMin = 1440)
   try {
@@ -155,16 +159,19 @@ function Get-FleetStopTextFallback {
     if (-not $dir -or -not [IO.Directory]::Exists($dir)) { return '' }
     $cut = (Get-Date).ToUniversalTime().AddMinutes(-1 * $MaxAgeMin)
     $best = ''; $bestAt = [DateTime]::MinValue
-    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+    foreach ($f in @(([IO.DirectoryInfo]::new($dir)).GetFiles('*.json'))) {
       if ($f.Name -like '.ack-*') { continue }
+      $atUtc = $f.LastWriteTimeUtc
+      if ($atUtc -lt $cut) { continue }
+      $raw = $null
+      try { $raw = [IO.File]::ReadAllText($f.FullName) } catch { continue }
+      if ($raw.IndexOf('STOP FLEET', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
       $j = $null
-      try { $j = ConvertFrom-FleetJson ([IO.File]::ReadAllText($f.FullName)) } catch { continue }
+      try { $j = ConvertFrom-FleetJson $raw } catch { continue }
       if (-not $j) { continue }
       if ("$($j['to'])" -ne 'any') { continue }
       $msg = "$($j['message'])"
       if ($msg -notmatch '\[STOP FLEET') { continue }
-      $atUtc = (Get-Item -LiteralPath $f.FullName).LastWriteTime.ToUniversalTime()
-      if ($atUtc -lt $cut) { continue }
       if ($atUtc -gt $bestAt) { $bestAt = $atUtc; $best = $msg }
     }
     return $best
