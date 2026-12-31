@@ -167,6 +167,13 @@ Effect on the land above: one gate run instead of three; zero after a green full
   - a pre-gate round 2 after a tracker-mirror move;
   - the in-queue gate after a passing pre-gate;
   - a retry of a land that failed outside the gate (a push race, a hook).
+  - **2026-12-31: for a NARROWED gate too.** Condition (b) keeps a narrowed pass out of the cache, so the cache alone
+    gave this only to full runs, and most topics are narrowed: their round 2 after a tracker-mirror commit, and their
+    in-queue gate after one, ran the whole selection again (measured: 62 suites, 979.9 s, twice in one land). The land
+    now applies the same exclusions to its own green ledger (`Test-GreenTreeExcludedOnly` in agentq-v2.ps1): a tree
+    whose only differences from the last green pre-gate tree of its branch are `gateCacheExclude` paths keeps that
+    verdict, journaled (`land-pregate-ok` with `of` + `excludedOnly`, `land-gate-green-excluded-only`). Nothing enters
+    the cache, and any other differing path gates as before. `land pregate` case 9 pins both sites and the control.
 - **The first gate of a topic is unchanged in kind**: narrowed by the selection, full when a harness file moved.
   D2 makes it faster, and D3 is the plan to make it short.
 - **A stale verdict is possible** only when something outside the repo changes the result within the TTL. The

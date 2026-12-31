@@ -6,6 +6,21 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A narrowed land gate no longer runs two or three times on the same content after a tracker-mirror commit
+  (2026-12-31).**
+  - `Test-GreenTree` keys on the exact tree, and the gate cache records only full runs (ADR 0019 condition b). So a
+    topic with a narrowed selection - most of them - ran its whole selection again in pre-gate round 2 whenever main
+    moved under round 1, and again in the queue when main moved after it. On agentq main moves every ~15 min by a
+    `.agentq/state.json` mirror commit that no suite reads. Measured on `perf/serial-suites-seconds`: 62 suites,
+    979.9 s in round 1, then the same 62 in round 2 because 5f7ab68b changed only that file.
+  - New `Test-GreenTreeExcludedOnly`: a tree whose only differences from the last green pre-gate tree of its branch
+    (`git diff --no-renames`) are paths of `gateCacheExclude.<repo>` keeps that verdict. Used by the pre-gate rounds
+    (the tree is then recorded green, so the queue finds it by exact tree) and by the in-queue gate of a single topic.
+    Journaled: `land-pregate-ok` with `of` and `excludedOnly`, and `land-gate-green-excluded-only`. Any other differing
+    path, no exclusion list for the repo, or `AGENTQ_GATE_NO_CACHE=1` gates exactly as before.
+  - `land pregate` case 9: main moves under a held pre-gate by a mirror commit (9a: round 2 does not gate again;
+    9c: with one round, the in-queue gate does not) and, as the control, by another path (9b: round 2 gates again).
+
 - **`install` carries the whole console-flash subsystem, and a tracked tool it never installs is a red suite
   (2026-12-29).**
   - Five tracked files - the catcher's record runner `console-flash-record.ps1`, and the three auxiliary tasks'
