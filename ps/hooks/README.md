@@ -232,28 +232,47 @@ transport errors (Copilot's own Try Again) kept their metadata. The chat's trans
 (`GitHub.copilot-chat\transcripts\<session>.jsonl`, flushed before every hook) still holds the whole
 lost turn, minus tool results.
 
-**Fix.** `user-prompt-recover.ps1`, a `UserPromptSubmit` hook registered first under
-`userPromptSubmitted` (`timeoutSec` 15). On any prompt it exits after one tail read when the previous
-turn ended normally; otherwise it takes the verdict of the chat store's last result (with metadata =
-intact = silent) and, for a lost turn, injects the turn rebuilt from the transcript: the request, every
-round's text and tool calls marked ok / FAILED / INTERRUPTED / NOT RUN, the subagents it launched
-(never their own steps), the output tail of the last terminal commands (from the chat store), the last
-reasoning, and what to do next. Up to 3 consecutive lost turns, mapped to their requests by completion
-time; bounded by `AGENTQ_RECOVER_MAX_CHARS` (24000), intro and instructions always kept. Replayed on
-the 10 real cut requests: every digest correct, 1.1-4.9 s under a 100 % CPU load.
+**Fix.** `user-prompt-recover.ps1`, run by `user-prompt-resume.ps1` - the `userPromptSubmitted` entry
+`codai-hooks.json` already registers - **in that same process**, on every prompt. A separate entry
+would cost one more `powershell.exe` start on every prompt of every chat (0.4-1.0 s measured here, up
+to 5 s under load) for a path that matters a few times a week; the fast path in-process is one 256 KB
+tail read. It also needs no change to the registration, which is hand-managed and protected. The
+resume hook answers ONCE: the rebuilt turn first, then this chat's plan and note.
+
+What the recovery does: it exits after one tail read when the previous turn ended normally; otherwise
+it takes the verdict of the chat store's last result (with metadata = intact = silent) and, for a lost
+turn, injects the turn rebuilt from the transcript: the request, every round's text and tool calls
+marked ok / FAILED / INTERRUPTED / NOT RUN, the subagents it launched (never their own steps), the
+output tail of the last terminal commands (from the chat store), the last reasoning, and what to do
+next. Up to 3 consecutive lost turns, mapped to their requests by completion time; bounded by
+`AGENTQ_RECOVER_MAX_CHARS` (24000), intro and instructions always kept. It gets what is left of the
+resume hook's 10 s timeout minus 1.5 s (`-BudgetMs`; skipped under 1 s) and stays silent when it runs
+out: a hook the editor kills answers nothing, the resume note included. Replayed on the 10 real cut
+requests: every digest correct, 0.8-2.0 s inside the script (plus a 0.4-1.0 s process start) on this
+loaded machine.
 
 **Found on the way.**
 
-1. Windows PowerShell spawned by Node - the way VS Code runs every hook - writes stdout in the OEM
+1. **A subagent's prompt fires `UserPromptSubmit` too**, under the PARENT chat's `session_id` and
+   `transcript_path` (Hooks.log, 12 subagent prompts of one chat), while the parent's own request has
+   no result yet - so after a lost turn the chat store still says "lost". The first version injected
+   the parent's lost turn into the subagent: replayed on the real launch of 06:12:23 with the previous
+   request marked lost, it handed 12 790 characters to a subagent. The prompt of a subagent is the
+   `prompt` argument of the tool call that started it, so a match in the transcript now means silence.
+2. Windows PowerShell spawned by Node - the way VS Code runs every hook - writes stdout in the OEM
    code page: a-breve came out as `a`, i-circumflex as byte 0x8C (U+FFFD after UTF-8 decoding), s- and
-   t-comma as `?`. The hook therefore answers in pure-ASCII JSON (`\uXXXX`), and drops lone surrogates
-   that a clip at N characters can leave (the model API rejects them). `user-prompt-resume.ps1` and
-   `fleet-stop-notice.ps1` still answer through the same raw path; not changed here.
-2. `lib\FleetStop.ps1` reads the latch with `ConvertFrom-Json -AsHashtable`, which 5.1 does not have:
+   t-comma as `?` - in every Romanian handoff note the resume hook injected, too. Its one answer is now
+   pure-ASCII JSON (`\uXXXX`), with lone surrogates (a clip at N characters can leave one; the model API
+   rejects them) dropped. `fleet-stop-notice.ps1` still answers through the raw path; not changed here.
+3. `lib\FleetStop.ps1` reads the latch with `ConvertFrom-Json -AsHashtable`, which 5.1 does not have:
    under VS Code's engine an armed latch reads as **not armed** (`Get-FleetStop` returns `$null`; pwsh 7
-   sees it). The recover hook reads the latch itself (unreadable = armed) and, while it is armed, keeps
-   the record but tells the agent not to resume. The module is not changed here.
+   sees it), so neither the fleet-stop notice nor the resume hook's fleet branch reaches a VS Code chat
+   from the latch alone. The recovery reads the latch itself (unreadable = armed) and, while it is armed,
+   keeps the record but tells the agent not to resume. The module is not changed here.
 
-Evidence: `recover hook` suite, 41 checks green under pwsh 7 and powershell.exe 5.1, spawned exactly
-as VS Code does, seven mutations caught (metadata verdict, subagent exclusion, chat-store gate on earlier
-turns, budget, surrogate filter, ASCII output, fleet-stop latch).
+Evidence: `recover hook` suite, 49 checks green under pwsh 7 and powershell.exe 5.1, spawned exactly
+as VS Code does, nine mutations caught (metadata verdict, subagent exclusion, chat-store gate on earlier
+turns, size budget, surrogate filter, ASCII output, fleet-stop latch, subagent prompt, time budget);
+`resume hook` suite, 8 new checks for the in-process recovery (any prompt, order before the note, intact
+turn, no time left, an ASCII answer with a Romanian note intact) and a mutation that drops the call,
+beside an unmodified control.

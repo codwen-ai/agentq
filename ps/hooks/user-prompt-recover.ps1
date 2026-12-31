@@ -24,6 +24,9 @@
       (workspaceStorage\<ws>\chatSessions\<session>.jsonl) keeps the terminal output of finished commands.
 
   What this hook does, on ANY prompt (not only "continue": the lost history matters whatever the user types):
+    0. A SUBAGENT's first prompt fires this event too, under the PARENT chat's session_id and transcript
+       (measured in Hooks.log, 2026-12-31). When the prompt is the `prompt` argument of a tool call the main
+       loop started, it is a subagent of a RUNNING turn -> silent, before anything is read but the tail.
     1. FAST PATH: the transcript tail. When the previous turn ended normally (its last assistant.message had
        no toolRequests and its turn_end follows), exit silently. This is the common case and costs one
        small tail read.
@@ -42,22 +45,46 @@
        commands, the last reasoning, and what to do next.
 
   Silent (exit 0, no output) in every other case and on every error: empty or malformed stdin, another
-  event, no transcript, an intact previous turn. A recovery hook that injects into an intact turn is worse
-  than none. Bounded to AGENTQ_RECOVER_MAX_CHARS characters (default 24000): additionalContext is re-sent
-  and billed with every later model call of the turn.
+  event, no transcript, an intact previous turn, a subagent's prompt, a run over -BudgetMs. A recovery hook
+  that injects into an intact turn is worse than none. Bounded to AGENTQ_RECOVER_MAX_CHARS characters
+  (default 24000): additionalContext is re-sent and billed with every later model call of the turn.
 
-  PowerShell 5.1 compatible (VS Code invokes hooks as powershell.exe): no ternary, no `??`. Source is
-  ASCII only. Registered in codai-hooks.json under `userPromptSubmitted` (the editor's alias for
-  UserPromptSubmit; see user-prompt-resume.ps1 for the alias table).
+  How it runs: user-prompt-resume.ps1 - the UserPromptSubmit hook codai-hooks.json already registers -
+  calls this script IN ITS OWN PROCESS on every prompt (`& user-prompt-recover.ps1 -Payload <stdin json>
+  -BudgetMs <ms left>`) and puts this answer first in the one answer it gives. That costs no second
+  powershell.exe per prompt (a process start is 0.4-5 s on this machine under load, paid on EVERY prompt,
+  where the fast path below is one tail read) and no change to the protected registration. Over -BudgetMs
+  this script stops and stays silent: the registered hook is killed at its timeout, and a killed hook loses
+  the resume note too. Run on its own (no parameters) it reads the payload from stdin, so registering it
+  as its own `userPromptSubmitted` entry also works - never both, or the turn is injected twice.
+
+  PowerShell 5.1 compatible (VS Code invokes hooks as powershell.exe): no ternary, no `??`, and no
+  [CmdletBinding()] (see README round 16). Source is ASCII only.
 #>
+param([string]$Payload = '', [int]$BudgetMs = 0)
 $ErrorActionPreference = 'SilentlyContinue'
 
 $hookSw = [Diagnostics.Stopwatch]::StartNew()
+# The caller's time budget (0 = none). Checked between phases and inside the long loops; once it trips, the
+# hook stops and says nothing - a recovery it could not finish is never guessed.
+$script:overBudget = $false
+function Test-OverBudget {
+  if ($BudgetMs -le 0) { return $false }
+  if ($hookSw.ElapsedMilliseconds -gt $BudgetMs) { $script:overBudget = $true }
+  return $script:overBudget
+}
+function Stop-IfOverBudget {
+  if (Test-OverBudget) { $script:stageKind = 'recover-timeout'; exit 0 }
+}
 $hookStartMs = $null
-try {
-  $age = [math]::Round(([DateTime]::Now - [Diagnostics.Process]::GetCurrentProcess().StartTime).TotalMilliseconds)
-  if ($age -ge 0 -and $age -lt 300000) { $hookStartMs = $age }
-} catch { }
+# The spawn tax, only when this script IS the process VS Code started: run in-process by the resume hook, the
+# process age is that hook's, and a number that is not this call's is left null rather than recorded.
+if (-not $Payload) {
+  try {
+    $age = [math]::Round(([DateTime]::Now - [Diagnostics.Process]::GetCurrentProcess().StartTime).TotalMilliseconds)
+    if ($age -ge 0 -and $age -lt 300000) { $hookStartMs = $age }
+  } catch { }
+}
 $script:stageSid = ''
 $script:stageKind = 'recover'
 # Same sibling file and format as user-prompt-resume.ps1 (stage-yyyyMMdd.jsonl, never cost-*.jsonl).
@@ -188,7 +215,10 @@ function Read-AllLinesShared([string]$path) {
     $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
     $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
     $list = New-Object System.Collections.Generic.List[string]
-    while ($null -ne ($l = $sr.ReadLine())) { if ($l) { $list.Add($l) } }
+    while ($null -ne ($l = $sr.ReadLine())) {
+      if ($l) { $list.Add($l) }
+      if (($list.Count -band 1023) -eq 1023 -and (Test-OverBudget)) { break }
+    }
     return ,$list.ToArray()
   } catch { return ,@() } finally { if ($sr) { $sr.Dispose() } elseif ($fs) { $fs.Dispose() } }
 }
@@ -199,11 +229,36 @@ function Get-EventType([string]$line) {
   return "$(Get-F $o 'type')"
 }
 
+# A prompt's comparison key: whitespace runs folded, trimmed, the first 200 characters.
+function Get-PromptKey([string]$s) {
+  if (-not $s) { return '' }
+  $t = ($s -replace '\s+', ' ').Trim()
+  if ($t.Length -gt 200) { $t = $t.Substring(0, 200) }
+  return $t
+}
+
+# $true when $key is the prompt of a SUBAGENT the main loop started: the `prompt` argument of a
+# tool.execution_start in $lines[$from..]. Measured 2026-12-31 in Hooks.log: a subagent's first prompt fires
+# UserPromptSubmit too, with the PARENT chat's session_id and transcript_path, while the parent's own request
+# has no result yet - so after a lost turn the chat store still says 'lost', and without this check the
+# parent's lost turn would be injected into every subagent of the resumed turn.
+function Test-SubagentPrompt([string[]]$lines, [int]$from, [string]$key) {
+  if (-not $key -or $key.Length -lt 20) { return $false }
+  for ($i = $lines.Count - 1; $i -ge $from; $i--) {
+    $l = $lines[$i]
+    if (-not $l.StartsWith('{"type":"tool.execution_start"') -or -not $l.Contains('"prompt":"')) { continue }
+    $o = ConvertFrom-JsonLine $l
+    $a = Get-PromptKey "$(Get-F (Get-F (Get-F $o 'data') 'arguments') 'prompt')"
+    $k = [Math]::Min($a.Length, $key.Length)
+    if ($k -ge 20 -and $a.Substring(0, $k) -eq $key.Substring(0, $k)) { return $true }
+  }
+  return $false
+}
+
 # FAST PATH. $true when the transcript tail proves the previous turn ENDED NORMALLY: walking back from the
 # end over the current prompt (a user.message with nothing after it), the last events are the main loop's
 # final assistant.message with an empty toolRequests and its turn_end.
-function Test-PreviousTurnEndedNormally([string]$transcript) {
-  $tail = Read-TailLines $transcript 262144
+function Test-PreviousTurnEndedNormally([string[]]$tail) {
   if ($tail.Count -eq 0) { return $false }
   $i = $tail.Count - 1
   if ((Get-EventType $tail[$i]) -eq 'user.message') { $i-- }
@@ -232,10 +287,13 @@ function Read-ChatStore([string]$chatStore) {
   $doneRx = [regex]'"completedAt":(\d{10,})'
   $term = @{}
   $fs = $null; $sr = $null
+  $lineNo = 0
   try {
     $fs = [IO.File]::Open($chatStore, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
     $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
     while ($null -ne ($l = $sr.ReadLine())) {
+      $lineNo++
+      if (($lineNo -band 15) -eq 0 -and (Test-OverBudget)) { break }
       if ($l.StartsWith('{"kind":1,"k":["requests",')) {
         $m = $opRx.Match($l)
         if ($m.Success) {
@@ -337,6 +395,7 @@ function Get-MainMessages([string[]]$lines) {
   $promptRx = [regex]'"prompt":"((?:[^"\\]|\\.){1,120})'
   $contentRx = [regex]'^\{"type":"user\.message","data":\{"content":"((?:[^"\\]|\\.){0,120})'
   for ($i = 0; $i -lt $lines.Count; $i++) {
+    if (($i -band 1023) -eq 1023 -and (Test-OverBudget)) { break }
     $l = $lines[$i]
     if ($l.StartsWith('{"type":"tool.execution_start"')) {
       $m = $promptRx.Match($l)
@@ -387,6 +446,7 @@ function Read-Segment([string[]]$lines, [int]$from, [int]$to) {
   $idRx = [regex]'^\{"type":"tool\.execution_(?:start|complete)","data":\{"toolCallId":"([^"]+)"'
   $okRx = [regex]'"success":(true|false)'
   for ($i = $from; $i -le $to; $i++) {
+    if ((($i - $from) -band 255) -eq 255 -and (Test-OverBudget)) { break }
     $l = $lines[$i]
     $tm = $typeRx.Match($l)
     if (-not $tm.Success) { continue }
@@ -570,15 +630,20 @@ function Test-FleetStopArmed {
 }
 
 try {
-  $raw = ''
-  try {
-    $in = [Console]::OpenStandardInput()
-    $ms = New-Object System.IO.MemoryStream
-    $buf = New-Object byte[] 4096
-    while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) { $ms.Write($buf, 0, $n) }
-    $raw = [Text.Encoding]::UTF8.GetString($ms.ToArray())
-    if ($raw.Length -gt 0 -and $raw[0] -eq [char]0xFEFF) { $raw = $raw.Substring(1) }
-  } catch { $raw = '' }
+  # The payload: the caller's copy when run in-process by user-prompt-resume.ps1 (stdin is already read
+  # there), else stdin as raw UTF-8 bytes (Windows PowerShell decodes a redirected [Console]::In with the
+  # console code page).
+  $raw = $Payload
+  if (-not $raw) {
+    try {
+      $in = [Console]::OpenStandardInput()
+      $ms = New-Object System.IO.MemoryStream
+      $buf = New-Object byte[] 4096
+      while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) { $ms.Write($buf, 0, $n) }
+      $raw = [Text.Encoding]::UTF8.GetString($ms.ToArray())
+    } catch { $raw = '' }
+  }
+  if ($raw.Length -gt 0 -and $raw[0] -eq [char]0xFEFF) { $raw = $raw.Substring(1) }
   if (-not $raw) { exit 0 }
 
   $p = ConvertFrom-JsonLine $raw
@@ -589,8 +654,12 @@ try {
   $script:stageSid = $sid
   $transcript = "$(Get-F $p 'transcript_path')"
   if (-not $sid -or -not $transcript -or -not [IO.File]::Exists($transcript)) { exit 0 }
+  $promptKey = Get-PromptKey "$(Get-F $p 'prompt')"
 
-  if (Test-PreviousTurnEndedNormally $transcript) { exit 0 }
+  $tail = Read-TailLines $transcript 262144
+  if (Test-SubagentPrompt $tail 0 $promptKey) { $script:stageKind = 'recover-subagent'; exit 0 }
+  if (Test-PreviousTurnEndedNormally $tail) { exit 0 }
+  Stop-IfOverBudget
 
   # transcripts\<sid>.jsonl -> <workspaceStorage entry>\chatSessions\<sid>.jsonl
   $chatStore = ''
@@ -599,19 +668,24 @@ try {
     if ($wsDir) { $chatStore = Join-Path $wsDir ("chatSessions\{0}.jsonl" -f $sid) }
   } catch { $chatStore = '' }
   $store = Read-ChatStore $chatStore
+  Stop-IfOverBudget
   $prevVerdict = ''
   if ($store.Last) { $prevVerdict = $store.Last.Verdict }
   if ($prevVerdict -eq 'intact') { $script:stageKind = 'recover-intact'; exit 0 }
 
   $lines = Read-AllLinesShared $transcript
+  Stop-IfOverBudget
   if ($lines.Count -eq 0) { exit 0 }
   $mains = Get-MainMessages $lines
+  Stop-IfOverBudget
   if ($mains.Count -eq 0) { exit 0 }
 
   # Copilot logs the CURRENT prompt before it runs this hook, so a last main user.message with nothing
   # after it is the current request and the lost turn ends right before it. When the flush missed the
   # current prompt, the last main user.message itself opens the lost turn.
   $lastMain = $mains[$mains.Count - 1]
+  # Beyond the tail: a subagent prompt whose launch is further back than the fast path read.
+  if (Test-SubagentPrompt $lines ($lastMain.Index + 1) $promptKey) { $script:stageKind = 'recover-subagent'; exit 0 }
   $boundaryTs = ''
   if ($lastMain.Index -ge $lines.Count - 1) { $boundary = $lastMain.Index; $boundaryTs = $lastMain.Ts; $k = $mains.Count - 2 }
   else { $boundary = $lines.Count; $boundaryTs = [DateTimeOffset]::UtcNow.ToString('o'); $k = $mains.Count - 1 }
@@ -624,6 +698,7 @@ try {
   while ($k -ge 0 -and $segments.Count -lt 3) {
     $m = $mains[$k]
     $seg = Read-Segment $lines ($m.Index + 1) ($boundary - 1)
+    Stop-IfOverBudget
     if ($segments.Count -eq 0) {
       if ($prevVerdict -eq 'lost') { $lost = $true } else { $lost = $seg.Cut }
     } else {

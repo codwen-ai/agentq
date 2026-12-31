@@ -66,6 +66,15 @@
 
   PowerShell 5.1 compatible (VS Code invokes hooks as powershell.exe): no ternary, no `??`, no
   `-Parallel`. Source is ASCII only (diacritics are folded by CODE POINT), so no BOM is needed.
+
+  2026-12-31 (owner report): this entry also delivers CRASH RECOVERY, on ANY prompt. When the VS Code
+  extension host dies mid-turn, the chat keeps none of that turn's tool calls, and the next prompt starts
+  the work over; user-prompt-recover.ps1 rebuilds that lost turn from the chat's transcript. It runs IN
+  THIS PROCESS (Complete-Hook below): this entry is already registered, so the recovery costs no second
+  powershell.exe per prompt and no change to the hand-managed registration. Its text goes FIRST in the
+  one answer this hook gives, then this chat's plan and note. The answer is pure-ASCII JSON: Windows
+  PowerShell writes stdout in the console's OEM code page, which turned the s-comma and t-comma of every
+  Romanian note into '?' (measured 2026-12-31).
 #>
 $ErrorActionPreference = 'SilentlyContinue'
 
@@ -246,6 +255,59 @@ function Format-PlanDigest($plan) {
   return $digest
 }
 
+# --- the ONE answer of this hook (see the 2026-12-31 note in the header) ---
+$script:rawPayload = ''
+# This entry's registered timeoutSec (codai-hooks.json: 10). The editor kills a hook at its timeout and then
+# takes NOTHING from it, so the recovery gets what is left minus a margin for the answer, and none below 1 s.
+$script:hookTimeoutMs = 10000
+if ($env:AGENTQ_RESUME_HOOK_TIMEOUT_MS -match '^\d+$') { $script:hookTimeoutMs = [int]$env:AGENTQ_RESUME_HOOK_TIMEOUT_MS }
+
+function ConvertTo-AsciiJson([string]$json) {
+  return [regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+}
+
+# The previous turn of this chat rebuilt by user-prompt-recover.ps1 when VS Code lost it, else ''. Run with
+# `&`: its `exit` ends only that script, and its functions stay in its own scope.
+function Get-RecoveredTurn {
+  if (-not $script:rawPayload -or -not $PSScriptRoot) { return '' }
+  $rec = Join-Path $PSScriptRoot 'user-prompt-recover.ps1'
+  if (-not [IO.File]::Exists($rec)) { return '' }
+  $age = 0
+  try { $age = [int]([DateTime]::Now - [Diagnostics.Process]::GetCurrentProcess().StartTime).TotalMilliseconds } catch { $age = 0 }
+  $budget = $script:hookTimeoutMs - $age - 1500
+  if ($budget -lt 1000) { return '' }
+  $out = @()
+  try { $out = @(& $rec -Payload $script:rawPayload -BudgetMs $budget) } catch { return '' }
+  foreach ($o in $out) {
+    $s = "$o"
+    if (-not $s.StartsWith('{')) { continue }
+    try {
+      $c = "$(($s | ConvertFrom-Json).hookSpecificOutput.additionalContext)"
+      if ($c) { return $c }
+    } catch { }
+  }
+  return ''
+}
+
+# Answer and end: the recovered turn first, then $own (this chat's plan and note); nothing at all when both are
+# empty. A clip can split a surrogate pair, which the model API rejects, so a lone half is dropped.
+function Complete-Hook([string]$own) {
+  # Re-entered only from the catch below after a failure in here: end without a second attempt.
+  if ($script:completing) { exit 0 }
+  $script:completing = $true
+  $parts = New-Object System.Collections.ArrayList
+  $recovered = Get-RecoveredTurn
+  if ($recovered) { [void]$parts.Add($recovered) }
+  if ($own) { [void]$parts.Add($own) }
+  if ($parts.Count -gt 0) {
+    $ctx = [regex]::Replace(($parts -join "`n`n"), '[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]', '')
+    $json = @{ hookSpecificOutput = @{ hookEventName = 'UserPromptSubmit'; additionalContext = $ctx } } | ConvertTo-Json -Compress -Depth 5
+    [Console]::Out.Write((ConvertTo-AsciiJson $json))
+    [Console]::Out.Flush()
+  }
+  exit 0
+}
+
 try {
   # Read stdin as raw UTF-8 BYTES, not via [Console]::In. Windows PowerShell 5.1 (which VS Code
   # invokes as `powershell.exe`) decodes a REDIRECTED stdin with the console code page, so a UTF-8
@@ -294,17 +356,19 @@ try {
   } catch { }
 
   # --- the submitted prompt ---
+  # Kept for the crash recovery Complete-Hook runs on EVERY prompt from here on, a resume word or not.
+  $script:rawPayload = $raw
   $prompt = ''
   foreach ($k in 'prompt', 'userPrompt', 'user_prompt', 'message', 'text') {
     if ($p.PSObject.Properties.Name -contains $k -and $p.$k) { $prompt = "$($p.$k)"; break }
   }
-  if (-not $prompt) { exit 0 }
+  if (-not $prompt) { Complete-Hook '' }
 
   # Whole-prompt match, not a substring: collapse whitespace runs, then require EQUALITY with one of
   # the resume words. "please continue" therefore does NOT match; "Continua" folds to "continua" and does.
   $norm = ((ConvertTo-Folded $prompt) -replace '\s+', ' ').Trim()
   $resumeWords = @('continua', 'continue', 'try again', 'gata', 'da', 'go', 'done')
-  if ($resumeWords -notcontains $norm) { exit 0 }
+  if ($resumeWords -notcontains $norm) { Complete-Hook '' }
 
   # --- which workspace ---
   $cwd = ''
@@ -314,8 +378,8 @@ try {
   if (-not $cwd) { $cwd = $PWD.Path }
 
   $handoffDir = Resolve-HandoffDir $cwd
-  if (-not $handoffDir) { exit 0 }
-  if (-not [IO.Directory]::Exists($handoffDir)) { exit 0 }
+  if (-not $handoffDir) { Complete-Hook '' }
+  if (-not [IO.Directory]::Exists($handoffDir)) { Complete-Hook '' }
 
   # Ownership is the CHAT from here on (2026-12-17, owner report). The payload's session_id IS the
   # VS Code chat id: capture-handoff.ps1 names its per-chat auto-handoff after the same value, and
@@ -369,14 +433,11 @@ try {
     }
   }
 
-  if (-not $planSection -and -not $noteSection) { exit 0 }
-  $ctx = $planSection + $noteSection
-
-  @{ hookSpecificOutput = @{ hookEventName = 'UserPromptSubmit'; additionalContext = $ctx } } |
-    ConvertTo-Json -Compress -Depth 5
-  exit 0
+  if (-not $planSection -and -not $noteSection) { Complete-Hook '' }
+  Complete-Hook ($planSection + $noteSection)
 } catch {
-  exit 0
+  # A failure in this chat's own part still answers with the recovered turn when there is one.
+  Complete-Hook ''
 } finally {
   Write-HookStageCost -Kind 'prompt'
 }

@@ -19,6 +19,12 @@
 # Non-vacuous by construction: TWO deliberate MUTATIONS run the hook from a temp copy -- (1) drop the
 # chat filter on plans, (2) drop the chat filter on notes -- and in both the sibling sentinel MUST
 # reappear, i.e. the ownership assertions above are exactly what turns red when the check is removed.
+#
+# 2026-12-31: the hook also runs user-prompt-recover.ps1 in-process, on ANY prompt. The crash-recovery
+# cases give MY chat a turn VS Code lost (transcript + chat store under the throwaway workspaceStorage) and
+# pin: the rebuilt turn is answered for any prompt and goes BEFORE this chat's note; an intact turn adds
+# nothing; no time left before the hook timeout skips it; the answer is pure ASCII with a Romanian note
+# intact. MUTATION 3 drops the call (run beside an unmodified recover script, with an unmodified control).
 # Exit 1 on any failure.
 param([string]$Hook)
 $fail = 0
@@ -76,8 +82,10 @@ function Invoke-HookFile([string]$hookPath, [string]$stdin) {
   [pscustomobject]@{ Out = $o; Rc = $pr.ExitCode }
 }
 function Invoke-Hook([string]$stdin) { Invoke-HookFile $Hook $stdin }
-function Payload([string]$prompt, [string]$sid = $MY) {
-  @{ hook_event_name = 'UserPromptSubmit'; session_id = $sid; cwd = $ws; prompt = $prompt } | ConvertTo-Json -Compress -Depth 5
+function Payload([string]$prompt, [string]$sid = $MY, [string]$transcript = '') {
+  $o = @{ hook_event_name = 'UserPromptSubmit'; session_id = $sid; cwd = $ws; prompt = $prompt }
+  if ($transcript) { $o.transcript_path = $transcript }
+  $o | ConvertTo-Json -Compress -Depth 5
 }
 function Silent([string]$name, [pscustomobject]$r) {
   Ok (($r.Rc -eq 0) -and (-not ("$($r.Out)".Trim()))) $name "rc=$($r.Rc) out=$("$($r.Out)".Trim())"
@@ -111,6 +119,28 @@ function Invoke-MutatedHook([string]$from, [string]$to) {
   $r = Invoke-HookFile $file (Payload 'continue')
   Remove-Item $file -Force -ErrorAction SilentlyContinue
   return $r
+}
+# The same for the crash-recovery cases: the mutated hook runs from a temp directory that also holds an
+# unmodified user-prompt-recover.ps1, which it calls from its own directory. An empty $from runs both
+# unmodified (the control that proves the harness itself reaches the recovery).
+function Invoke-MutatedPair([string]$from, [string]$to, [string]$stdin) {
+  $src = [IO.File]::ReadAllText($Hook)
+  $mut = $src
+  if ($from) {
+    $hits = ([regex]::Matches($src, [regex]::Escape($from))).Count
+    if ($hits -ne 1) { Ok $false 'mutation anchor is unique' "found $hits occurrence(s) of [$from]"; return $null }
+    $mut = $src.Replace($from, $to)
+  }
+  $dir = Join-Path $env:TEMP ("upr-pair-{0}" -f [guid]::NewGuid().ToString('N'))
+  $null = New-Item -ItemType Directory -Force -Path $dir
+  [IO.File]::WriteAllText((Join-Path $dir 'user-prompt-resume.ps1'), $mut, [Text.UTF8Encoding]::new($false))
+  Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $Hook) 'user-prompt-recover.ps1') -Destination $dir
+  $r = Invoke-HookFile (Join-Path $dir 'user-prompt-resume.ps1') $stdin
+  Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+  return $r
+}
+function Get-Context($r) {
+  try { return "$((("$($r.Out)") | ConvertFrom-Json).hookSpecificOutput.additionalContext)" } catch { return '' }
 }
 
 try {
@@ -216,12 +246,78 @@ try {
   Silent 'empty stdin is silent' (Invoke-Hook '')
   # extra: a well-formed payload with no prompt field at all is silent, never a crash
   Silent 'a payload with no prompt field is silent' (Invoke-Hook '{"hook_event_name":"UserPromptSubmit","cwd":"x"}')
+
+  # --- crash recovery (2026-12-31): user-prompt-recover.ps1 runs IN this hook, on ANY prompt ---
+  # A minimal turn of MY chat that VS Code lost: the chat store closed its request as Canceled with no
+  # metadata (the crash signature), and the transcript stops inside its read_file call.
+  $tDir = Join-Path $wsEntry 'GitHub.copilot-chat\transcripts'
+  $cDir = Join-Path $wsEntry 'chatSessions'
+  $null = New-Item -ItemType Directory -Force -Path $tDir, $cDir
+  $tPath = Join-Path $tDir "$MY.jsonl"
+  $cPath = Join-Path $cDir "$MY.jsonl"
+  function Ev([string]$type, $data, [string]$ts) {
+    [ordered]@{ type = $type; data = $data; id = [guid]::NewGuid().ToString(); timestamp = $ts; parentId = $null } | ConvertTo-Json -Compress -Depth 10
+  }
+  function Write-Chat([string]$prompt, [bool]$intact) {
+    $call = [ordered]@{ toolCallId = 'call_r1'; name = 'read_file'; arguments = '{"filePath":"parser.ts"}'; type = 'function' }
+    $t = @(
+      (Ev 'session.start' ([ordered]@{ sessionId = $MY; version = 1; producer = 'copilot-agent'; startTime = '2026-12-31T04:00:00.000Z' }) '2026-12-31T04:00:00.000Z'),
+      (Ev 'user.message' ([ordered]@{ content = 'LOST-REQUEST-SENTINEL fix the parser'; attachments = @() }) '2026-12-31T04:00:01.000Z'),
+      (Ev 'assistant.turn_start' ([ordered]@{ turnId = '0' }) '2026-12-31T04:00:02.000Z'),
+      (Ev 'assistant.message' ([ordered]@{ messageId = 'm1'; content = 'LOST-ROUND-SENTINEL reading the parser'; toolRequests = @($call) }) '2026-12-31T04:00:03.000Z'),
+      (Ev 'assistant.turn_end' ([ordered]@{ turnId = '0' }) '2026-12-31T04:00:03.000Z'),
+      (Ev 'assistant.turn_start' ([ordered]@{ turnId = '0' }) '2026-12-31T04:00:03.100Z'),
+      (Ev 'tool.execution_start' ([ordered]@{ toolCallId = 'call_r1'; toolName = 'read_file'; arguments = [ordered]@{ filePath = 'parser.ts' } }) '2026-12-31T04:00:03.200Z'),
+      (Ev 'user.message' ([ordered]@{ content = $prompt; attachments = @() }) '2026-12-31T04:05:00.000Z')
+    )
+    $result = '{"kind":1,"k":["requests",0,"result"],"v":{"errorDetails":{"message":"Canceled"}}}'
+    if ($intact) { $result = '{"kind":1,"k":["requests",0,"result"],"v":{"timings":{"totalElapsed":5000},"metadata":{"toolCallRounds":[]}}}' }
+    $c = @(
+      ('{"kind":0,"v":{"version":3,"sessionId":"' + $MY + '","requests":[]}}'),
+      '{"kind":2,"k":["requests"],"v":[{"requestId":"request_0","timestamp":1798689601000,"message":{"text":"LOST-REQUEST-SENTINEL fix the parser"}}]}',
+      $result,
+      '{"kind":1,"k":["requests",0,"modelState"],"v":{"value":3,"completedAt":1798689610000}}'
+    )
+    [IO.File]::WriteAllText($tPath, (($t -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($cPath, (($c -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+  }
+
+  Write-Chat 'add a disk metric' $false
+  $lost = Invoke-Hook (Payload 'add a disk metric' $MY $tPath)
+  Injects 'a lost turn is rebuilt on ANY prompt, through this hook' $lost 'LOST-ROUND-SENTINEL' 'MY-AUTO-SENTINEL'
+  Ok ((Get-Context $lost).StartsWith('[Recovered turn]')) 'the rebuilt turn is the answer' (Get-Context $lost)
+
+  Write-Chat 'continue' $false
+  $both = Get-Context (Invoke-Hook (Payload 'continue' $MY $tPath))
+  Ok ($both.StartsWith('[Recovered turn]') -and $both.Contains('MY-AUTO-SENTINEL') -and $both.IndexOf('LOST-ROUND-SENTINEL') -lt $both.IndexOf('MY-AUTO-SENTINEL')) 'on a resume word the rebuilt turn comes first, then this chat note' $both
+
+  Write-Chat 'add a disk metric' $true
+  Silent 'a previous turn that kept its metadata adds nothing' (Invoke-Hook (Payload 'add a disk metric' $MY $tPath))
+
+  Write-Chat 'add a disk metric' $false
+  $env:AGENTQ_RESUME_HOOK_TIMEOUT_MS = '1'
+  Silent 'with no time left before the hook timeout the recovery is skipped, never half done' (Invoke-Hook (Payload 'add a disk metric' $MY $tPath))
+  Remove-Item Env:AGENTQ_RESUME_HOOK_TIMEOUT_MS -ErrorAction SilentlyContinue
+
+  # MUTATION 3: without the call the lost turn is gone again; the unmodified pair is the control.
+  $ctl = Invoke-MutatedPair '' '' (Payload 'add a disk metric' $MY $tPath)
+  if ($ctl) { Injects 'CONTROL: the pair harness reaches the recovery' $ctl 'LOST-ROUND-SENTINEL' }
+  $mut3 = Invoke-MutatedPair '$recovered = Get-RecoveredTurn' '$recovered = ''''' (Payload 'add a disk metric' $MY $tPath)
+  if ($mut3) { Silent 'MUTATION 3 (no recovery call) loses the rebuilt turn' $mut3 }
+
+  # The answer is pure ASCII (\u escapes): Windows PowerShell writes stdout in the console's OEM code page,
+  # which turned the s-comma and t-comma of a Romanian note into '?'. Built by CODE POINT: this file is ASCII.
+  $roNote = 'NOTA-RO: ' + [char]0x0219 + 'i ' + [char]0x021B + 'esut ' + [char]0x0103 + [char]0x00EE + [char]0x00E2
+  WriteNote '2026-12-17-auto-handoff-aaaa1111.md' "# MY AUTO`n$roNote" 10
+  $roOut = Invoke-Hook (Payload 'continue')
+  Ok (("$($roOut.Out)" -notmatch '[^\x00-\x7F]') -and (Get-Context $roOut).Contains($roNote)) 'the answer is ASCII and a Romanian note arrives intact' "$($roOut.Out)"
 }
 finally {
   if ($null -eq $oldAppData) { Remove-Item Env:APPDATA -ErrorAction SilentlyContinue } else { $env:APPDATA = $oldAppData }
   if ($null -eq $oldAqHome) { Remove-Item Env:AGENTQ_HOME -ErrorAction SilentlyContinue } else { $env:AGENTQ_HOME = $oldAqHome }
   if ($null -eq $oldStopDir) { Remove-Item Env:CODAI_STOP_STATE_DIR -ErrorAction SilentlyContinue } else { $env:CODAI_STOP_STATE_DIR = $oldStopDir }
   if ($null -eq $oldNoCost) { Remove-Item Env:AGENTQ_NO_HOOK_COST -ErrorAction SilentlyContinue } else { $env:AGENTQ_NO_HOOK_COST = $oldNoCost }
+  Remove-Item Env:AGENTQ_RESUME_HOOK_TIMEOUT_MS -ErrorAction SilentlyContinue
   Remove-Item $store -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item $ws -Recurse -Force -ErrorAction SilentlyContinue
 }

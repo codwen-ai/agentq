@@ -11,10 +11,10 @@
 # GitHub.copilot-chat\transcripts\<sid>.jsonl (the Copilot extension) and chatSessions\<sid>.jsonl (VS Code).
 # Hermetic: everything lives under one throwaway %TEMP% directory, AGENTQ_HOME included.
 #
-# Non-vacuous by construction: seven MUTATIONS run the hook from a temp copy with one check removed - the
+# Non-vacuous by construction: nine MUTATIONS run the hook from a temp copy with one check removed - the
 # metadata verdict, the subagent exclusion, the chat-store gate on earlier turns, the size budget, the lone
-# surrogate filter, the ASCII output, the fleet-stop latch - and each must turn the assertion that depends
-# on it red.
+# surrogate filter, the ASCII output, the fleet-stop latch, the subagent-prompt check, the time budget - and
+# each must turn the assertion that depends on it red.
 # Exit 1 on any failure.
 param([string]$Hook)
 $fail = 0
@@ -128,14 +128,14 @@ function Invoke-HookFile([string]$hookPath, [string]$stdin) {
 function Invoke-Hook([string]$stdin) { Invoke-HookFile $Hook $stdin }
 # The mutation harness: run the hook from a temp copy with ONE exact replacement. Fail-closed: a missing
 # or non-unique anchor is a test failure, not a skip.
-function Invoke-MutatedHook([string]$from, [string]$to, [string]$stdin) {
+function Invoke-MutatedHook([string]$from, [string]$to, [string]$stdin, [string]$extra = '') {
   $src = [IO.File]::ReadAllText($Hook)
   $hits = ([regex]::Matches($src, [regex]::Escape($from))).Count
   if ($hits -ne 1) { Ok $false 'mutation anchor is unique' "found $hits occurrence(s) of [$from]"; return $null }
   $mut = $src.Replace($from, $to)
   $file = Join-Path $root ("mut-{0}.ps1" -f [guid]::NewGuid().ToString('N'))
   [IO.File]::WriteAllText($file, $mut, $utf8)
-  $r = Invoke-HookFile $file $stdin
+  $r = Invoke-HookFile ("$file $extra").Trim() $stdin
   Remove-Item $file -Force -ErrorAction SilentlyContinue
   return $r
 }
@@ -366,6 +366,37 @@ try {
   Ok ($m7.Contains($outro)) 'MUTATION 7 (no fleet-stop check) tells the agent to continue during a fleet stop' ''
   Remove-Item -LiteralPath $latch -Force -ErrorAction SilentlyContinue
 
+  # ================= K: a SUBAGENT's prompt in the turn that resumed a lost one ==========================
+  # Measured 2026-12-31: a subagent's first prompt fires UserPromptSubmit under the PARENT chat's id and
+  # transcript while the parent's own request has no result yet, so the chat store still says the turn before
+  # it was lost. Injecting there would hand the parent's lost turn to the subagent: silent.
+  $subPrompt = 'SUBAGENT-K-SENTINEL fix the failing parser test and report back to the parent'
+  $subCall = NewCall 'call_k2' 'runSubagent' ([ordered]@{ agentName = 'Fixer'; description = 'fix'; prompt = $subPrompt })
+  $sidK = New-Sid
+  $linesK = @(
+    EvSession $sidK 0
+    EvUser 'TURN-K-REQUEST' 1
+    EvStart 2
+    Round 3 'TURN-K-SAID-SENTINEL reading' @(NewCall 'call_k1' 'read_file' ([ordered]@{ filePath = 'E:\x\k.ts' })) @('cut')
+    EvUser 'Try Again' 30
+    EvStart 30.1
+    EvSay 'RESUMED-K dispatching the fixer' @($subCall) 31
+    EvEnd 31
+    EvStart 31.1
+    EvRun 'call_k2' 'runSubagent' $subCall.args 31.2
+    EvUser $subPrompt 31.3
+  )
+  $storeK = @(StoreHead $sidK; StoreRequest 0 'TURN-K-REQUEST' 1; StoreLost 0; StoreDone 0 3 20; StoreRequest 1 'Try Again' 30)
+  Write-Case $sidK $linesK $storeK
+  Silent 'a subagent prompt in the resumed turn is silent (parent id, chat store still says lost)' (Invoke-Hook (Payload $sidK $subPrompt))
+  Write-Case $sidK ([string[]]$linesK[0..($linesK.Count - 2)]) $storeK
+  Silent 'a subagent prompt whose own user.message is not flushed yet is silent too' (Invoke-Hook (Payload $sidK $subPrompt))
+  Write-Case $sidK $linesK $storeK
+
+  # ================= L: the caller's time budget (the resume hook passes what is left of its timeout) =====
+  Silent 'over its -BudgetMs the hook stops and says nothing' (Invoke-HookFile "$Hook -BudgetMs 1" (Payload $sidA))
+  Has 'within its -BudgetMs it answers as usual' (Get-Ctx (Invoke-HookFile "$Hook -BudgetMs 120000" (Payload $sidA))) @($intro1, 'R1-SAID-SENTINEL', $outro)
+
   # ================= silent on every malformed or foreign input ==========================================
   Silent 'empty stdin is silent' (Invoke-Hook '')
   Silent 'malformed JSON on stdin is silent' (Invoke-Hook '{ this is not json')
@@ -379,6 +410,8 @@ try {
   foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $aqHome 'hooks') -Filter 'stage-*.jsonl' -ErrorAction SilentlyContinue)) { foreach ($l in [IO.File]::ReadAllLines($f.FullName)) { [void]$stage.Add($l) } }
   Ok (@($stage | Where-Object { $_.Contains('"kind":"recover-inject"') -and $_.Contains($sidA) }).Count -ge 1) 'an injection is recorded as recover-inject' ''
   Ok (@($stage | Where-Object { $_.Contains('"kind":"recover-intact"') -and $_.Contains($sidB) }).Count -ge 1) 'an intact verdict is recorded as recover-intact' ''
+  Ok (@($stage | Where-Object { $_.Contains('"kind":"recover-subagent"') -and $_.Contains($sidK) }).Count -ge 1) 'a subagent prompt is recorded as recover-subagent' ''
+  Ok (@($stage | Where-Object { $_.Contains('"kind":"recover-timeout"') -and $_.Contains($sidA) }).Count -ge 1) 'a run over its budget is recorded as recover-timeout' ''
 
   # ================= MUTATIONS: each removed check must turn its assertion red ============================
   $m1 = Get-Ctx (Invoke-MutatedHook "if (`$l.Contains('`"metadata`":')) { `$e.Verdict = 'intact' }" "if (`$false) { `$e.Verdict = 'intact' }" (Payload $sidB))
@@ -396,6 +429,10 @@ try {
   $r6 = Invoke-MutatedHook 'ConvertTo-AsciiJson (@{ hookSpecificOutput' '(@{ hookSpecificOutput' (Payload $sidA)
   $m6 = Get-Ctx $r6
   Ok (("$($r6.Out)" -match '[^\x00-\x7F]') -or -not $m6.Contains($ro)) 'MUTATION 6 (raw stdout) is no longer ASCII-safe' ''
+  $m8 = Get-Ctx (Invoke-MutatedHook 'if ($k -ge 20 -and $a.Substring(0, $k) -eq $key.Substring(0, $k)) { return $true }' 'if ($false) { return $true }' (Payload $sidK $subPrompt))
+  Ok ($m8.Contains('[Recovered turn]')) 'MUTATION 8 (no subagent check) hands the parent turn to the subagent' ''
+  $m9 = Get-Ctx (Invoke-MutatedHook '  return $script:overBudget' '  return $false' (Payload $sidA) '-BudgetMs 1')
+  Ok ($m9.Contains('R1-SAID-SENTINEL')) 'MUTATION 9 (no budget check) still answers past its -BudgetMs' ''
 }
 finally {
   if ($null -eq $oldAqHome) { Remove-Item Env:AGENTQ_HOME -ErrorAction SilentlyContinue } else { $env:AGENTQ_HOME = $oldAqHome }
