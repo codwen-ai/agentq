@@ -302,6 +302,76 @@ exit 0
     $undN = @($undeclared).Count
     Check 'every gate suite is DECLARED in the input map (no suite can be forgotten into always-run)' ($undN -eq 0) "undeclared=$undN [$(@($undeclared) -join ', ')] gate=$(@($gateList).Count) names=$(@($names).Count) shape=$($declared.GetType().Name)"
     Check 'the map declares more than the four minimum suites (the block is really loaded)' ($names.Count -ge 60) "declared=$($names.Count)"
+
+    # ---- (g) run-all.ps1: an edit confined to SUITE-TABLE entries narrows, every other edit widens ----
+    # 2026-12-31: a land whose only run-all.ps1 change was ONE new table entry ran all 109 gate suites (15.7
+    # min of serial suites alone on a quiet box, 5.4 h under load). An entry is one suite's argv, so the
+    # selection now runs the entries an edit touched plus the suites that declare run-all.ps1 - and still
+    # widens for anything else: runner code, an entry-shaped line OUTSIDE the table, a #requires, a caller
+    # that supplies paths without content. The mutation shows the widening checks are not vacuous.
+    $tr = Join-Path $tmp 'table'
+    New-Item -ItemType Directory -Force (Join-Path $tr 'ps/tests') | Out-Null
+    & git -C $tr init -q 2>$null | Out-Null
+    & git -C $tr config user.email 'gate-table@example.invalid' 2>$null | Out-Null
+    & git -C $tr config user.name 'gate table test' 2>$null | Out-Null
+    & git -C $tr config commit.gpgsign false 2>$null | Out-Null
+    & git -C $tr config core.autocrlf false 2>$null | Out-Null
+    function TableCommit([string[]]$Lines, [string]$Msg) {
+        [IO.File]::WriteAllText((Join-Path $tr 'ps/tests/run-all.ps1'), (($Lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+        & git -C $tr add -A 2>$null | Out-Null
+        & git -C $tr commit -q -m $Msg 2>$null | Out-Null
+        "$(& git -C $tr rev-parse HEAD 2>$null)".Trim()
+    }
+    $tHead = @('param([int]$Parallel = 4)', '$suites = [ordered]@{')
+    $eDemo = "  'demo suite'  = @('-File', (Join-Path `$PSScriptRoot 'test-demo.ps1'))"
+    $eOther = "  'other suite' = @('-File', (Join-Path `$PSScriptRoot 'test-other.ps1'))"
+    $eOther2 = "  'other suite' = @('-File', (Join-Path `$PSScriptRoot 'test-other.ps1'), '-Strict')"
+    $eNew = "  'new suite'   = @('-Command', 'exit 0')"
+    $tTail = @('}', "`$serialOnly = @('demo suite')", '$extra = @{', "  'not a suite' = @('-File', 'x.ps1')", '}', 'foreach ($k in $suites.Keys) { $k }')
+    $tTail3 = @('}', "`$serialOnly = @('demo suite', 'other suite')", '$extra = @{', "  'not a suite' = @('-File', 'x.ps1')", '}', 'foreach ($k in $suites.Keys) { $k }')
+    $tTail4 = @('}', "`$serialOnly = @('demo suite', 'other suite')", '$extra = @{', "  'not a suite' = @('-File', 'x.ps1')", "  'still not'   = @('-File', 'y.ps1')", '}', 'foreach ($k in $suites.Keys) { $k }')
+    $t0 = TableCommit (@($tHead) + @($eDemo, $eOther) + @($tTail)) 'table base'
+    $t1 = TableCommit (@($tHead) + @($eDemo, '  # the new suite below covers the recovery hook', $eOther, $eNew) + @($tTail)) 'a new entry and a comment'
+    $t2 = TableCommit (@($tHead) + @($eDemo, '  # the new suite below covers the recovery hook', $eOther2, $eNew) + @($tTail)) 'an entry argv changed'
+    $t3 = TableCommit (@($tHead) + @($eDemo, '  # the new suite below covers the recovery hook', $eOther2, $eNew) + @($tTail3)) 'runner code changed'
+    $t4 = TableCommit (@($tHead) + @($eDemo, '  # the new suite below covers the recovery hook', $eOther2, $eNew) + @($tTail4)) 'an entry-shaped line outside the table'
+    $t5 = TableCommit (@('#Requires -Version 7') + @($tHead) + @($eDemo, '  # the new suite below covers the recovery hook', $eOther2, $eNew) + @($tTail4)) 'a #requires line'
+    $t6 = TableCommit (@('#Requires -Version 7') + @($tHead) + @($eDemo, '  # the new suite below covers the session recovery hook', $eOther2, $eNew) + @($tTail4)) 'a comment inside the table'
+    Check '(g) the table fixture has its seven commits' (@($t0, $t1, $t2, $t3, $t4, $t5, $t6 | Where-Object { $_ }).Count -eq 7)
+    $tmap = @{ 'demo suite' = @('ps/demo/**'); 'other suite' = @('ps/other/**'); 'new suite' = @('ps/new/**'); 'table check' = @('ps/tests/run-all.ps1') }
+    $tSuites = @('demo suite', 'other suite', 'new suite', 'table check')
+    $tGlobals = @('ps/tests/run-all.ps1')
+    function TableSelect([string]$B, [string]$H) { Select-AqSuites -Suites $tSuites -Base $B -Head $H -RepoRoot $tr -Map $tmap -GlobalGlobs $tGlobals }
+
+    $td1 = Get-AqRunAllTableDelta -RepoRoot $tr -Base $t0 -Head $t1
+    Check '(g) a new entry plus a comment is a table-only edit naming the new entry' ($td1.TableOnly -and (@($td1.Suites) -join ',') -eq 'new suite') "tableOnly=$($td1.TableOnly) suites=$(@($td1.Suites) -join ',') reason=$($td1.Reason)"
+    $g1 = TableSelect $t0 $t1
+    Check '(g) ...so the gate runs the new entry and the run-all.ps1 declarers, not every suite' ($g1.Proved -and (@($g1.Run) -contains 'new suite') -and (@($g1.Run) -contains 'table check') -and (@($g1.Skip) -contains 'demo suite') -and (@($g1.Skip) -contains 'other suite')) "run=$(@($g1.Run) -join ',') skip=$(@($g1.Skip) -join ',') reason=$($g1.Reason)"
+    Check '(g) ...and the reason names the table exception' ("$($g1.Reason)" -match 'changed only in its suite table \(entries: new suite\)') "$($g1.Reason)"
+    $g2 = TableSelect $t1 $t2
+    Check '(g) a changed entry runs THAT suite (and the declarers), skips the rest' ($g2.Proved -and (@($g2.Run) -contains 'other suite') -and (@($g2.Run) -contains 'table check') -and (@($g2.Skip) -contains 'demo suite') -and (@($g2.Skip) -contains 'new suite')) "run=$(@($g2.Run) -join ',') skip=$(@($g2.Skip) -join ',')"
+    $g3 = TableSelect $t2 $t3
+    Check '(g) a runner-code edit still widens to every suite' ((-not $g3.Proved) -and @($g3.Skip).Count -eq 0 -and "$($g3.Reason)" -match '^global input changed: ps/tests/run-all\.ps1') "proved=$($g3.Proved) skip=$(@($g3.Skip) -join ',') reason=$($g3.Reason)"
+    $g4 = TableSelect $t3 $t4
+    Check '(g) an entry-shaped line OUTSIDE the table widens' ((-not $g4.Proved) -and @($g4.Skip).Count -eq 0) "proved=$($g4.Proved) reason=$($g4.Reason)"
+    $g5 = TableSelect $t4 $t5
+    Check '(g) a #requires line widens (it is a directive, not a comment)' ((-not $g5.Proved) -and @($g5.Skip).Count -eq 0) "proved=$($g5.Proved) reason=$($g5.Reason)"
+    $g6 = TableSelect $t5 $t6
+    Check '(g) a comment-only edit inside the table runs only the run-all.ps1 declarers' ($g6.Proved -and (@($g6.Run) -join ',') -eq 'table check' -and "$($g6.Reason)" -match 'comments only') "run=$(@($g6.Run) -join ',') reason=$($g6.Reason)"
+    $g7 = TableSelect $t0 $t3
+    Check '(g) entries AND runner code in one range widen' ((-not $g7.Proved) -and @($g7.Skip).Count -eq 0) "proved=$($g7.Proved) reason=$($g7.Reason)"
+    $g8 = Select-AqSuites -Suites $tSuites -ChangedPaths @('ps/tests/run-all.ps1') -Map $tmap -GlobalGlobs $tGlobals
+    Check '(g) a caller-supplied path list (no content to read) still widens on run-all.ps1' ((-not $g8.Proved) -and @($g8.Skip).Count -eq 0) "proved=$($g8.Proved) reason=$($g8.Reason)"
+    $rawG = Get-Content -LiteralPath $modulePath -Raw
+    $anchorG = '$no.Reason = "line $at of $Path is not a suite-table entry"'
+    Check 'MUTATION-G anchor present in the module' ($rawG.Contains($anchorG))
+    $mutG = $rawG.Replace($anchorG, 'continue')
+    $mutGPath = Join-Path $mutDir 'agentq-suite-inputs-table.ps1'
+    [IO.File]::WriteAllText($mutGPath, $mutG, [Text.UTF8Encoding]::new($false))
+    . $mutGPath   # a table check that accepts ANY line
+    $gm = TableSelect $t2 $t3
+    Check 'MUTATION-G the accept-anything table check would narrow a runner edit (the widening check is not vacuous)' ($gm.Proved) "mutant proved=$($gm.Proved) reason=$($gm.Reason)"
+    . $modulePath   # restore the real module
     $script:sawEnd = $true
 }
 finally {
