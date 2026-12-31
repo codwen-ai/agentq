@@ -215,8 +215,10 @@ Check 'propose breaks STALE holder' (-not (Test-Path $f) -and $out -match 'broke
 Check 'propose-applied journaled' (@(Journal | Where-Object event -eq 'propose-applied').Count -ge 1)
 
 # 11. idle-yield watchdog: a holder sleeping (no CPU) for > idleYieldMin flips yielded=true, and a
-#     gate waiter then runs beside it. (~70 s: the watchdog samples every 60 s.)
-@{ machineCap = 1; quickBurst = 0; agingMin = 0; idleYieldMin = 1; idleCpuSec = 10; overridesPerHour = 3; minFreeCommitGB = 0 } | ConvertTo-Json | Set-Content $cfgFile
+#     gate waiter then runs beside it. Seconds, not a real minute (ADR 0019 D3.2): runHeartbeatSec 2 makes the watchdog
+#     sample every 6 s and idleYieldMin 0.2 asks for 12 s of idleness - the same two-sample proof as the production
+#     20 s beat / 60 s sample / 1 min window, in a fifth of the time (~70 s before).
+@{ machineCap = 1; quickBurst = 0; agingMin = 0; idleYieldMin = 0.2; runHeartbeatSec = 2; idleCpuSec = 10; overridesPerHour = 3; minFreeCommitGB = 0 } | ConvertTo-Json | Set-Content $cfgFile
 # Sentinel, like cases 3 and 4 (2026-12-26, batch 4+5 frozen run #6: waitSec=1 holderAlive=False). A 100 s `Start-Sleep`
 # holder expired before the beside run finished: the watchdog samples every 60 s and a pwsh start took 10-40 s on a box
 # at 100 % CPU, so `holderAlive` hung on wall clock. The holder now idles until this case releases it - a 250 ms

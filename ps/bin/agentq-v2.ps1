@@ -1960,7 +1960,7 @@ function Get-PregateSlotCount([string]$repoName) {
 function Get-ScratchLeaseCount { @(Read-Leases $null | Where-Object { (P $_ 'role') -in 'scratch', 'pregate' }).Count }
 
 # Take a slot lease (exclusive). Task role picks the first free task-N. Returns the lease object.
-function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [string]$branch, [int]$owner, [int]$timeoutMin, [bool]$noWait, [bool]$wait, $maxMin, [bool]$maxMinGiven) {
+function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [string]$branch, [int]$owner, [double]$timeoutMin, [bool]$noWait, [bool]$wait, $maxMin, [bool]$maxMinGiven) {
   $repoName = $repo.Name
   $cfg = Get-Config
   # TASK 2: the chats of the lease this call takes over, filled by the candidate loop BEFORE the expire
@@ -3725,7 +3725,9 @@ function Invoke-FlakesVerb {
 function Get-LandWaitMin {
   if ($TimeoutGiven) { return $TimeoutMin }
   $c = Get-Config
-  if ($c -and $c.ContainsKey('landWaitMin') -and [int]$c['landWaitMin'] -gt 0) { return [int]$c['landWaitMin'] }
+  # [double] (ADR 0019 D3.2, 2026-12-31): a fraction of a minute is a valid bound, so a suite can wait seconds,
+  # not a real minute. A whole number reads exactly as before.
+  if ($c -and $c.ContainsKey('landWaitMin') -and [double]$c['landWaitMin'] -gt 0) { return [double]$c['landWaitMin'] }
   360
 }
 # How long a LAND waits for the per-repo `land` slot before giving up (exit 3). The bound used to be a
@@ -3741,8 +3743,17 @@ function Get-LandWaitMin {
 # back (exit 3) naming the holder.
 function Get-LandSlotWaitMin {
   $c = Get-Config
-  if ($c -and $c.ContainsKey('landSlotWaitMin') -and [int]$c['landSlotWaitMin'] -gt 0) { return [int]$c['landSlotWaitMin'] }
+  # [double], like Get-LandWaitMin (ADR 0019 D3.2): `land share lock` waited out this bound in real minutes.
+  if ($c -and $c.ContainsKey('landSlotWaitMin') -and [double]$c['landSlotWaitMin'] -gt 0) { return [double]$c['landSlotWaitMin'] }
   2
+}
+# How often a land beats its ticket and its `land` lease (seconds). 20 is the interval every staleness bound is
+# sized for (a land lease goes dead after 3 min without a beat); config `landHeartbeatSec` exists so a suite that
+# must SEE a beat (or its absence) waits a few seconds, not 45-50 (ADR 0019 D3.2). Clamped to 1..60.
+function Get-LandHeartbeatSec {
+  $c = Get-Config
+  if ($c -and $c.ContainsKey('landHeartbeatSec') -and [double]$c['landHeartbeatSec'] -gt 0) { return [math]::Min(60.0, [math]::Max(1.0, [double]$c['landHeartbeatSec'])) }
+  20
 }
 # B4 ext (b), 2026-12-24 (coordinator): NO waiter takes land:<repo> while ANOTHER live land process still holds
 # the repo's `land` slot. Measured 08:38-08:43Z: a waiter took the lock from a holder that had been reaped but
@@ -7309,9 +7320,10 @@ function Invoke-Land {
     # (2026-12-24). Both beats STOP the moment the ticket file is gone (a reap, a break): a reaped land that is
     # parked must not keep its land lease fresh for ever - its slot then goes stale and is reclaimed.
     # The beat waits on $stop, not Start-Sleep, and is ended through Stop-HeartbeatJob (PowerShell 7.6 #28299).
-    $hbScript = { param($fs, $tk, $stop) while ($true) { if ($tk -and -not [IO.File]::Exists($tk)) { break }; foreach ($f in $fs) { try { [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow) } catch {} }; if ($stop.Wait(20000)) { break } } }
+    $hbScript = { param($fs, $tk, $stop, $everyMs = 20000) while ($true) { if ($tk -and -not [IO.File]::Exists($tk)) { break }; foreach ($f in $fs) { try { [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow) } catch {} }; if ($stop.Wait([int]$everyMs)) { break } } }
+    $hbEveryMs = [int]((Get-LandHeartbeatSec) * 1000)
     $hbTicketStop = [Threading.ManualResetEventSlim]::new($false)
-    $hbTicket = Start-ThreadJob -ArgumentList @(@("$($t.file).hb"), "$($t.file)", $hbTicketStop) -ScriptBlock $hbScript
+    $hbTicket = Start-ThreadJob -ArgumentList @(@("$($t.file).hb"), "$($t.file)", $hbTicketStop, $hbEveryMs) -ScriptBlock $hbScript
     # TASK 1: only ONE land may be in its merge/push phase per repo, whatever `land:<repo>` capacity says.
     # At the default capacity 1 the ticket is already exclusive, so nothing is taken and the path is
     # byte-for-byte the old one. At capacity 2 the second land waits here (bounded) instead of racing the
@@ -7335,7 +7347,7 @@ function Invoke-Land {
     $script:LeaseAbort = { Assert-LandTicketHeld $script:LandTicket 'taking the land slot' }
     try { $lease = New-Lease $repo 'land' 'land' $why '' $PID (Get-LandSlotWaitMin) $false } finally { $script:LeaseAbort = $null }
     $hbStop = [Threading.ManualResetEventSlim]::new($false)
-    $hb = Start-ThreadJob -ArgumentList @(@("$($t.file).hb", "$($lease.file).hb"), "$($t.file)", $hbStop) -ScriptBlock $hbScript
+    $hb = Start-ThreadJob -ArgumentList @(@("$($t.file).hb", "$($lease.file).hb"), "$($t.file)", $hbStop, $hbEveryMs) -ScriptBlock $hbScript
     if ($hbTicket) { Stop-HeartbeatJob $hbTicket $hbTicketStop; $hbTicket = $null }
     Assert-LandTicketHeld $t 'the merge'
     $env:AGENTQ_HELD = (@($env:AGENTQ_HELD, $res) | Where-Object { $_ }) -join ','

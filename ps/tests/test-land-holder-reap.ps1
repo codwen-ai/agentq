@@ -231,24 +231,25 @@ try {
   #      0.5-0.75 core each (~7 cores) while their holder held past landFutileMin, each poll reading the whole journal
   #      about twice. The counter is the analysis's own side effect, so it reads the old code and the new alike: with
   #      landHoldAlert.everyMin 0 every analysis of a holder held past `minutes` journals one land-hold-long. Two waiters
-  #      wait out one minute (-TimeoutMin 1, no requeue) behind a live holder no reaper may take (its gate is declared
-  #      in flight, the stall budget is 600 min); AGENTQ_POLL_TRACE counts their polls.
-  Clean-Queues; Reset-Journal; SetCfg 600 ',"landHoldAlert":{"minutes":1,"everyMin":0,"notify":[]}'
+  #      wait out half a minute (landWaitMin 0.5, no requeue) with the analysis period at 15 s - the production ratio of
+  #      window to period (60 s / 30 s) in a quarter of the time - behind a live holder no reaper may take (its gate is
+  #      declared in flight, the stall budget is 600 min); AGENTQ_POLL_TRACE counts their polls.
+  Clean-Queues; Reset-Journal; SetCfg 600 ',"landHoldAlert":{"minutes":1,"everyMin":0,"notify":[]},"landWaitMin":0.5,"waitHooksEverySec":15'
   Remove-Item -LiteralPath (Join-Path $qdir 'hooks.ran') -Force -ErrorAction SilentlyContinue
   $fw = Plant-Holder 'poll16' $sl 70 60 'mine16'
   JW @{ event = 'land-gate-progress'; resource = 'land:repo'; until = [DateTime]::UtcNow.AddMinutes(20).ToString('o'); declareMin = 45; gate = 'gate'; holderPid = $sl.Id; session = 'holder-poll16' } 1
   $trace = Join-Path $tmp 'poll-trace.log'
   $env:AGENTQ_POLL_TRACE = $trace
   try {
-    $lw1 = Start-Land 'waiter-16a' @('-Branch', 'w14', '-Onto', 'dev', '-Gate', 'none', '-TimeoutMin', '1', '-Purpose', 'waiter w14')
-    $lw2 = Start-Land 'waiter-16b' @('-Branch', 'w15', '-Onto', 'dev', '-Gate', 'none', '-TimeoutMin', '1', '-Purpose', 'waiter w15')
+    $lw1 = Start-Land 'waiter-16a' @('-Branch', 'w14', '-Onto', 'dev', '-Gate', 'none', '-Purpose', 'waiter w14')
+    $lw2 = Start-Land 'waiter-16b' @('-Branch', 'w15', '-Onto', 'dev', '-Gate', 'none', '-Purpose', 'waiter w15')
   } finally { Remove-Item Env:AGENTQ_POLL_TRACE -ErrorAction SilentlyContinue }
   $done16 = $lw1.p.WaitForExit(300000) -and $lw2.p.WaitForExit(300000)
   $alerts = @(JAll 'land-hold-long' | Where-Object { "$($_.ticket)" -eq 'poll16' }).Count
   $tl = @(Get-Content -LiteralPath $trace -ErrorAction SilentlyContinue)
   $polls = $tl.Count; $hooks = @($tl | Where-Object { $_ -match 'hooks=1$' }).Count
-  Check 'HW fixture: both waiters waited out their minute behind the live holder (exit 3, the holder kept its lock)' ($done16 -and $lw1.p.ExitCode -eq 3 -and $lw2.p.ExitCode -eq 3 -and (Test-Path $fw) -and -not (Reaped 'poll16').Count) "done=$done16 exits=$(if ($done16) { "$($lw1.p.ExitCode),$($lw2.p.ExitCode)" }) :: $(Land-Out $lw1)"
-  Check 'HW 2 waiters x 1 min ran the holder analysis on their first polls, then about once per 30 s for the queue (2-6 runs, not one per poll)' ($alerts -ge 2 -and $alerts -le 6) "analyses (land-hold-long rows)=$alerts polls=$polls"
+  Check 'HW fixture: both waiters waited out their window behind the live holder (exit 3, the holder kept its lock)' ($done16 -and $lw1.p.ExitCode -eq 3 -and $lw2.p.ExitCode -eq 3 -and (Test-Path $fw) -and -not (Reaped 'poll16').Count) "done=$done16 exits=$(if ($done16) { "$($lw1.p.ExitCode),$($lw2.p.ExitCode)" }) :: $(Land-Out $lw1)"
+  Check 'HW 2 waiters x 30 s ran the holder analysis on their first polls, then about once per 15 s for the queue (2-6 runs, not one per poll)' ($alerts -ge 2 -and $alerts -le 6) "analyses (land-hold-long rows)=$alerts polls=$polls"
   Check 'HW ...while admissibility was still judged on every poll (>= 10 polls; the trace saw every analysis, at most 6)' ($polls -ge 10 -and $hooks -ge $alerts -and $hooks -le 6) "polls=$polls analyses: trace=$hooks journal=$alerts"
 
   # ---- HT (throughput 3, default OFF): past landHoldTimeoutMin a holder gives the lock up - never mid-push - and the
@@ -284,7 +285,8 @@ try {
   Check 'HT5 a head requeue is used ONCE: a second re-run of the topic ranks by its own queue time again (rank 2)' ($r.out -match 'rank 2 by priority' -and @(JAll 'land-requeue-head').Count -eq 1) $r.out
 
   # ---- C1 (R4): a holder whose ticket is broken mid-gate stops BEFORE the push, and stops beating its land lease -
-  Clean-Queues; Reset-Journal; SetCfg 30
+  # landHeartbeatSec 2 (ADR 0019 D3.2): 12 s after the break is six beats a live heart would have made; it made none.
+  Clean-Queues; Reset-Journal; SetCfg 30 ',"landHeartbeatSec":2'
   $env:FAKE_GATE_HOLD = Join-Path $tmp 'hold'; New-Item -ItemType File -Force $env:FAKE_GATE_HOLD | Out-Null
   Topic 'blocker-c1'
   $t0 = DevTip
@@ -296,9 +298,9 @@ try {
   $lhb = Join-Path $env:AGENTQ_HOME 'leases\repo\land.json.hb'
   if ($tk.Count) { Break-Ticket $tk[0].FullName 'test: reaped while its gate ran' }
   $tBreak = [DateTime]::UtcNow
-  Start-Sleep -Seconds 45
+  Start-Sleep -Seconds 12
   $hbAt = if (Test-Path $lhb) { [IO.File]::GetLastWriteTimeUtc($lhb) } else { [datetime]::MinValue }
-  Check 'C1 the land lease heartbeat stops once the ticket is gone (a parked reaped land''s slot goes stale)' ($hbAt -le $tBreak.AddSeconds(25)) "hb=$($hbAt.ToString('o')) break=$($tBreak.ToString('o'))"
+  Check 'C1 the land lease heartbeat stops once the ticket is gone (a parked reaped land''s slot goes stale)' ($hbAt -le $tBreak.AddSeconds(5)) "hb=$($hbAt.ToString('o')) break=$($tBreak.ToString('o'))"
   Remove-Item -LiteralPath $env:FAKE_GATE_HOLD -Force -ErrorAction SilentlyContinue
   $d1 = $L1.p.WaitForExit(150000); if (-not $d1) { Stop-Process -Id $L1.p.Id -Force -ErrorAction SilentlyContinue }
   $o1 = Land-Out $L1

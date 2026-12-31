@@ -105,7 +105,8 @@ try {
   $env:AGENTQ_SESSION = 'share-S'; $null = AQ unlease -Repo (Join-Path $env:CODAI_WT_ROOT 'repo\task-2') -Reason 'case 1 done'
 
   # ---- 2a. the lock is NOT granted while another live land process holds the land slot ------------------------
-  SetCfg ',"landWaitMin":1,"landRequeueMax":0,"landSlotWaitMin":1'
+  # landWaitMin 0.2 (12 s, a fraction since ADR 0019 D3.2): the waiter only has to be seen waiting and giving up.
+  SetCfg ',"landWaitMin":0.2,"landRequeueMax":0,"landSlotWaitMin":1'
   $lfPath = Join-Path $env:AGENTQ_HOME 'leases\repo\land.json'
   $h = Start-Helper "$lfPath.hb"
   $null = Plant-LandLease $h -WithWork
@@ -129,9 +130,11 @@ try {
   Check '2b ... without waiting for the slot (no lease-timeout)' (-not @(JSince $j0 'lease-timeout').Count) ''
   Clear-Land
 
-  # ---- 3. after the grant (admission off = the race the gate cannot see): the slot wait is BOUNDED (default)
-  #         and the ticket heartbeats through it, then the lock is given back naming the holder --------------------
-  SetCfg ',"landSlotAdmission":false'
+  # ---- 3. after the grant (admission off = the race the gate cannot see): the slot wait is BOUNDED and the ticket
+  #         heartbeats through it, then the lock is given back naming the holder. Seconds, not minutes (ADR 0019
+  #         D3.2): a fractional landSlotWaitMin (0.5 = 30 s) and landHeartbeatSec 2; 3d pins the production
+  #         defaults (2 min, 20 s) without waiting them out --------------------------------------------------------
+  SetCfg ',"landSlotAdmission":false,"landSlotWaitMin":0.5,"landHeartbeatSec":2'
   $h3 = Start-Helper "$lfPath.hb"
   $null = Plant-LandLease $h3
   Topic 's3' 's3.txt'
@@ -142,17 +145,45 @@ try {
   Check '3 fixture: the land took the lock (admission off)' ([bool]$acq3)
   $tf = LandTicketFile
   $hb1 = if ($tf.Count) { [IO.File]::GetLastWriteTimeUtc("$($tf[0].FullName).hb") } else { [datetime]::MinValue }
-  Start-Sleep -Seconds 50
+  Start-Sleep -Seconds 5
   $hb2 = if ($tf.Count -and (Test-Path "$($tf[0].FullName).hb")) { [IO.File]::GetLastWriteTimeUtc("$($tf[0].FullName).hb") } else { [datetime]::MinValue }
   Check '3 the ticket heartbeats while the land waits for the slot inside the lock (capacity 1)' ($tf.Count -and $hb2 -gt $hb1) "hb1=$($hb1.ToString('o')) hb2=$($hb2.ToString('o'))"
   $done3 = $L3.p.WaitForExit(200000)
   if (-not $done3) { Stop-Process -Id $L3.p.Id -Force -ErrorAction SilentlyContinue }
   $o3 = Land-Out $L3
   $lt = @(JSince $j0 'lease-timeout' | Where-Object { "$($_.resource)" -eq 'slot:repo:land' })
-  Check '3 the slot wait is bounded: the lock is given back within the default bound (exit 3)' ($done3 -and $L3.p.ExitCode -eq 3) "done=$done3 exit=$(if ($done3) { $L3.p.ExitCode }) :: $o3"
-  Check '3 ... the bound the land used is <= 2 min (journal lease-timeout waitedMin)' ($lt.Count -ge 1 -and [double]$lt[0].waitedMin -le 2) ($lt | ConvertTo-Json -Compress)
+  Check '3 the slot wait is bounded: the lock is given back within its bound (exit 3)' ($done3 -and $L3.p.ExitCode -eq 3) "done=$done3 exit=$(if ($done3) { $L3.p.ExitCode }) :: $o3"
+  Check '3 ... the land used the configured FRACTIONAL bound, 0.5 min (journal lease-timeout waitedMin; an [int] read made it 0 -> the 2 min default)' ($lt.Count -ge 1 -and [math]::Abs([double]$lt[0].waitedMin - 0.5) -lt 0.001) ($lt | ConvertTo-Json -Compress)
   Check '3 ... the message names the slot holder, and the lock is free again' ($o3 -match 'holder-land' -and -not @(LandTicketFile).Count) $o3
   Stop-Helper $h3; Clear-Land
+
+  # ---- 3d. the production values are unchanged (2 min slot wait, 20 s beat, 360 min land wait) and a fraction is
+  #          honoured - read off the engine's own readers with a stand-in Get-Config, so nothing waits them out -----
+  $v2 = Join-Path (Split-Path -Parent $Aq) 'agentq-v2.ps1'
+  $tok3 = $null; $err3 = $null
+  $ast3 = [System.Management.Automation.Language.Parser]::ParseFile($v2, [ref]$tok3, [ref]$err3)
+  $fns3 = @($ast3.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | Where-Object { $_.Name -in 'Get-LandWaitMin', 'Get-LandSlotWaitMin', 'Get-LandHeartbeatSec' })
+  Check '3d fixture: the three bound readers are in agentq-v2.ps1' ($fns3.Count -eq 3) "found=$($fns3.Count)"
+  if ($fns3.Count -eq 3) {
+    $res3d = & {
+      $TimeoutGiven = $false; $TimeoutMin = 60
+      function Get-Config { $script:cfg3d }
+      foreach ($f3 in $fns3) { . ([scriptblock]::Create($f3.Extent.Text)) }
+      $at = { param($c) $script:cfg3d = $c; [pscustomobject]@{ land = (Get-LandWaitMin); slot = (Get-LandSlotWaitMin); hb = (Get-LandHeartbeatSec) } }
+      [pscustomobject]@{
+        def     = & $at @{}
+        frac    = & $at @{ landWaitMin = 0.2; landSlotWaitMin = 0.25; landHeartbeatSec = 2 }
+        bad     = & $at @{ landWaitMin = 0; landSlotWaitMin = -1; landHeartbeatSec = 0 }
+        clampLo = & $at @{ landHeartbeatSec = 0.2 }
+        clampHi = & $at @{ landHeartbeatSec = 600 }
+      }
+    }
+    $js3 = $res3d | ConvertTo-Json -Compress
+    Check '3d the defaults are the production values: land wait 360 min, slot wait 2 min, beat 20 s' ($res3d.def.land -eq 360 -and $res3d.def.slot -eq 2 -and $res3d.def.hb -eq 20) $js3
+    Check '3d ... a fraction is honoured, not truncated (0.2 min, 0.25 min, 2 s)' ($res3d.frac.land -eq 0.2 -and $res3d.frac.slot -eq 0.25 -and $res3d.frac.hb -eq 2) $js3
+    Check '3d ... a value <= 0 falls back to the default' ($res3d.bad.land -eq 360 -and $res3d.bad.slot -eq 2 -and $res3d.bad.hb -eq 20) $js3
+    Check '3d ... the beat is clamped to 1..60 s' ($res3d.clampLo.hb -eq 1 -and $res3d.clampHi.hb -eq 60) $js3
+  }
 
   # ---- 4. the in-lock gate: verify:<repo> ticket ranks `high` and is linked to the land ticket; ONE hop only ---
   SetCfg ''
