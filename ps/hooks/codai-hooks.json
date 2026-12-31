@@ -30,11 +30,6 @@
     "userPromptSubmitted": [
       {
         "type": "command",
-        "powershell": "C:/Users/vladu/.copilot/hooks/user-prompt-recover.ps1",
-        "timeoutSec": 15
-      },
-      {
-        "type": "command",
         "powershell": "C:/Users/vladu/.copilot/hooks/user-prompt-resume.ps1",
         "timeoutSec": 10
       },
