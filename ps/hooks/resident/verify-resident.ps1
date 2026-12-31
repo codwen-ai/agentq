@@ -1,5 +1,5 @@
 ﻿# Focused acceptance check for the resident hook (run after ANY change to hookc4/resident-server).
-#   powershell -NoProfile -File verify-resident.ps1 [-N 5] [-BindMs 30000] [-CheckSource]
+#   pwsh -NoProfile -File verify-resident.ps1 [-N 5] [-BindMs 30000] [-CheckSource]
 #       [-SourceRoot <resident dir|repo root>] [-AllowUnprovenSource]
 # Prints ONE verdict block and writes its scratch (the report plus the per-case captures) under %TEMP%.
 # Asserts, in this order:
@@ -246,8 +246,10 @@ if (-not $client) {
 # collided with Set-Variable and silently lost the `-Scope 2` the helper existed for.
 function Stop-Matched($pat) {
     # CIM, not Get-Process: Get-Process exposes no CommandLine, so an earlier filter matched nothing.
+    # Script hosts only (-File), never a shell: an agent terminal whose command merely MENTIONED the pipe or the
+    # server name matched too, and was killed mid-command with its output lost (2027-01-01, twice).
     @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -EA SilentlyContinue |
-        Where-Object { $_.CommandLine -like $pat }) |
+        Where-Object { $_.CommandLine -like $pat -and "$($_.CommandLine)" -match '(?i)\s-File\s' -and "$($_.CommandLine)" -notmatch '(?i)\s-(Command|c|EncodedCommand|ec)\s' }) |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -EA SilentlyContinue }
 }
 
@@ -258,6 +260,22 @@ function Stop-Matched($pat) {
 function Procs($pat) {
     @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -EA SilentlyContinue |
         Where-Object { "$($_.CommandLine)" -like $pat })
+}
+
+# This run takes the PRODUCTION pipe name (the installed form, no argv, can only reach codai-hookc), so it stops
+# every resident server on the machine, the fleet's live ones included. Nothing brought them back: every hook
+# call of every agent then paid the classic fallback until the next install (2027-01-01: both pipes at 0
+# instances after two runs from a slot, pre calls ~1 s). Both exits after the first stop restore them through
+# the INSTALLED resident-ensure.ps1, so production runs the installed code again, not the copy under test.
+# Meanwhile verify.lock (this pid) keeps the keeper's resident-ensure.ps1 from starting servers on the pipe the
+# run owns, which would answer its calls as if they were the copy under test.
+$liveResident = Join-Path $env:USERPROFILE '.copilot\hooks\resident'
+$verifyLock = Join-Path $liveResident 'verify.lock'
+function Restore-LiveHookServers {
+    Remove-Item -LiteralPath $verifyLock -Force -EA SilentlyContinue
+    $ensure = Join-Path $liveResident 'resident-ensure.ps1'
+    if (-not (Test-Path -LiteralPath $ensure)) { W 'live hook servers: no installed resident-ensure.ps1, nothing restored'; return }
+    try { W ('live hook servers: {0}' -f "$(& $ensure -Restart 2>&1)".Trim()) } catch { W "live hook servers: restore FAILED: $($_.Exception.Message)" }
 }
 
 function Call([string]$exe, [string[]]$pre, [string]$json, [string]$tag) {
@@ -350,6 +368,7 @@ $corpus = @(
 # -HostMode file server made the CLI case report exit 0 and the encoding differ, which read as two
 # "failures" in a client that was correct. So: kill every holder of the pipe NAME, clear the log,
 # start ours, and require the log's own pid to be the process we started.
+if ([IO.Directory]::Exists($liveResident)) { try { [IO.File]::WriteAllText($verifyLock, "$PID") } catch { } }
 Stop-Matched '*resident-server.ps1*'; Stop-Matched '*dummy-silent*'; Stop-Matched "*$pipe*"
 Start-Sleep -Milliseconds 300
 Remove-Item (Join-Path $here 'server.log') -EA SilentlyContinue
@@ -380,6 +399,8 @@ if (-not $srvOk) {
     W ("  holders of the pipe name: {0}" -f ((Procs "*$pipe*" | ForEach-Object { $hc = "$($_.CommandLine)"; "$($_.ProcessId):$($hc.Substring([Math]::Max(0, $hc.Length - 70)))" }) -join ' | '))
     # The refusal must be REAL. Until 2026-11-28 it printed this and measured anyway, so a bind that lost
     # the race produced a 4/12 "verdict" that read as a client regression. Write the log, then stop.
+    Stop-Process -Id $srv.Id -Force -EA SilentlyContinue
+    Restore-LiveHookServers
     $L | Set-Content -LiteralPath $out -Encoding utf8
     Get-Content $out
     throw ('server identity not confirmed within {0} ms: log pid {1}, expected {2}, mode {3}' -f $BindMs, $srvPid, $srv.Id, $srvMode)
@@ -579,5 +600,6 @@ W ''
 W ("VERDICT corpus={0}/{1} parity={2} classicUnchanged={3} pipeUsed={4} deny={5} fallback={6} deadline={7} encOnly={8} installedForm={9} emptyPayload={10} rudeClient={11} concurrent={12}" -f `
     ($corpus.Count - $bad.Count), $corpus.Count, $parity, $wantOk, $noFallback, $denyOk, $downOk, $deadlineOk, $enc, $bareOk, $emptyOk, $rudeOk, $concOk)
 W ("  ALL PASS: {0}" -f ($parity -and $wantOk -and $noFallback -and $denyOk -and $downOk -and $deadlineOk -and $bareOk -and $emptyOk -and $rudeOk -and $concOk))
+Restore-LiveHookServers
 $L | Set-Content -LiteralPath $out -Encoding utf8
 Get-Content $out
