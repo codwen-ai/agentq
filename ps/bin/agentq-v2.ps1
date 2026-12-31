@@ -4171,6 +4171,35 @@ function Set-GreenTree([string]$repoName, [string]$tree, [string]$gate, [int]$se
     }
   } catch {}
 }
+# ADR 0019 D1, applied to the land's OWN green ledger (2026-12-31). Test-GreenTree keys on the EXACT tree, and the
+# tracker mirror commits `.agentq/state.json` to main every ~15 min, so a narrowed gate (most topics: a narrowed pass
+# never enters the gate cache, condition b) ran again in pre-gate round 2 and once more in the queue, on content that
+# no suite reads differently. Measured on perf/serial-suites-seconds: 62 suites, 979.9 s in round 1, then the same 62
+# again because 5f7ab68b moved only .agentq/state.json. A tree whose ONLY differences from a green tree are paths the
+# repo declares that no suite reads (`gateCacheExclude.<repo>`, the exclusions the gate cache's fingerprint already
+# trusts, condition a) carries that tree's verdict. Both trees are compared in full (`--no-renames`: a rename is
+# judged by both of its paths); any other path, an unreadable diff, no exclusion list for the repo or no green entry
+# for $greenTree -> $null and the gate runs. AGENTQ_GATE_NO_CACHE=1 turns it off. Returns $greenTree's green entry plus
+# `of` (that tree) and `excludedOnly` (the differing paths).
+function Test-GreenTreeExcludedOnly([string]$repoName, [string]$gitDir, [string]$tree, [string]$greenTree, [string]$gate) {
+  if (-not $tree -or -not $greenTree -or $tree -eq $greenTree -or -not $gitDir -or $env:AGENTQ_GATE_NO_CACHE -eq '1') { return $null }
+  $e = Test-GreenTree $repoName $greenTree $gate
+  if (-not $e) { return $null }
+  try {
+    $mod = Join-Path $PSScriptRoot 'agentq-gate-cache.ps1'
+    if (-not (Test-Path -LiteralPath $mod)) { return $null }
+    . $mod
+    $scope = Get-AqGateCacheScope (Get-Config) $repoName
+    if (-not $scope -or -not @($scope.regex).Count) { return $null }
+    $paths = @(& git -C $gitDir -c core.quotePath=true diff --no-renames --name-only $greenTree $tree 2>$null | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    if ($LASTEXITCODE -ne 0 -or -not $paths.Count) { return $null }
+    foreach ($p in $paths) { if (-not (Test-AqGateExcluded $p @($scope.regex))) { return $null } }
+    $r = @{}; foreach ($k in @($e.Keys)) { $r[$k] = $e[$k] }
+    # Never inherit the original's `verified` (e.g. 'attest', which F3 trusts for exactly the tree a cloud run judged).
+    $r['of'] = $greenTree; $r['excludedOnly'] = @($paths); $r['verified'] = "excluded-only:$(Short $greenTree 12)"
+    $r
+  } catch { $null }
+}
 # 2026-11-23: the land auto-reap needs "did SOMEONE pass a gate for this repo recently", not "is MY tree
 # green": the waiter's tree is the rebased merge result, which it cannot reconstruct before it holds the
 # lock. Set-GreenTree stamps `by` = the session that ran the gate, so a holder that ran a gate has an entry.
@@ -5564,6 +5593,17 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
       Write-Output "land: pre-gate not needed - tree $(Short $tree 12) already passed '$Gate' ($($green['where']), $($green['at']))"
       $script:PregateResult = 'ok'; return
     }
+    # Round 2 after a tracker-mirror move, or a re-land of the same content: the tree the last pre-gate of this branch
+    # passed differs from this one only in paths no suite reads -> the same verdict, recorded for THIS tree too, so the
+    # in-queue gate finds it by exact tree (Test-GreenTreeExcludedOnly).
+    $eq = Test-GreenTreeExcludedOnly $repo.Name $main $tree (Get-PregateTree $repo.Name $Branch) $Gate
+    if ($eq) {
+      $eqWhy = "tree $(Short $tree 12) differs from $(Short $eq['of'] 12), which passed this gate at $($eq['at']), only in $(@($eq['excludedOnly']) -join ', ') (gateCacheExclude: no suite reads them)"
+      Set-GreenTree $repo.Name $tree $Gate 0 'pre-gate' $eq['verified']
+      Write-Journal @{ event = 'land-pregate-ok'; resource = $res; branch = $Branch; tree = $tree; durSec = 0; cached = $true; of = $eq['of']; excludedOnly = @($eq['excludedOnly']); reason = $eqWhy; verified = $eq['verified']; repo = $repo.Name }
+      Write-Output "land: pre-gate not needed - $eqWhy"
+      $script:PregateResult = 'ok'; return
+    }
     $head = "$(& git -C $sp rev-parse HEAD 2>$null)".Trim()
     $headTree = "$(& git -C $sp rev-parse 'HEAD^{tree}' 2>$null)".Trim()
     $branchNow = "$(& git -C $sp symbolic-ref -q --short HEAD 2>$null)".Trim()
@@ -6280,6 +6320,16 @@ function Invoke-LandSet([object[]]$set) {
       # an earlier land attempt): do not hold the land ticket for a second run of the same check.
       $gateTree = "$(& git -C $wt rev-parse 'HEAD^{tree}' 2>$null)".Trim()
       $green = Test-GreenTree $repo.Name $gateTree $Gate
+      # main moved since the pre-gate, but only in paths no suite reads (the tracker mirror): the pre-gate's verdict holds
+      # for this tree (Test-GreenTreeExcludedOnly). A single-topic pick only - a batch has no one pre-gate tree.
+      if (-not $green -and $picked.Count -eq 1) {
+        $green = Test-GreenTreeExcludedOnly $repo.Name $wt $gateTree (Get-PregateTree $repo.Name "$($picked[0].branch)") $Gate
+        if ($green) {
+          $eqWhy = "tree $(Short $gateTree 12) differs from the pre-gate's $(Short $green['of'] 12) only in $(@($green['excludedOnly']) -join ', ') (gateCacheExclude: no suite reads them)"
+          Write-Journal @{ event = 'land-gate-green-excluded-only'; resource = $res; branch = "$($picked[0].branch)"; tree = $gateTree; of = $green['of']; excludedOnly = @($green['excludedOnly']); reason = $eqWhy; repo = $repo.Name }
+          Write-Output "land: $eqWhy - its verdict holds"
+        }
+      }
       # B5': a restricted push of a toolchain tree goes only on the verdict recorded for that exact tree. A ledger
       # hit alone (e.g. a gate an unrestricted process passed, or a reused verdict) leaves none, so gate it again:
       # a passing gate records one. Skipping here would only move the failure to the push, inside the land lock.
