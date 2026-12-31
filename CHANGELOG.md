@@ -6,6 +6,22 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`verify-resident.ps1` no longer leaves the fleet without hook servers, or kills agent shells (2027-01-01).**
+  - The acceptance check owns the production pipe name, so it stops every resident server on the machine, and it
+    never started them again. Every later hook call of every agent paid the classic fallback until the next install
+    (2027-01-01: both pipes at 0 instances after two runs from a slot). Both exits
+    after the first stop now restart the live servers through the INSTALLED `resident-ensure.ps1 -Restart`. Meanwhile
+    `verify.lock` (its pid, beside the installed copy) keeps the keeper from starting servers on the pipe the run
+    owns: they would answer its calls as if they were the copy under test. A lock whose process is gone, or older
+    than 15 minutes, is ignored.
+  - `Stop-Matched` killed every pwsh whose command line merely contained `codai-hookc` or `resident-server.ps1`,
+    agent terminals included (two of this round's own shells, output lost). It now stops script hosts started with
+    `-File` only.
+  - The usage line said `powershell`, but the script uses `??` and parses only under pwsh 7. It now says `pwsh`.
+- The live `hookc.exe`/`hookc-post.exe` were rebuilt from `hookc4.c` (`build-client.ps1 -Check`: STALE since 12-05).
+  The live client therefore predated 12-25's "a hook's infrastructure error fails open": a broken guard path exited
+  3, which the app harness treats as a deny. Now `in sync`, `verify-resident` ALL PASS.
+
 - **A prompt and a turn end no longer parse every message ever sent, and `prune` clears the message store's
   per-session markers (2027-01-01).**
   - `Get-FleetStopTextFallback` (`lib\FleetStop.ps1`) runs in both prompt hooks and in the Stop chain's fleet gate.
