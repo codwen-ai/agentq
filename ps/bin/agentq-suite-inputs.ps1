@@ -196,7 +196,7 @@ $script:AqSuiteInputMap = [ordered]@{
         'perf'                    = @('ps/tests/test-agentq-perf.ps1')
         'recipes'                 = @('ps/tests/test-recipes.ps1')
         'git net timeout'         = @('ps/tests/test-git-net-timeout.ps1')
-        'gate suites exist'       = @('ps/tests/test-gate-suites-exist.ps1')
+        'gate suites exist'       = @('ps/tests/test-gate-suites-exist.ps1', 'ps/tests/run-all.ps1')
         'install drift'           = @('ps/tests/test-install-drift.ps1')
         'profiler regression'     = @('ps/tests/test-agentq-profile.ps1')
         'slo second red'          = @('ps/tests/slo-second-red.test.mjs', 'ps/tests/slo-second-red-baseline.json')
@@ -236,7 +236,10 @@ $script:AqSuiteInputMap = [ordered]@{
 # A change here can alter WHICH suites exist, HOW they run, or HOW this decision is made, so the only
 # safe answer is "run everything". Same idea as the pre-push hook's ROOT_CHANGED widening.
 $script:AqGlobalInputGlobs = @(
-    'ps/tests/run-all.ps1'                 # the runner and the suite table itself
+    'ps/tests/run-all.ps1'                 # the runner and the suite table itself - EXCEPT an edit confined to
+                                           # suite-table entries and comments, which Select-AqSuites narrows to the
+                                           # entries it touched + the suites that declare run-all.ps1
+                                           # (Get-AqRunAllTableDelta, 2026-12-31)
     'ps/bin/agentq-config.json'            # gateSuites.<repo> - the list being narrowed
     'ps/devcloud/gate.ps1'                 # the caller
     'ps/devcloud/pool-suites.ps1'          # the pool half the selection is transported to
@@ -262,13 +265,14 @@ function Get-AqGlobalInputGlobs { @($script:AqGlobalInputGlobs) }
 
 # Run git and NEVER throw: every caller must treat an error as "cannot prove -> run".
 function Invoke-AqGitCapture {
-    param([string]$RepoRoot = '.', [string[]]$GitArgs = @())
+    # -KeepBlank keeps empty lines: a file read with `git show` must keep its line numbers.
+    param([string]$RepoRoot = '.', [string[]]$GitArgs = @(), [switch]$KeepBlank)
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
         $out = & git -C $RepoRoot @GitArgs 2>$null
         $code = $LASTEXITCODE
-        $lines = @(@($out) | ForEach-Object { "$_" } | Where-Object { $_.Trim().Length -gt 0 })
+        $lines = @(@($out) | ForEach-Object { "$_" } | Where-Object { $KeepBlank -or $_.Trim().Length -gt 0 })
         [pscustomobject]@{ Ok = ($code -eq 0); Lines = $lines }
     } catch {
         [pscustomobject]@{ Ok = $false; Lines = @() }
@@ -282,6 +286,70 @@ function Get-AqChangedPaths {
     if (-not $Base -or -not "$Base".Trim()) { return [pscustomobject]@{ Ok = $false; Paths = @(); Reason = 'no base commit' } }
     $r = Invoke-AqGitCapture -RepoRoot $RepoRoot -GitArgs @('diff', '--name-only', "$Base...$Head")
     [pscustomobject]@{ Ok = $r.Ok; Paths = $r.Lines; Reason = $(if ($r.Ok) { '' } else { 'git diff failed' }) }
+}
+
+# The suite TABLE of a run-all.ps1 text: the 1-based line numbers of its `$suites = [ordered]@{` opener and
+# of the first top-level `}` after it, or $null when that shape is not there.
+function Get-AqSuiteTableRange {
+    param([string[]]$Lines)
+    $start = -1
+    for ($i = 0; $i -lt @($Lines).Count; $i++) {
+        $l = "$($Lines[$i])"
+        if ($start -lt 0) { if ($l -match '^\$suites\s*=\s*\[ordered\]@\{\s*$') { $start = $i + 1 } }
+        elseif ($l -match '^\}\s*$') { return [pscustomobject]@{ Start = $start; End = $i + 1 } }
+    }
+    return $null
+}
+
+# ps/tests/run-all.ps1 holds BOTH the runner and the suite table, and most of its edits are a new or changed
+# table ENTRY (21 of the 40 commits that touched it in the 30 days to 2026-12-31). An entry is the argv of ONE
+# suite: it never changes how the runner runs the others, yet as a harness global it widened every such land to
+# all 109 gate suites (measured 2026-12-31: 15.7 min of serial suites alone on a quiet box, 5.4 h under load).
+# TableOnly=$true ONLY when every changed line of the range is blank, a whole-line comment (never `#requires`)
+# or a single-line table entry ('name' = @('-File'|'-Command', ...)) INSIDE the table of its own side of the
+# diff; Suites names the entries that changed. Anything else - another line, no table, a here-string or block
+# comment on either side (a line-based reading would be unsafe), any git error - is TableOnly=$false, and the
+# caller widens to every suite as before.
+function Get-AqRunAllTableDelta {
+    param([string]$RepoRoot = '.', [string]$Base, [string]$Head = 'HEAD', [string]$Path = 'ps/tests/run-all.ps1')
+    $no = [pscustomobject]@{ TableOnly = $false; Suites = @(); Reason = '' }
+    if (-not $Base -or -not "$Base".Trim()) { $no.Reason = 'no base commit'; return $no }
+    $mb = Invoke-AqGitCapture -RepoRoot $RepoRoot -GitArgs @('merge-base', $Base, $Head)
+    if (-not $mb.Ok -or -not @($mb.Lines).Count) { $no.Reason = 'no merge base'; return $no }
+    $old = "$(@($mb.Lines)[0])".Trim()
+    $range = @{}
+    foreach ($side in @(@{ Key = '-'; Rev = $old }, @{ Key = '+'; Rev = $Head })) {
+        $f = Invoke-AqGitCapture -RepoRoot $RepoRoot -GitArgs @('show', "$($side.Rev):$Path") -KeepBlank
+        if (-not $f.Ok) { $no.Reason = "cannot read $Path at $($side.Rev)"; return $no }
+        if (@($f.Lines | Where-Object { "$_" -match '@["'']\s*$' -or "$_".Contains('<#') }).Count) { $no.Reason = 'a here-string or block comment makes a line-based reading unsafe'; return $no }
+        $r = Get-AqSuiteTableRange -Lines @($f.Lines)
+        if ($null -eq $r) { $no.Reason = 'no suite table found'; return $no }
+        $range[$side.Key] = $r
+    }
+    $d = Invoke-AqGitCapture -RepoRoot $RepoRoot -GitArgs @('diff', '--unified=0', '--no-color', '--no-ext-diff', $old, $Head, '--', $Path) -KeepBlank
+    if (-not $d.Ok) { $no.Reason = 'git diff failed'; return $no }
+    $entryRx = "^\s*'([^']+)'\s*=\s*@\(\s*'-(?:File|Command)'.*\)\s*(?:#.*)?$"
+    $names = New-Object System.Collections.Generic.List[string]
+    $ln = @{ '-' = 0; '+' = 0 }
+    $inHunk = $false
+    foreach ($row in @($d.Lines)) {
+        $s = "$row"
+        if ($s -match '^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@') { $ln['-'] = [int]$Matches[1]; $ln['+'] = [int]$Matches[2]; $inHunk = $true; continue }
+        if (-not $inHunk -or $s.Length -eq 0) { continue }
+        $sign = "$($s[0])"
+        if ($sign -ne '+' -and $sign -ne '-') { continue }
+        $at = $ln[$sign]; $ln[$sign] = $at + 1
+        $body = $s.Substring(1)
+        $t = $body.Trim()
+        if (-not $t) { continue }
+        if ($t.StartsWith('#') -and $t -notmatch '^#\s*requires\b') { continue }
+        $inTable = ($at -gt $range[$sign].Start -and $at -lt $range[$sign].End)
+        $balanced = (($body.Split('(').Count) -eq ($body.Split(')').Count))
+        if ($inTable -and $balanced -and $body -match $entryRx) { if (-not $names.Contains($Matches[1])) { $names.Add($Matches[1]) }; continue }
+        $no.Reason = "line $at of $Path is not a suite-table entry"
+        return $no
+    }
+    [pscustomobject]@{ TableOnly = $true; Suites = @($names); Reason = '' }
 }
 
 # A declared glob -> a regex string, or $null when the glob is a form this script will NOT guess at
@@ -421,6 +489,8 @@ function Select-AqSuites {
     if ($null -eq $GlobalGlobs) { $GlobalGlobs = Get-AqGlobalInputGlobs }
 
     $globalChanged = $false; $globalReason = ''
+    # set here, never inherited: an unset local would read a caller's variable of the same name
+    $tableSuites = @(); $tableNote = ''
     # NOTE the name: `$changedPaths` would BE the parameter `$ChangedPaths` (PowerShell variable names are
     # case-INSENSITIVE), so `$changedPaths = @()` silently REPLACED whatever the caller passed and the
     # selection collapsed to "nothing changed" - every suite that declares inputs skipped. Measured
@@ -447,19 +517,39 @@ function Select-AqSuites {
         else {
             $deltaPaths = $cp.Paths
             $globals = @($GlobalGlobs | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+            $hitGlobs = @(); $hitPaths = @()
             foreach ($g in $globals) {
                 $rx = ConvertFrom-AqGlob $g
                 if ($null -eq $rx) { $globalChanged = $true; $globalReason = "a global input glob is unusable ('$g') - running every suite"; break }
                 $hit = @($deltaPaths | Where-Object { "$_" -match $rx })
-                if ($hit.Count) { $globalChanged = $true; $globalReason = "global input changed: $($hit -join ', ')"; break }
+                if ($hit.Count) { $hitGlobs += $g; $hitPaths += $hit }
+            }
+            if (-not $globalChanged -and $hitGlobs.Count) {
+                # The one exception (see Get-AqRunAllTableDelta): an edit of run-all.ps1 confined to suite-table
+                # entries and comments runs the entries it touched plus every suite that declares run-all.ps1.
+                $hitPaths = @($hitPaths | Select-Object -Unique)
+                $td = $null
+                if ($hitGlobs.Count -eq 1 -and $hitGlobs[0] -eq 'ps/tests/run-all.ps1' -and $hitPaths.Count -eq 1) {
+                    $td = Get-AqRunAllTableDelta -RepoRoot $RepoRoot -Base $Base -Head $Head
+                }
+                if ($td -and $td.TableOnly) {
+                    $tableSuites = @($td.Suites)
+                    $tableNote = 'ps/tests/run-all.ps1 changed only in its suite table (' + $(if ($tableSuites.Count) { "entries: $($tableSuites -join ', ')" } else { 'comments only' }) + ')'
+                } else {
+                    $globalChanged = $true
+                    $globalReason = "global input changed: $($hitPaths -join ', ')" + $(if ($td -and $td.Reason) { " ($($td.Reason))" } else { '' })
+                }
             }
         }
     }
 
     $decisions = @()
+    $tableSet = @{}; foreach ($n in @($tableSuites)) { $tableSet["$n".ToLowerInvariant()] = $true }
     foreach ($s in $Suites) {
         if ($globalChanged) {
             $decisions += [pscustomobject]@{ Suite = $s; Decision = 'force-run'; Reason = $globalReason; Globs = @(); Changed = @() }
+        } elseif ($tableSet.ContainsKey("$s".ToLowerInvariant())) {
+            $decisions += [pscustomobject]@{ Suite = $s; Decision = 'run'; Reason = 'its entry in the ps/tests/run-all.ps1 suite table changed'; Globs = @(); Changed = @() }
         } else {
             $decisions += Resolve-AqSuiteInputDecision -Suite $s -Base $Base -Head $Head -RepoRoot $RepoRoot -Map $Map -ChangedPaths $deltaPaths
         }
@@ -469,7 +559,7 @@ function Select-AqSuites {
     $skip = @($decisions | Where-Object { $_.Decision -eq 'skip' } | ForEach-Object { $_.Suite })
     $proved = ($run.Count -gt 0 -and $skip.Count -gt 0)
     $reason = if ($globalChanged) { $globalReason }
-        elseif ($proved) { "narrowed by input change: $($run.Count) run / $($skip.Count) skip" }
+        elseif ($proved) { "narrowed by input change: $($run.Count) run / $($skip.Count) skip" + $(if ($tableNote) { "; $tableNote" } else { '' }) }
         else { 'no narrowing proved (running every suite)' }
 
     [pscustomobject]@{ Base = $Base; Head = $Head; Proved = $proved; Run = $run; Skip = $skip; Decisions = $decisions; Reason = $reason }

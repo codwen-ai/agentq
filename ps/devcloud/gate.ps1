@@ -60,6 +60,9 @@
   contention-bound on ONE pool checkout (git/lease work shares the same tree), so 4 -> 8 bought 1.3%
   (1035.7 s vs 1049.2 s, i.e. inside the noise - a `-Parallel 8` "hang" was a misread of the serial
   `install` barrier's legitimate silence). Exposed so a future change is measurable, not assumed.
+  The repo's `poolParallel` (ps/bin/agentq-config.json) overrides the default: 8 since 2026-12-31, measured
+  on the LOCAL box (-LocalOnly, today's agentq gate), where 4 pooled suites kept the whole gate tree at
+  0.1-1.4 of 32 cores - the suites wait on real timers there, so the pooled phase scales with the width.
 
 .PARAMETER SuiteTimeoutMin
   Kill a single suite (whole process tree) after n minutes and count it as failed. Default 25, applied on
@@ -333,7 +336,10 @@ if ($live.Count) {
 # the gate with nothing to run. The widening rule, applied in the module and kept EXPLICIT there:
 #   * HARNESS global (the runner, the suite table, the pool half, the module, THIS caller) - a change
 #     alters which suites exist / how every suite runs / how this decision is made, so it widens to
-#     EVERY suite and the message NAMES the changed file and the count (it is the evidence).
+#     EVERY suite and the message NAMES the changed file and the count (it is the evidence). ONE
+#     exception (2026-12-31): an edit of run-all.ps1 confined to suite-table entries and comments (21 of
+#     the 40 run-all.ps1 commits in 30 days) narrows to the entries it touched plus the suites that
+#     declare run-all.ps1 - an entry is one suite's argv, never how the runner runs the others.
 #   * SCOPED global (`ps/install.ps1`: an installer that runs no suite) - a change narrows to the suites
 #     that DECLARE it (install / script scope / install wiring), never to all 43.
 $selection = $null
