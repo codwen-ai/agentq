@@ -282,6 +282,12 @@ try {
     [IO.File]::WriteAllText($cPath, (($c -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
   }
 
+  # The recovery gets what the 10 s hook timeout leaves after the process start, and on a saturated box a
+  # powershell.exe start can use all of it: measured 2026-12-31 in a pooled install gate, the CONTROL below came
+  # back empty, so MUTATION 3 and the intact case passed for the wrong reason. These cases pin the rebuild, not
+  # the machine: they run with a timeout no process start can use up, and the 1 ms case pins the budget itself.
+  $roomyTimeoutMs = '120000'
+  $env:AGENTQ_RESUME_HOOK_TIMEOUT_MS = $roomyTimeoutMs
   Write-Chat 'add a disk metric' $false
   $lost = Invoke-Hook (Payload 'add a disk metric' $MY $tPath)
   Injects 'a lost turn is rebuilt on ANY prompt, through this hook' $lost 'LOST-ROUND-SENTINEL' 'MY-AUTO-SENTINEL'
@@ -297,13 +303,14 @@ try {
   Write-Chat 'add a disk metric' $false
   $env:AGENTQ_RESUME_HOOK_TIMEOUT_MS = '1'
   Silent 'with no time left before the hook timeout the recovery is skipped, never half done' (Invoke-Hook (Payload 'add a disk metric' $MY $tPath))
-  Remove-Item Env:AGENTQ_RESUME_HOOK_TIMEOUT_MS -ErrorAction SilentlyContinue
+  $env:AGENTQ_RESUME_HOOK_TIMEOUT_MS = $roomyTimeoutMs
 
   # MUTATION 3: without the call the lost turn is gone again; the unmodified pair is the control.
   $ctl = Invoke-MutatedPair '' '' (Payload 'add a disk metric' $MY $tPath)
   if ($ctl) { Injects 'CONTROL: the pair harness reaches the recovery' $ctl 'LOST-ROUND-SENTINEL' }
   $mut3 = Invoke-MutatedPair '$recovered = Get-RecoveredTurn' '$recovered = ''''' (Payload 'add a disk metric' $MY $tPath)
   if ($mut3) { Silent 'MUTATION 3 (no recovery call) loses the rebuilt turn' $mut3 }
+  Remove-Item Env:AGENTQ_RESUME_HOOK_TIMEOUT_MS -ErrorAction SilentlyContinue
 
   # The answer is pure ASCII (\u escapes): Windows PowerShell writes stdout in the console's OEM code page,
   # which turned the s-comma and t-comma of a Romanian note into '?'. Built by CODE POINT: this file is ASCII.
