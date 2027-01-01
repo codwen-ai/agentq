@@ -827,14 +827,14 @@ if ($chatId -and $env:AGENTQ_NO_CHAT_KEEPALIVE -ne '1') {
 
 # ---- shared-clone predicate (mirrors agentq Assert-SharedCloneWriteAllowed, 2026-11-22) ------
 # A hook cannot import agentq.ps1, so the test is written ONCE here so Rule A (a raw git commit)
-# and Rule B (a plan/*.csv write) cannot drift apart. True ONLY for the repo's MAIN working tree
+# and the edit rule (any path written in a refuse clone) cannot drift apart. True ONLY for the repo's MAIN working tree
 # (a leased slot is a LINKED worktree: git-dir != git-common-dir) that agentq-config.json marks
 # sharedCloneMode=refuse (a per-repo sharedCloneModeRepos entry wins) and that HAS slots
 # (<parent-of-top>\.wt\<repo> or <CODAI_WT_ROOT|E:\gh\.wt>\<repo>, per repo - see below).
 # AGENTQ_SHARED_CLONE_COMMIT_OK=1 is agentq's own documented one-off
 # escape and disables it. Returns @{ top = <main worktree>; repo = <name> }, or $null. Never blocks.
-# All three paths come from ONE `git rev-parse`: on Windows each spawn is ~50-80 ms and Rule A/B are
-# the only rules that need git, so this is the whole discovery cost of the call.
+# All three paths come from ONE `git rev-parse`: on Windows each spawn is ~50-80 ms and Rule A and the
+# edit rule are the only rules that need git, so this is the whole discovery cost of the call.
 function Get-GuardSharedClone([string]$dir) {
   if (-not $dir) { return $null }
   if ($env:AGENTQ_SHARED_CLONE_COMMIT_OK -eq '1') { return $null }
@@ -873,7 +873,7 @@ function Get-GuardSharedClone([string]$dir) {
   if (-not (Test-Path -LiteralPath $siblingSlots) -and -not (Test-Path -LiteralPath $managedSlots)) { return $null }
   return [pscustomobject]@{ top = $top; repo = $scRepo }
 }
-# The path-based caller (Rule B) already knows the repo root and only needs the verdict.
+# The path-based caller (the edit rule) already knows the repo root and only needs the verdict.
 function Test-GuardSharedClone([string]$repoTop) {
   $sc = Get-GuardSharedClone $repoTop
   if ($sc) { return $sc.repo }
@@ -910,7 +910,8 @@ function Resolve-GuardRepoPath([string]$file, [string]$root) {
 # Drafts edited directly in the shared clone (E:\gh\<repo>) stay behind after the same work lands
 # from a worktree slot in another form; git-autosync then cannot fast-forward (codai/brivio/
 # dragoscatalin/dashy/vmui were 1-26 days behind on exactly that). Non-blocking advisory, emitted
-# by Flush-Stderr on the allow path. Scratch, docs/plan/markdown and non-repo paths are exempt.
+# by Flush-Stderr on the allow path. Scratch (.copilot-tmp, .git) and non-repo paths are exempt in
+# every mode; docs/plan/markdown only outside refuse mode (2027-01-01, see the loop below).
 # CODAI_SHARED_CLONE_WRITE_OK is a DELIBERATE ONE-OFF ($env: set for the command at hand). A value
 # persisted at User/Machine scope (setx, System properties) is inherited by EVERY process, so
 # honouring it turned that one-off into a machine-wide disarm of this control: on 2026-11-20
@@ -945,7 +946,7 @@ if ($isEditTool) {
       foreach ($m in [regex]::Matches("$($container.input)", '\*\*\* (?:Update|Add|Delete) File: ([^\r\n]+)')) { $wps.Add($m.Groups[1].Value.Trim()) }
     }
   }
-  # $wp stays the FIRST path: Rule B below and the older single-path readers use it.
+  # $wp stays the FIRST path: the older single-path readers use it.
   $wp = if ($wps.Count) { "$($wps[0])" } else { $null }
   $ghRoot = if ($env:CODAI_GH_ROOT) { $env:CODAI_GH_ROOT } else { 'E:\gh' }
   $scHard = [System.Collections.Generic.List[string]]::new()
@@ -953,8 +954,15 @@ if ($isEditTool) {
     $info = Resolve-GuardRepoPath $one $ghRoot
     if ($info) {
       $repoDir = $info.dir; $rel = $info.rel
-      $exempt = $rel -match '(?i)^(\.copilot-tmp|\.git|plan|docs|memories)\\' -or $rel -match '(?i)\.(md|mdx|txt|csv)$'
-      if (-not $exempt) {
+      # Scratch git never shows (.copilot-tmp is gitignored, .git is the repo itself) cannot leave a draft
+      # behind: exempt in every mode. Docs, plans, markdown and tracker CSVs used to be exempt too, and
+      # that exemption is how agents kept leaving files in the read-only clone (2027-01-01, owner: two
+      # untracked docs in E:\gh\codai, each only pushed to a publish/* topic that never landed, and a
+      # third agent fixing one of them in place). They now stay silent only OUTSIDE refuse mode; in a
+      # refuse clone they are denied exactly like source. The owner's own edits never reach this hook.
+      $scratch = $rel -match '(?i)^(\.copilot-tmp|\.git)\\'
+      $docLike = $rel -match '(?i)^(plan|docs|memories)\\' -or $rel -match '(?i)\.(md|mdx|txt|csv)$'
+      if (-not $scratch) {
         # ADR 0004 (W4-1): mode from agentq-config.json (sharedCloneModeRepos.<repo> wins over sharedCloneMode).
         $scRepo = Split-Path -Leaf $repoDir
         $scMode = 'warn'
@@ -971,8 +979,10 @@ if ($isEditTool) {
         } catch { }
         # ADR 0009 stage 0 (OQ-008): a repo marked refuse that has NO slots of its own keeps the
         # ADVISORY, so its agent is never left with nowhere to work. Same rule as Get-GuardSharedClone
-        # (one predicate, so the edit rule and Rule A/B cannot disagree).
+        # (one predicate, so the edit rule and Rule A cannot disagree).
         if ($scMode -eq 'refuse' -and -not (Test-GuardSharedClone $repoDir)) { $scMode = 'warn' }
+        # Outside refuse mode a doc stays what it always was: silent and unjournaled.
+        if ($docLike -and $scMode -ne 'refuse') { continue }
         $scOv = Get-SharedCloneOverride; $scOverride = $scOv.allowed
         if ($scMode -ne 'off') {
           try {
@@ -997,33 +1007,14 @@ if ($isEditTool) {
     }
   }
   if ($scHard.Count) {
-    [Console]::Error.WriteLine("BLOCKED by guard (HARD, ADR 0004, sharedCloneMode=refuse): " + ($scHard -join ' ; ') + " is SOURCE in a SHARED clone, which is read-only for agents.")
-    [Console]::Error.WriteLine("This call names: " + ($wps -join ' , ') + ". A tool call is applied as ONE unit, so a single refused path refuses all of them - the other paths were NOT written either. Put every source path in your leased slot and re-issue the whole call.")
-    [Console]::Error.WriteLine("Lease a slot: pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\agentq.ps1`" lease -Purpose <why> [-Branch <topic>], edit + commit + push there, then unlease. Docs, plans, markdown and .copilot-tmp stay writable here. A deliberate one-off: set CODAI_SHARED_CLONE_WRITE_OK=1 (journaled).")
-    Deny-Exit -HardBlock -HardBlockNote 'at least one path in this call writes source in a shared clone; a call is applied as a unit, so it is refused whole - lease a slot, or set CODAI_SHARED_CLONE_WRITE_OK=1 for a journaled one-off'
+    [Console]::Error.WriteLine("BLOCKED by guard (HARD, ADR 0004, sharedCloneMode=refuse): " + ($scHard -join ' ; ') + " is in a SHARED clone, which is read-only for agents - source, docs, plans and markdown alike.")
+    [Console]::Error.WriteLine("This call names: " + ($wps -join ' , ') + ". A tool call is applied as ONE unit, so a single refused path refuses all of them - the other paths were NOT written either. Put every path in your leased slot and re-issue the whole call.")
+    [Console]::Error.WriteLine("Lease a slot: pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\agentq.ps1`" lease -Purpose <why> [-Branch <topic>], write there, land FROM THE SLOT (agentq commit -Paths a,b then agentq land -Branch <topic> -Onto main; for docs alone: agentq publish -Paths a,b -Message `"docs(...): ...`" -Purpose `"why`" -Onto main -Land), then unlease. A doc or a report is no exception: a file left here lands nowhere, and publish without -Land only pushes a topic ref. Only gitignored scratch (.copilot-tmp) is writable here.")
+    Deny-Exit -HardBlock -HardBlockNote 'at least one path in this call writes a shared clone, read-only for agents (docs and markdown included); a call is applied as a unit, so it is refused whole - lease a slot'
   }
-
-  # ---- Rule B: a plan/*.csv written in the shared clone (2026-11-22) -------------------------
-  # Plan CSVs are DELIBERATELY exempt from the source-write rule above (they are tracker data an
-  # agent edits in place), yet they are exactly what wedged codai for ~4 h: two tracked tracker
-  # files (plan/dev-cloud-CANONICAL.csv|.md) left uncommitted made git-autosync refuse ("local
-  # edit(s) collide with incoming and are still being edited"), and it reverts colliding drafts.
-  # WARN, never deny: write the rows in your leased slot, or publish them.
-  # Same class of bug as above, and the same fix: a multi-file patch can carry a plan/*.csv hunk
-  # beside its source hunks, and only the first header used to be read (2026-11-25).
-  foreach ($oneB in $wps) {
-    $infoB = Resolve-GuardRepoPath $oneB $ghRoot
-    if ($infoB) {
-      $relB = $infoB.rel.Replace('\', '/')
-      if ($relB -match '(?i)(^|/)plan/[^/]+\.csv$') {
-        $scRepoB = Test-GuardSharedClone $infoB.dir
-        if ($scRepoB) {
-          $script:SharedWarn = "WARNING (shared clone): writing $relB directly in the SHARED clone of $scRepoB. Tracker CSVs left uncommitted here block git-autosync - it cannot move main while they exist, and it reverts colliding drafts (2026-11-22: plan/dev-cloud-CANONICAL.csv wedged codai for ~4 h). Write the rows in your leased slot, or publish them: pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\agentq.ps1`" publish -Paths $relB -Message `"docs(plan): ...`" -Purpose `"why`" [-Onto main]."
-          [Console]::Error.WriteLine($script:SharedWarn)
-        }
-      }
-    }
-  }
+  # Rule B (2026-11-22: a WARNING for a plan/*.csv written in a refuse clone) is gone since 2027-01-01:
+  # the rule above now denies a tracker CSV there like any other path; only the owner's one-off escape
+  # still reached the warning, and the owner needs no warning about a write made on purpose.
 }
 
 # ---- Rule A: a raw commit in the shell of a shared clone (2026-11-22) ------------------------

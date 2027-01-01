@@ -1,9 +1,9 @@
 # Shared-clone writes: advisory in warn mode, HARD deny in refuse mode (ADR 0004 §4, wired 2026-11-18 -
-# the D-40 soft path had silently turned the documented deny into a warning), silent for slots/docs/scratch.
-# 2026-11-22: two NEW warnings (never denials) for the paths that actually wedge a shared clone - a raw
-# `git commit` typed into a shell (Rule A) and a plan/*.csv written in place (Rule B). D-40 keeps only
-# force-push, reset --hard, clean -f and worktree remove --force hard, and agentq itself still refuses
-# `commit`/`land` in a refuse clone, so the enforcement is not lost by warning here.
+# the D-40 soft path had silently turned the documented deny into a warning), silent for slots/scratch.
+# 2026-11-22: a raw `git commit` typed into a shell (Rule A) got a rule of its own (a HARD deny since
+# 2026-12-15), and a plan/*.csv written in place got a warning (Rule B).
+# 2027-01-01 (owner): docs, plans, markdown and tracker CSVs are no longer exempt in a refuse clone - they
+# are denied like source, which retired Rule B. They stay silent in warn mode, in slots and without slots.
 param([string]$Guard = (Join-Path $PSScriptRoot '..\hooks\guard-tooluse.ps1'))
 $ErrorActionPreference = 'Stop'
 $root = Join-Path ([IO.Path]::GetTempPath()) ('gsc-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
@@ -72,7 +72,15 @@ Ok ($r.out -notmatch 'WARNING \(allowed\)') 'refuse: no longer downgraded to a w
 $r = Call 'replace_string_in_file' @{ filePath = "$root\repo\src\a.ts"; oldString = 'x'; newString = 'y'; explanation = 'axiom-override: I want to edit the shared clone anyway' }
 Ok ($r.out -match '"permissionDecision":"deny"') 'refuse: an axiom-override does NOT lift a hard refusal'
 $r = Call 'replace_string_in_file' @{ filePath = "$root\repo\docs\x.md"; oldString = 'x'; newString = 'y' }
-Ok ($r.out -notmatch '"deny"') 'refuse: docs/markdown still writable'
+# 2027-01-01 (owner): a doc is no longer exempt here. Agents left two untracked docs in E:\gh\codai that only
+# ever reached publish/* topics; the exemption is how they got there. Denied and journaled like source.
+Ok ($r.out -match '"permissionDecision":"deny"' -and $r.out -match 'docs\\\\x\.md' -and (Lines)[-1].mode -eq 'refuse' -and "$((Lines)[-1].paths)" -eq 'docs/x.md') 'refuse: a doc is denied and journaled like source'
+$r = Call 'create_file' @{ filePath = "$root\repo\README.md"; content = 'x' }
+Ok ($r.out -match '"permissionDecision":"deny"') 'refuse: root markdown denied'
+$r = Call 'create_file' @{ filePath = "$root\repo\.copilot-tmp\note.md"; content = 'x' }
+Ok ($r.code -eq 0 -and $r.out -notmatch 'SHARED clone') 'refuse: gitignored scratch (.copilot-tmp) stays writable and silent'
+$r = Call 'create_file' @{ filePath = "$root\.wt\repo\task-1\docs\x.md"; content = 'x' }
+Ok ($r.out -notmatch 'SHARED clone') 'refuse: a doc in a leased slot stays writable'
 $r = Call 'replace_string_in_file' @{ filePath = "$root\.wt\repo\task-1\src\a.ts"; oldString = 'x'; newString = 'y' }
 Ok ($r.out -notmatch '"deny"') 'refuse: slot writable'
 $env:CODAI_SHARED_CLONE_WRITE_OK = '1'
@@ -96,6 +104,8 @@ if ($ps51) {
   Ok ($r.out -match '"permissionDecision":"deny"' -and $r.out -match 'sharedCloneMode=refuse' -and (Lines)[-1].mode -eq 'refuse') 'per-repo refuse denies under Windows PowerShell 5.1 too'
   $r = Call 'replace_string_in_file' @{ filePath = "$root\other\src\a.ts"; oldString = 'x'; newString = 'y' } $ps51
   Ok ($r.out -match 'SHARED clone' -and (Lines)[-1].mode -eq 'warn') 'Windows PowerShell 5.1: another repo keeps the advisory'
+  $r = Call 'create_file' @{ filePath = "$root\repo\docs\y.md"; content = 'x' } $ps51
+  Ok ($r.out -match '"permissionDecision":"deny"') 'Windows PowerShell 5.1: a doc in a refuse clone is denied too'
 } else { 'PASS (Windows PowerShell 5.1 not on this machine: the 5.1 cases did not run)' }
 '{"sharedCloneModeRepos":{"repo":"off"}}' | Set-Content $cfg
 $n1 = (Lines).Count
@@ -131,18 +141,18 @@ Remove-Item Env:AGENTQ_SHARED_CLONE_COMMIT_OK
 # tool call is the shared-clone drift the guard stops, so it is a HARD deny.
 $r = CallCmd "`$env:AGENTQ_SHARED_CLONE_COMMIT_OK='1'; git commit -m x -- a.ts"
 Ok ($r.out -match 'owner' -and $r.out -match 'permissionDecision":"deny') 'shell: an agent setting the owner-only shared-clone escape is DENIED'
-# Rule B: a plan CSV is exempt from the source-write rule above (tracker rows are edited in place),
-# which is exactly why it needs its own rule - those uncommitted rows are what wedged codai for ~4 h.
+# 2027-01-01 (owner): Rule B's plan/*.csv WARNING is gone - a tracker CSV (or any doc) in a refuse clone is
+# DENIED by the edit rule, nested or not; it stays silent in a slot and outside refuse mode.
 $r = Call 'replace_string_in_file' @{ filePath = "$root\repo\plan\dev-cloud-CANONICAL.csv"; oldString = 'x'; newString = 'y' }
-Ok ($r.code -eq 0 -and $r.out -match 'SHARED clone' -and $r.out -match 'dev-cloud-CANONICAL' -and $r.out -notmatch '"deny"') 'plan CSV in the shared clone: warned, not denied'
+Ok ($r.out -match '"permissionDecision":"deny"' -and $r.out -match 'dev-cloud-CANONICAL') 'plan CSV in the shared clone: DENIED (a warning until 2027-01-01)'
 $r = Call 'create_file' @{ filePath = "$root\repo\notes\plan\b.csv"; content = 'a' }
-Ok ($r.out -match 'SHARED clone' -and $r.out -match 'b\.csv') 'nested */plan/*.csv: warned'
+Ok ($r.out -match '"permissionDecision":"deny"' -and $r.out -match 'b\.csv') 'nested */plan/*.csv: denied'
 $r = Call 'replace_string_in_file' @{ filePath = "$root\.wt\repo\task-1\plan\a.csv"; oldString = 'x'; newString = 'y' }
 Ok ($r.out -notmatch 'SHARED clone') 'plan CSV in a leased slot: silent'
 $r = Call 'replace_string_in_file' @{ filePath = "$root\repo\plan\notes.md"; oldString = 'x'; newString = 'y' }
-Ok ($r.out -notmatch 'SHARED clone') 'a non-CSV under plan/: silent'
+Ok ($r.out -match '"permissionDecision":"deny"') 'a non-CSV under plan/: denied too'
 $r = Call 'replace_string_in_file' @{ filePath = "$root\other\plan\a.csv"; oldString = 'x'; newString = 'y' }
-Ok ($r.out -notmatch 'SHARED clone') 'plan CSV outside a shared clone: silent'
+Ok ($r.out -notmatch 'SHARED clone') 'plan CSV outside a refuse clone: silent'
 
 # 2026-11-25 (owner-ticked I1): a MULTI-FILE call is judged as a WHOLE. Only the FIRST `*** File:`
 # header of a patch used to be read, so a patch whose first hunk was legitimate got source INTO the
@@ -189,6 +199,11 @@ Ok ($r.out -match '"permissionDecision":"deny"' -and $r.out -match 'sharedCloneM
 Ok ((Lines)[-1].repo -eq 'nested') 'nested clone: journaled under the nested repo name'
 $r = Call 'replace_string_in_file' @{ filePath = "$root\frontiers\nested2\src\a.ts"; oldString = 'x'; newString = 'y' }
 Ok ($r.out -notmatch '"deny"') 'nested clone without a slot of its own keeps the advisory'
+# 2027-01-01: docs follow the same two halves - denied where a slot exists, silent where none does.
+$r = Call 'create_file' @{ filePath = "$root\frontiers\nested\docs\x.md"; content = 'x' }
+Ok ($r.out -match '"permissionDecision":"deny"') 'nested clone with managed slots: a doc is denied too'
+$r = Call 'create_file' @{ filePath = "$root\frontiers\nested2\docs\x.md"; content = 'x' }
+Ok ($r.out -notmatch '"deny"' -and $r.out -notmatch 'SHARED clone') 'nested clone without slots: a doc stays silent (nowhere else to work)'
 if ($ps51) {
   $r = Call 'replace_string_in_file' @{ filePath = "$root\frontiers\nested\src\a.ts"; oldString = 'x'; newString = 'y' } $ps51
   Ok ($r.out -match '"permissionDecision":"deny"') 'nested clone refused under Windows PowerShell 5.1 too'
