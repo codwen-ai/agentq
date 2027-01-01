@@ -21,12 +21,31 @@
     - the stop is a subagent's (parentAgentId): its final message goes to its parent, not to the user;
     - stopReason is set and is not end_turn (a cancel, an error);
     - the turn's last ask round was dismissed and no tool ran after it: he declined to answer in the tool;
+    - the session was started without ask_user (its session.tool_baseline lists no such tool): a forced turn could
+      never ask. Measured 2027-01-01: the baseline lists ask_user in interactive AND autopilot sessions alike, so
+      autopilot alone is not a reason to stay silent. No baseline found = unknown = the rule applies;
     - the classifier is missing or predates Get-ProseUserQuestion, the transcript is gone, anything throws.
   Output: {"decision":"block","reason":"..."}; the reason is the next prompt. Each block appends one line to
   ~/.codai/stop-state/app-blocked.jsonl (CODAI_STOP_STATE_DIR overrides), the evidence for tuning the rule.
   PS 5.1 compatible, ASCII only.
 #>
 $ErrorActionPreference = 'Stop'
+# A span of the transcript read raw, shared with its writer. Get-Content is not an option: measured 2027-01-01 under
+# Windows PowerShell 5.1 on a 15 MB events.jsonl, -Tail 4000 took 26.5 s (the runtime allows 20); reading the last
+# 4 MB raw took 129 ms.
+function Read-Span([string]$Path, [int]$Max, [switch]$FromEnd) {
+  $fs = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite,Delete')
+  try {
+    $whole = $fs.Length
+    $take = [int][Math]::Min($whole, $Max)
+    if ($FromEnd) { [void]$fs.Seek(-$take, 'End') }
+    $buf = New-Object byte[] $take
+    $got = 0
+    while ($got -lt $take) { $n = $fs.Read($buf, $got, $take - $got); if ($n -le 0) { break }; $got += $n }
+    return [pscustomobject]@{ Lines = @([Text.UTF8Encoding]::new($false).GetString($buf, 0, $got) -split "`r?`n"); Partial = ($take -lt $whole) }
+  }
+  finally { $fs.Dispose() }
+}
 try {
   $inBuf = [IO.MemoryStream]::new()
   [Console]::OpenStandardInput().CopyTo($inBuf)
@@ -40,27 +59,22 @@ try {
   if ($names -contains 'stopReason' -and "$($payload.stopReason)" -and "$($payload.stopReason)" -ne 'end_turn') { exit 0 }
   $path = if ($names -contains 'transcriptPath') { "$($payload.transcriptPath)" } else { '' }
   if (-not $path -or -not (Test-Path -LiteralPath $path)) { exit 0 }
+  # The ask tool must be on offer: the runtime records the session's tools once, in session.tool_baseline near the
+  # top of events.jsonl (~3 KB, within the first lines). Only a whole line is trusted.
+  $head = Read-Span -Path $path -Max 256KB
+  $baseline = @($head.Lines | Where-Object { $_.StartsWith('{"type":"session.tool_baseline"') -and $_.TrimEnd().EndsWith('}') }) | Select-Object -First 1
+  if ($baseline -and -not $baseline.Contains('"ask_user"')) { exit 0 }
   $module = if ($env:CODAI_STOP_CLASSIFIER) { $env:CODAI_STOP_CLASSIFIER } else { Join-Path $env:USERPROFILE '.copilot\hooks\lib\StopClassifier.psm1' }
   if (-not (Test-Path -LiteralPath $module)) { exit 0 }
   Import-Module $module -Force -DisableNameChecking
   if (-not (Get-Command Get-ProseUserQuestion -ErrorAction SilentlyContinue)) { exit 0 }
 
-  # The turn: the events after the last user.message, read from the tail. Get-Content -Tail is not an option: measured
-  # 2027-01-01 under Windows PowerShell 5.1 on a 15 MB events.jsonl, -Tail 4000 took 26.5 s (the runtime allows 20);
-  # reading the last 4 MB raw took 129 ms. A window that starts mid-line drops that first, partial line. Only the lines
-  # the rule needs are parsed - a tool.execution_complete carries the whole tool result.
-  $fs = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite,Delete')
-  try {
-    $whole = $fs.Length
-    $take = [int][Math]::Min($whole, 4MB)
-    [void]$fs.Seek(-$take, 'End')
-    $buf = New-Object byte[] $take
-    $got = 0
-    while ($got -lt $take) { $n = $fs.Read($buf, $got, $take - $got); if ($n -le 0) { break }; $got += $n }
-  }
-  finally { $fs.Dispose() }
-  $lines = @([Text.UTF8Encoding]::new($false).GetString($buf, 0, $got) -split "`r?`n")
-  if ($take -lt $whole -and $lines.Count -gt 1) { $lines = @($lines | Select-Object -Skip 1) }
+  # The turn: the events after the last user.message, from the last 4 MB. A window that starts mid-line drops that
+  # first, partial line. Only the lines the rule needs are parsed - a tool.execution_complete carries the whole tool
+  # result.
+  $tail = Read-Span -Path $path -Max 4MB -FromEnd
+  $lines = @($tail.Lines)
+  if ($tail.Partial -and $lines.Count -gt 1) { $lines = @($lines | Select-Object -Skip 1) }
   $start = 0
   for ($i = $lines.Count - 1; $i -ge 0; $i--) { if ($lines[$i].StartsWith('{"type":"user.message"')) { $start = $i + 1; break } }
   $ending = ''

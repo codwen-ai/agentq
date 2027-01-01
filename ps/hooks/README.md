@@ -373,7 +373,9 @@ before any ask check ran. The Copilot app had no stop rule at all.
 its prose and, when there is one, answers `{"decision":"block","reason":...}`: ask it through `ask_user`,
 then act on the answer in the same turn. Silent for a subagent's stop, for `stop_hook_active` (one forced
 turn per natural stop), for a stopReason other than `end_turn`, when the turn's last ask round was
-dismissed with nothing run after it, and whenever the classifier is missing or older than the rule.
+dismissed with nothing run after it, when the session's `session.tool_baseline` offers no `ask_user` (it
+does in interactive and autopilot sessions alike, measured), and whenever the classifier is missing or
+older than the rule.
 
 **Found on the way.** `Get-Content -Tail 4000` under Windows PowerShell 5.1 took 26.5 s on a 15 MB
 `events.jsonl` (the runtime allows 20); a raw read of the last 4 MB takes 129 ms, the whole hook 1.3 s.
