@@ -32,6 +32,18 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     agentq land waited in `verify:agentq` (cap 1) behind it. The owner chose to validate one pool run and then switch:
     this change landed on a gate that ran on `ws-agentq-win`. A lane with no live runner still falls back to the local
     run (`gate.ps1`).
+  - The validation found one BOX red and fixed it: the pool box had no gitleaks, and agentq keeps a backup, a wip
+    snapshot or a delta patch on the machine when no gitleaks can scan it (fail closed, `agentq-secret-filter.ps1`), so
+    six suites that push a backup failed there for the box (secret filter, agentq v2, lease liveness, recover, autosync
+    wip snapshot, land changelog; 23 FAIL lines, every one "gitleaks is not available in this process").
+    `pool-suites.ps1` now provisions gitleaks 8.30.1 once per VM like the ledger engine: the release archive is verified
+    against the pinned SHA-256 from its checksums file before it ever runs, then put on PATH and in `AGENTQ_GITLEAKS`;
+    a scanner that cannot be provisioned exits 2. `land gate pool` pins the rule (mutation-checked).
+  - Two earlier validation runs died for the pool's infrastructure, not for a suite: a RUNNING `ws-agentq-win` whose
+    runner had been dead 15 h (heartbeat 55,147 s old; the heal reset it and the claimed job was lost), and a mid-job
+    suspend at 08:58:20Z by codai's `devcloud-cost-watch` (GCP audit log, `codai-scheduler@codai-inference`), which
+    counts a runner as busy only while its heartbeat is a `busy` one younger than 3 min - the runner writes that
+    heartbeat once, at claim time.
 
 - **agentq's land gate no longer widens to every suite for an input-map or `gateSuites` entry (2027-01-01).**
   - `ps/bin/agentq-config.json` and `ps/bin/agentq-suite-inputs.ps1` are harness globals, so ANY edit of them ran all

@@ -119,6 +119,15 @@ Check 'pool-suites echoes the FAILED suites own logs into stdout (the streaming 
 # one). -TimeoutMin is the bound; -Parallel is pinned so a parallelism change is a deliberate edit.
 Check 'pool-suites bounds every suite with -TimeoutMin (a wedge is reported, not held)' ($poolText -match '(?m)-TimeoutMin\s+\d+')
 Check 'pool-suites passes an explicit -Parallel' ($poolText -match '(?m)-Parallel\s+\$Parallel')
+# The secret scanner the backup / snapshot pushes need (2027-01-01). Measured on ws-agentq-win: the box had no gitleaks,
+# so the pushes stayed local by design (agentq-secret-filter.ps1 fails closed) and six suites that push a backup failed
+# for the BOX, 23 FAIL lines. pool-suites must provision a PINNED release, verify its SHA-256 before it runs, put it on
+# PATH and in AGENTQ_GITLEAKS BEFORE run-all starts, and refuse loudly (exit 2) when it cannot - never skip the suites.
+$glSet = $poolText.IndexOf('$env:AGENTQ_GITLEAKS =')
+$glRun = $poolText.IndexOf('-File $runAll -Only')
+Check 'pool-suites provisions gitleaks for the backup pushes (pinned, SHA-256 verified, on PATH + AGENTQ_GITLEAKS before run-all, loud on failure)' `
+    (($poolText -match '(?m)^\$glVersion\s*=\s*''\d+\.\d+\.\d+''') -and ([regex]::Matches($poolText, '''[0-9a-f]{64}''').Count -ge 2) -and ($poolText -match 'Get-FileHash') -and
+     ($poolText -match '(?m)^\$env:PATH\s*=\s*\$glDir') -and $glSet -gt 0 -and $glRun -gt $glSet -and ($poolText -match '(?m)gitleaks[^\r\n]*exit 2')) "set=$glSet run=$glRun"
 
 # The pool CONCURRENCY must be a knob, not four separate literals: gate.ps1 hardcoded `4` in the -LocalOnly
 # run, in its echo and in both $inner argv shapes, so raising it meant editing a script and re-landing. 4 is
