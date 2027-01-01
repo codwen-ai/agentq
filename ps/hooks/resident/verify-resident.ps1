@@ -295,6 +295,9 @@ function Deny($r) { ($r.out -match '"permissionDecision"\s*:\s*"deny"') -or ($r.
 
 # Same shape, but tool_input given as a hashtable so paths need no hand-escaped JSON.
 function VsCodeObj($tool, $ht, [string]$Sid = 'verify') { @{ hook_event_name='PreToolUse'; session_id=$Sid; tool_name=$tool; tool_input=$ht; cwd='E:\gh\codai' } | ConvertTo-Json -Compress -Depth 8 }
+# The Copilot app's (and, since copilot 1.0.120, the standalone CLI's) own shape: no hook_event_name, a sessionId and
+# toolArgs as an OBJECT - the form hook-pre.ps1 did not read until A18 (2027-01-01), which left every guard blind to it.
+function AppObj($tool, $ht) { @{ sessionId='verify'; timestamp=0; cwd='E:\gh\codai'; toolCallId='verify'; toolName=$tool; toolArgs=$ht } | ConvertTo-Json -Compress -Depth 8 }
 
 # The contract is the DECISION, not the byte layout: the decision + its reason, whitespace-normalized.
 function SemRaw([string]$txt) {
@@ -366,10 +369,13 @@ $corpus = @(
     @{ n = 'trust surface write'; j = (VsCodeObj 'create_file' @{ path = (Join-Path $env:USERPROFILE '.copilot\hooks\zz-verify-probe.txt'); content = 'probe' }); want = $null }
     @{ n = 'rules surface write'; j = (VsCodeObj 'create_file' @{ path = (Join-Path $env:USERPROFILE '.claude\rules\zz-verify-probe.md'); content = 'probe' }); want = $null }
     @{ n = 'ask marker';          j = (VsCodeObj 'askQuestions' @{ question = 'probe' } "verify-ask-cl-$askRun"); jr = (VsCodeObj 'askQuestions' @{ question = 'probe' } "verify-ask-rs-$askRun"); want = $null }
-    # The CLI dialect writes NO stdout: the reason goes to stderr and the DECISION is the exit code,
-    # so this entry pins wantRc instead of a stdout decision (and pins it hard, because losing the CLI
-    # exit 2 is exactly the hole the 'file' host mode opened).
-    @{ n = 'cli deny git reset';  j = '{"toolName":"run_in_terminal","toolArgs":"{\"command\":\"git reset --hard\"}"}'; wantRc = 2 }
+    # The CLI/app dialect (no hook_event_name). Its deny used to be exit 2 with the reason on stderr, and this entry
+    # pinned wantRc = 2 (losing that exit 2 was exactly the hole the 'file' host mode opened). Since A18 (2027-01-01)
+    # hook-pre.ps1 answers it the way that runtime reads a deny: JSON permissionDecision on stdout, exit 0 - an exit 2
+    # reached the model only as "hook exited with code 2". Both entries therefore pin the stdout DECISION, and parity
+    # still demands the same exit code from both paths, so a host that drops stdout or changes the exit code fails.
+    @{ n = 'cli deny git reset';  j = '{"toolName":"run_in_terminal","toolArgs":"{\"command\":\"git reset --hard\"}"}'; want = 'deny' }
+    @{ n = 'app deny git reset';  j = (AppObj 'powershell' @{ command = 'git reset --hard'; description = 'verify' }); want = 'deny' }
 )
 
 # A stale server on the same pipe silently answers the whole run - measured 2026-11-25: an old

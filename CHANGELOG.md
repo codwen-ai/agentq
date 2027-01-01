@@ -273,6 +273,16 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`verify-resident` passes again after A18: its CLI deny case reads the JSON decision (2027-01-01, A18 follow-up).**
+  - A18 moved the CLI/app deny from exit 2 to the runtime's own answer (`permissionDecision: deny` on stdout, exit 0).
+    The corpus case `cli deny git reset` still pinned `wantRc = 2`, so every run reported `classicUnchanged=False`
+    and `ALL PASS: False` while both paths denied and matched (parity 8/8). Reported by session ad37620b after the
+    13:42Z install of 967ac248.
+  - The case now pins the stdout decision (`want = 'deny'`). Parity still demands the same exit code from both paths,
+    so a host that drops stdout or changes the exit code still fails.
+  - New case `app deny git reset`: the app runtime's own shape (`toolName` `powershell`, object `toolArgs`) through
+    both paths. Measured against the installed stack: corpus 9/9, `classicUnchanged=True`, `ALL PASS: True`.
+
 - **A shared-write journal line names the CLI or app session that made it (2027-01-01, A18 follow-up).**
   - The guard wrote `session = payload.session_id`, the VS Code key, into the `shared-write` and
     `command-ticket-uses` lines and the blocked signal. The Copilot CLI and app runtime send `sessionId`, so every
