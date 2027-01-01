@@ -42,6 +42,26 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **The AXIOM keeper no longer replaces a healthy daemon when the host is saturated, and three gate suites measure
+  their subject instead of the host (2027-01-01, third round).**
+  - The 'axiom-daemon' task starts `axiom-daemon-ensure.ps1` at task priority 7 (BelowNormal). On a saturated host a
+    BelowNormal process runs only on the scheduler's anti-starvation boost (ADR 0038), so its 3 s health probe
+    measured its own wait for the CPU. Measured: at 04:53:31-34Z the daemon answered hook clients in 18-45 ms; at
+    04:53:38Z the keeper, running since 04:51:44Z, had replaced it (two gated calls fell back). The task's 2-minute
+    limit stopped 9 runs in three days (Task Scheduler event 329).
+  - The keeper raises itself to AboveNormal at its first line, like the daemon it judges, and asks a live process a
+    second time (`AXIOM_DAEMON_ENSURE_CONFIRM_SEC`, 10 s) before it stops anything. The task itself now runs at
+    priority 5 (Normal; set on the live task with the owner's approval, it is not written by the installer).
+  - `axiom ensure` L: a daemon answering in 4.5 s is kept, and the keeper is seen at AboveNormal while it decides.
+    Main fails both.
+  - `resident deadline` cases 10-11 measured the host: the gate runs suites BelowNormal, the hook client and its
+    classic fallback inherited that class, and the call took 134-152 s (hook-pre alone 50-100 s in the cost log;
+    the same deny call at Normal, 2.3 s). Guard hooks run at Normal (ADR 0038 D5), so the suite now runs the call
+    at Normal and the bound is the client's again.
+  - `stop hook` failed this change's first land on its own 10 s budget (the one the Stop registration carries), on
+    both attempts, for 2 cases: "machine load, not a verdict". The hook process starts at its production class,
+    Normal, like the harness starts it; the rest of the suite stays BelowNormal.
+
 - **AXIOM gate timeouts: the daemon and the hook servers run AboveNormal, a dead daemon costs nothing, the fallback
   asks the daemon once, and the keeper no longer restarts a slow daemon (2027-01-01, second round).**
   - Cause, measured:
