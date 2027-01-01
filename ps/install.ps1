@@ -209,6 +209,8 @@ $map = [ordered]@{
   'hooks\resident\resident-ensure.ps1' = 'hooks\resident\resident-ensure.ps1'
   'hooks\resident\hookc4.c' = 'hooks\resident\hookc4.c'
   'hooks\resident\build-client.ps1' = 'hooks\resident\build-client.ps1'
+  # 2027-01-01: rebuilds the installed clients when hookc4.c changed (run below, after the copy).
+  'hooks\resident\ensure-client.ps1' = 'hooks\resident\ensure-client.ps1'
   'hooks\resident\verify-resident.ps1' = 'hooks\resident\verify-resident.ps1'
   # 2026-11-28: verify-resident.ps1 starts this file as its silent peer (case 5, the only fixture that can
   # prove the CLIENT's own budget). It was in the checkout but NOT in this map, so an installed copy ran
@@ -1057,6 +1059,10 @@ if ($drift | Where-Object { $_ -in 'bin\agentq-sync.ps1', 'bin\agentq-probe.ps1'
     }
   } catch { "WARNING: could not restart agentq-sync: $($_.Exception.Message) - restart the scheduled task by hand" }
 }
+# The compiled hook clients are not in the map, so a changed hookc4.c reached this directory as text while the harness
+# kept the old build (12-05 to 01-01). ensure-client.ps1 rebuilds them when the source they were built from differs;
+# when nothing changed it costs one hash.
+try { & (Join-Path $dst 'hooks\resident\ensure-client.ps1') } catch { "WARNING: could not check the hook clients against hookc4.c: $($_.Exception.Message)" }
 # The resident hook host runs hook-pre.ps1 IN-PROCESS and reads the guard text ONCE at startup, so a new
 # hook-pre.ps1 (or a new server) is NOT live until the host is replaced. 2026-11-26: a fixed hook-pre.ps1
 # kept recording the host's UPTIME as startMs (`agentq slo` read 318 162 h/day) precisely because the
