@@ -16,8 +16,20 @@
 # a dead daemon. Now only a process that answers AS the daemon, or a node process running `serve --hook`,
 # is stopped.
 # AXIOM_DAEMON_STATE moves daemon.json and this script's files beside it, as it does for hook-pre.ps1;
-# AXIOM_DAEMON_ENSURE_WAIT_SEC shortens the start wait (default 15) for the suite.
+# AXIOM_DAEMON_ENSURE_WAIT_SEC shortens the start wait (default 15) and AXIOM_DAEMON_ENSURE_CONFIRM_SEC the second
+# health probe (default 10) for the suite.
 $ErrorActionPreference = 'SilentlyContinue'
+# This process runs AboveNormal, like the daemon it judges (2027-01-01). The 'axiom-daemon' task started it at task
+# priority 7 (BelowNormal) until that day (now 5, Normal), and on a saturated host a BelowNormal process runs only on the scheduler's
+# anti-starvation boost (ADR 0038). Its 3 s health probe then measured its own wait for the CPU: at 04:53:38Z it
+# replaced a daemon that had answered hook clients in 18-45 ms seven seconds earlier, and the task's 2-minute limit
+# stopped 9 runs in three days before they finished.
+try {
+  $self = [Diagnostics.Process]::GetCurrentProcess()
+  if ($self.PriorityClass -in @([Diagnostics.ProcessPriorityClass]::Idle, [Diagnostics.ProcessPriorityClass]::BelowNormal, [Diagnostics.ProcessPriorityClass]::Normal)) {
+    $self.PriorityClass = [Diagnostics.ProcessPriorityClass]::AboveNormal
+  }
+} catch { }
 $state = if ($env:AXIOM_DAEMON_STATE) { $env:AXIOM_DAEMON_STATE } else { Join-Path $HOME '.axiom\daemon.json' }
 $axHome = Split-Path -Parent $state
 $errMark = Join-Path $axHome 'daemon-ensure.err'
@@ -31,9 +43,9 @@ function Fail([int]$Code, [string]$Why) {
 }
 function Done { Remove-Item -LiteralPath $errMark -Force -ErrorAction SilentlyContinue; exit 0 }
 function Read-State { try { return ([IO.File]::ReadAllText($state) | ConvertFrom-Json) } catch { return $null } }
-function Get-Health($St) {
+function Get-Health($St, [int]$TimeoutSec = 3) {
   if (-not $St -or -not $St.pid -or -not $St.port) { return $null }
-  try { return (Invoke-RestMethod -TimeoutSec 3 "http://127.0.0.1:$([int]$St.port)/v1/health") } catch { return $null }
+  try { return (Invoke-RestMethod -TimeoutSec $TimeoutSec "http://127.0.0.1:$([int]$St.port)/v1/health") } catch { return $null }
 }
 # AboveNormal priority (2027-01-01). The machine runs at 100 % CPU for hours (load probes 2026-12-31: busy p50 100 %
 # in 12 of 16 active hours), and a Normal-priority daemon - ONE thread serving every agent's gate - then waits for
@@ -77,6 +89,13 @@ try { $want = (Get-Content -Raw (Join-Path (Split-Path (Split-Path $cli)) 'packa
 $cur = Read-State
 if ($cur -and $cur.pid) {
   $h = Get-Health $cur
+  # One missed probe is not proof of a hung daemon: a GC pause or a busy second is enough. Stopping it costs every
+  # agent a cold start, so a live process is asked once more, with a longer budget, before anything is stopped.
+  if (-not ($h -and $h.pid -eq $cur.pid) -and (Get-Process -Id ([int]$cur.pid) -ErrorAction SilentlyContinue)) {
+    $confirmSec = 10
+    if ("$env:AXIOM_DAEMON_ENSURE_CONFIRM_SEC" -match '^\d+$') { $confirmSec = [int]$env:AXIOM_DAEMON_ENSURE_CONFIRM_SEC }
+    $h = Get-Health $cur $confirmSec
+  }
   if ($h -and $h.pid -eq $cur.pid) {
     if (-not $want -or $h.version -eq $want) { Set-AboveNormal ([int]$cur.pid); Done }
     # Alive but stale (the global install was upgraded): replace it so the native client stops

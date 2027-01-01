@@ -31,9 +31,10 @@ const http = require('http'), fs = require('fs');
 const mode = process.env.FAKE_AXIOM_MODE || 'ok';
 if (mode === 'die') process.exit(7);
 const version = process.env.FAKE_AXIOM_VERSION || '9.9.9';
+const delay = Number(process.env.FAKE_AXIOM_DELAY_MS || 0);
 const srv = http.createServer((q, r) => {
   r.setHeader('content-type', 'application/json');
-  r.end(JSON.stringify({ pid: process.pid, version }));
+  setTimeout(() => r.end(JSON.stringify({ pid: process.pid, version })), delay);
 });
 srv.listen(0, '127.0.0.1', () => {
   if (mode === 'mute') return;
@@ -63,8 +64,8 @@ function Test-Alive([int]$Id) { [bool](Get-Process -Id $Id -ErrorAction Silently
 function Read-Mark([string]$Box) { $m = Join-Path $Box 'axiom\daemon-ensure.err'; if (Test-Path -LiteralPath $m) { [IO.File]::ReadAllText($m) } else { '' } }
 function Get-FreePort { $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); $p = $l.LocalEndpoint.Port; $l.Stop(); $p }
 
-function Invoke-Ensure([string]$Box, [hashtable]$Vars = @{}, [switch]$NoNode) {
-  $v = @{ APPDATA = (Join-Path $Box 'appdata'); AXIOM_DAEMON_STATE = (Join-Path $Box 'axiom\daemon.json'); AXIOM_DAEMON_ENSURE_WAIT_SEC = '10'; FAKE_AXIOM_MODE = $null; FAKE_AXIOM_VERSION = $null }
+function Invoke-Ensure([string]$Box, [hashtable]$Vars = @{}, [switch]$NoNode, [switch]$Watch) {
+  $v = @{ APPDATA = (Join-Path $Box 'appdata'); AXIOM_DAEMON_STATE = (Join-Path $Box 'axiom\daemon.json'); AXIOM_DAEMON_ENSURE_WAIT_SEC = '10'; AXIOM_DAEMON_ENSURE_CONFIRM_SEC = $null; FAKE_AXIOM_MODE = $null; FAKE_AXIOM_VERSION = $null; FAKE_AXIOM_DELAY_MS = $null }
   foreach ($k in $Vars.Keys) { $v[$k] = $Vars[$k] }
   if ($NoNode) {
     $keep = foreach ($d in @($env:PATH -split ';')) {
@@ -81,9 +82,15 @@ function Invoke-Ensure([string]$Box, [hashtable]$Vars = @{}, [switch]$NoNode) {
     $p = Start-Process -FilePath $shell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$Ensure`"") -NoNewWindow -PassThru `
       -RedirectStandardOutput (Join-Path $Box 'ensure.out') -RedirectStandardError $err
     $null = $p.Handle   # keeps ExitCode readable after the process is gone
+    # -Watch: the priority classes the script ran at, sampled until it exits (it raises itself at its first line).
+    $seen = [Collections.Generic.List[string]]::new()
+    if ($Watch) {
+      $until = [DateTime]::UtcNow.AddSeconds(60)
+      while (-not $p.HasExited -and [DateTime]::UtcNow -lt $until) { try { $p.Refresh(); $seen.Add("$($p.PriorityClass)") } catch { }; Start-Sleep -Milliseconds 100 }
+    }
     if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch { } }
     $p.WaitForExit()
-    [pscustomobject]@{ Code = $p.ExitCode; Ms = $sw.ElapsedMilliseconds; Err = "$(Get-Content -Raw -LiteralPath $err -ErrorAction SilentlyContinue)"; State = (Read-State $Box); Mark = (Read-Mark $Box) }
+    [pscustomobject]@{ Code = $p.ExitCode; Ms = $sw.ElapsedMilliseconds; Err = "$(Get-Content -Raw -LiteralPath $err -ErrorAction SilentlyContinue)"; State = (Read-State $Box); Mark = (Read-Mark $Box); Seen = @($seen | Select-Object -Unique) }
   }
 }
 function Start-Fake([string]$Box, [hashtable]$Vars = @{}, [string[]]$Extra = @()) {
@@ -189,6 +196,17 @@ try {
   $after = (Get-Process -Id $normal.Id -ErrorAction SilentlyContinue).PriorityClass
   Check 'K a healthy Normal-priority daemon is kept (same pid, exit 0)' ($r.Code -eq 0 -and $r.State.pid -eq $normal.Id -and (Test-Alive $normal.Id)) "code=$($r.Code) pid=$($normal.Id) now=$($r.State.pid)"
   Check 'K ... and raised to AboveNormal' ("$before" -eq 'Normal' -and "$after" -eq 'AboveNormal') "before=$before after=$after"
+
+  # L (2027-01-01). A daemon slower than the 3 s probe is not hung. The task starts this script BelowNormal, and on a
+  # saturated host the probe then timed out on a daemon that answered hook clients in 18-45 ms: it was replaced
+  # (04:53:38Z). The script now runs AboveNormal and asks a live process a second time before it stops anything.
+  $b = New-Box 'l-slow'
+  $slow = Start-Fake $b @{ FAKE_AXIOM_DELAY_MS = '4500' } @('serve', '--hook')
+  # Pinned like K: the fake inherits the gate's BelowNormal, and this case is about the keeper, not a starved fake.
+  try { (Get-Process -Id $slow.Id).PriorityClass = 'Normal' } catch { }
+  $r = Invoke-Ensure $b @{ AXIOM_DAEMON_ENSURE_CONFIRM_SEC = '15' } -Watch
+  Check 'L a daemon answering in 4.5 s is kept (same pid, alive, exit 0)' ($r.Code -eq 0 -and $r.State.pid -eq $slow.Id -and (Test-Alive $slow.Id)) "code=$($r.Code) pid=$($slow.Id) now=$($r.State.pid) err=$($r.Err)"
+  Check 'L the keeper ran AboveNormal while it judged the daemon' (@($r.Seen) -contains 'AboveNormal') "seen=$(@($r.Seen) -join ',')"
 } finally {
   Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { "$($_.CommandLine)".IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0 } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
