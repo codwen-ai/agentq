@@ -6368,34 +6368,18 @@ function Invoke-LandSet([object[]]$set) {
         Set-GreenTree $repo.Name $gateTree $Gate 0 'land' 'owntree'
       } else {
         $script:GateExit = 1; $script:GateSec = 0
-        # NARROW THE IN-QUEUE GATE against the tree the PRE-GATE gated (2026-12-16). `Test-GreenTree` keys
-        # on an EXACT tree, and the land's tree differs from the pre-gate's the moment origin/<onto> moves,
-        # so with a busy fleet the exact hit almost never happens and the FULL gate ran a second time inside
-        # the cap-1 land lock - measured 60 of 70 suites, ~74 min, the whole reason a land cost ~2 h and why
-        # every sibling land of the repo waited behind it. Only a SINGLE-topic pick has a pre-gate tree to
-        # narrow against (a batch has no single branch), and the tree must resolve in this worktree; when it
-        # does not, the full gate runs exactly as before.
-        $preGateTree = if ($picked.Count -eq 1) { Get-PregateTree $repo.Name "$($picked[0].branch)" } else { '' }
-        $narrowed = ''
-        if ($preGateTree) {
-          if ("$(& git -C $wt cat-file -t $preGateTree 2>$null)".Trim() -eq 'tree') {
-            $narrowed = $preGateTree
-            $env:AGENTQ_GATE_BASE_TREE = $preGateTree
-            Write-Journal @{ event = 'land-gate-narrowed'; resource = $res; branch = $picked[0].branch; base = $preGateTree; reason = 'the in-queue gate diffs against the tree the pre-gate already judged, so suites whose inputs did not move are skipped'; repo = $repo.Name }
-            Write-Output "land: gate narrowed to the inputs that moved since the pre-gate (tree $(Short $preGateTree 12))"
-          } else {
-            Write-Journal @{ event = 'land-gate-narrow-skipped'; resource = $res; branch = $picked[0].branch; base = $preGateTree; reason = 'the pre-gate tree does not resolve in the land worktree'; repo = $repo.Name }
-          }
-        }
+        # No in-queue narrowing against the pre-gate tree (removed 2027-01-01, ADR 0019 item 5). From 2026-12-16 this
+        # exported AGENTQ_GATE_BASE_TREE and printed "gate narrowed to the inputs that moved since the pre-gate", but no
+        # gate read the variable: each gate narrows against its own base (gate.ps1: the merge-base with origin/main), so
+        # the line claimed a narrowing that never happened. Since ADR 0019 D1 the in-queue gate is skipped outright when
+        # main moved only in gateCacheExclude paths (Test-GreenTreeExcludedOnly above).
         Assert-LandTicketHeld $script:LandTicket 'the gate'
         # ADR 0037 item 1 (d): a gate whose cloud MEMBER was lost under it (exit 67, or a claimed run that went silent) never
         # judged the tree. It re-runs ONCE while the lock is held - the lost member is parked (cloud-down), so the gate
         # picks another one - instead of releasing land:<repo> and sending the topic to the tail of the queue.
         $memberRetried = $false
         while ($true) {
-          if ($narrowed) { $env:AGENTQ_GATE_BASE_TREE = $narrowed }
-          try { Invoke-GateRun $wt "land gate $names" $repo.Name $gateTree }
-          finally { if ($narrowed) { Remove-Item Env:\AGENTQ_GATE_BASE_TREE -ErrorAction SilentlyContinue } }
+          Invoke-GateRun $wt "land gate $names" $repo.Name $gateTree
           if ($memberRetried -or -not $script:GateExit) { break }
           $mlLog = $null
           if ($script:GateLog) { try { $mlLog = Get-Content -LiteralPath $script:GateLog -Raw -ErrorAction SilentlyContinue } catch { $mlLog = $null } }
@@ -6477,9 +6461,9 @@ function Invoke-LandSet([object[]]$set) {
         # rather than from the machinery. A row per run is also what makes a slow gate answerable: compare
         # it against `gateSlowSec` and say so, naming the threshold and the tool that lists the members.
         $slowSec = Get-GateSlowSec $repo.Name
-        Write-Journal @{ event = 'land-gate-ok'; resource = $res; branch = $names; durSec = $script:GateSec; narrowed = [bool]$narrowed; where = "$env:AGENTQ_WHERE"; reason = $Gate; repo = $repo.Name }
+        Write-Journal @{ event = 'land-gate-ok'; resource = $res; branch = $names; durSec = $script:GateSec; where = "$env:AGENTQ_WHERE"; reason = $Gate; repo = $repo.Name }
         if (Test-GateSlow $script:GateSec $repo.Name) {
-          Write-Output "land: NOTE - the gate took $([int]($script:GateSec / 60)) min ($($script:GateSec) s), over the $([int]($slowSec / 60)) min budget (gateSlowSec)$(if ($narrowed) { ' even though it was narrowed against the pre-gate tree' }). Rank the members with: agentq timings -Last 3"
+          Write-Output "land: NOTE - the gate took $([int]($script:GateSec / 60)) min ($($script:GateSec) s), over the $([int]($slowSec / 60)) min budget (gateSlowSec). Rank the members with: agentq timings -Last 3"
         }
       }
       $greenForPush = $gateTree
