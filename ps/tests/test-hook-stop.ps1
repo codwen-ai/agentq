@@ -8,7 +8,8 @@
   answers, then runs the observers. The law it must keep: EXACTLY ONE JSON object on stdout, and
   only when the turn is blocked. This suite also owns the registration assertions the
   config-integrity check ("registered hooks with no test") would otherwise miss:
-  hook-stop.ps1 under Stop and fleet-stop-notice.ps1 under userPromptSubmitted.
+  hook-stop.ps1 under Stop, and user-prompt-resume.ps1 (which carries the fleet notice) as the only
+  fleet notice under userPromptSubmitted.
 
   Run: pwsh -NoProfile -File test-hook-stop.ps1
 #>
@@ -76,7 +77,10 @@ if ($ps51 -and (Test-Path -LiteralPath $fleetLib)) {
 }
 else { Write-Host '  SKIP  fleet-stop 5.1 case (no powershell.exe, or no lib\FleetStop.ps1 beside the hooks)' }
 
-# 5. Registration: the fused entry is the ONLY Stop entry, and the notice hook is registered.
+# 5. Registration: the fused entry is the ONLY Stop entry, and the fleet notice reaches a prompt ONCE.
+# user-prompt-resume.ps1 carries it (the same Get-FleetStop -> Format-FleetStopNotice -> ack clear as
+# fleet-stop-notice.ps1), so a second prompt hook printed the notice twice while a stop was in force and
+# cost ~0.8 s on every prompt while none was (2027-01-01, the owner approved dropping it).
 $cfg = Join-Path $HookRoot 'codai-hooks.json'
 if (Test-Path $cfg) {
     try { $c = Get-Content $cfg -Raw | ConvertFrom-Json } catch { Add-Fail 'codai-hooks.json parses' $_.Exception.Message; $c = $null }
@@ -86,8 +90,8 @@ if (Test-Path $cfg) {
         if ($stopEntries.Count -eq 1 -and $names[0] -eq 'hook-stop.ps1') { Add-Pass 'Stop has exactly ONE entry: hook-stop.ps1' }
         else { Add-Fail 'Stop has exactly ONE entry: hook-stop.ps1' "got $($stopEntries.Count): $($names -join ', ')" }
         $ups = @($c.hooks.userPromptSubmitted | ForEach-Object { [IO.Path]::GetFileName("$($_.powershell)") })
-        if ($ups -contains 'fleet-stop-notice.ps1') { Add-Pass 'fleet-stop-notice.ps1 is registered under userPromptSubmitted' }
-        else { Add-Fail 'fleet-stop-notice.ps1 is registered under userPromptSubmitted' "got: $($ups -join ', ')" }
+        if ($ups -contains 'user-prompt-resume.ps1' -and $ups -notcontains 'fleet-stop-notice.ps1') { Add-Pass 'userPromptSubmitted: user-prompt-resume.ps1 carries the fleet notice, no duplicate notice hook' }
+        else { Add-Fail 'userPromptSubmitted: user-prompt-resume.ps1 carries the fleet notice, no duplicate notice hook' "got: $($ups -join ', ')" }
     }
 }
 else { Add-Fail 'codai-hooks.json exists' "missing $cfg" }
