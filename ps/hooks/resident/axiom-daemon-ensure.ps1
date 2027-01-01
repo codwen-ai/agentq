@@ -35,59 +35,23 @@ function Get-Health($St) {
   if (-not $St -or -not $St.pid -or -not $St.port) { return $null }
   try { return (Invoke-RestMethod -TimeoutSec 3 "http://127.0.0.1:$([int]$St.port)/v1/health") } catch { return $null }
 }
-function Write-EnsureLog([string]$Text) {
+# AboveNormal priority (2027-01-01). The machine runs at 100 % CPU for hours (load probes 2026-12-31: busy p50 100 %
+# in 12 of 16 active hours), and a Normal-priority daemon - ONE thread serving every agent's gate - then waits for
+# the CPU: fast median, tail past hook-pre's 1.5 s timeout. Measured on a sandbox daemon under 40 Normal busy loops
+# on 32 cores: Normal p90 100-594 ms, max 1213 ms; AboveNormal p90 7-14 ms, max 22 ms (p50 ~5 ms both). It costs
+# nothing to the rest: ~3.4 ms of CPU per request (18 000 requests, 60 s of CPU). Set on every run, because a
+# daemon started any other way (by hand, an older keeper) starts at Normal.
+# What this keeper no longer does: replace a daemon whose calls time out. That rule (2027-01-01 early) assumed the
+# daemon degrades with use; a soak of 18 000 requests showed a flat p50 of ~6 ms and flat memory, and the five
+# replacements it made that night did not lower the timeout share in the next ten minutes (20 -> 79 %,
+# 17 -> 11 %, 20 -> 31 %, 24 -> 38 %, 51 -> 42 %): every restart only added a cold start.
+function Set-AboveNormal([int]$ProcId) {
   try {
-    $f = Join-Path $axHome 'daemon-ensure.log'
-    if ([IO.File]::Exists($f) -and (Get-Item -LiteralPath $f).Length -gt 256KB) { Move-Item -LiteralPath $f "$f.old" -Force }
-    [IO.File]::AppendAllText($f, ('{0} {1}' -f [DateTime]::UtcNow.ToString('o'), $Text) + "`n", (New-Object Text.UTF8Encoding $false))
-  } catch { }
-}
-# 2027-01-01: /v1/health answering says nothing about how fast the GATE answers, and the daemon degrades with
-# use. The 2026-12-31 cost log: at 14Z the gate p50 was 546 ms and 60 % of the calls waited out hook-pre's
-# 1.5 s daemon timeout (each then paid the axiom.cmd fallback, ~3.4 s in all; 1 266 such calls that day),
-# while the in-process guards of the same calls kept their usual p50 of 54 ms, so the box was not the cause.
-# After a restart at 15:22Z: p50 15 ms, p90 19 ms. The verdict is read from hook-pre's own cost lines, i.e.
-# real traffic: a `cmd` gate of >= 1.4 s is a call the daemon did not answer in time. Only calls made since
-# THIS daemon started count, and only a daemon at least AXIOM_DAEMON_RESTART_MIN_AGE_SEC old (default 1200)
-# is replaced, so a cause a restart cannot cure costs at most one restart per 20 minutes. The cause itself
-# belongs to the axiom repo; this only bounds what it costs the fleet.
-function Get-GateDegradation([int]$DaemonPid) {
-  try {
-    $minAge = 1200
-    if ("$env:AXIOM_DAEMON_RESTART_MIN_AGE_SEC" -match '^\d+$') { $minAge = [int]$env:AXIOM_DAEMON_RESTART_MIN_AGE_SEC }
-    $born = (Get-Process -Id $DaemonPid -ErrorAction Stop).StartTime.ToUniversalTime()
-    $now = [DateTime]::UtcNow
-    if (($now - $born).TotalSeconds -lt $minAge) { return '' }
-    $since = $now.AddMinutes(-10)
-    if ($born -gt $since) { $since = $born }
-    $coord = if ($env:AGENTQ_HOME) { $env:AGENTQ_HOME } else { Join-Path $HOME '.codai\coord' }
-    $lineRe = [regex]'"ts":"([^"]+)".*"gateMs":(\d+),"gateVia":"(daemon|cmd)"'
-    $gated = 0; $slow = 0
-    foreach ($day in @($since.Date, $now.Date) | Select-Object -Unique) {
-      $file = Join-Path $coord ('hooks\cost-{0}.jsonl' -f $day.ToString('yyyyMMdd'))
-      if (-not [IO.File]::Exists($file)) { continue }
-      # hook-pre appends to this file concurrently; ten minutes at the busiest hour measured is ~40 KB.
-      $fs = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite')
-      try {
-        $tail = $fs.Length -gt 1MB
-        if ($tail) { [void]$fs.Seek(-1MB, 'End') }
-        $text = (New-Object IO.StreamReader $fs).ReadToEnd()
-      } finally { $fs.Dispose() }
-      $lines = $text -split "`n"
-      if ($tail) { $lines = @($lines | Select-Object -Skip 1) }
-      foreach ($l in $lines) {
-        $m = $lineRe.Match($l)
-        if (-not $m.Success) { continue }
-        if ([DateTime]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() -lt $since) { continue }
-        $gated++
-        if ($m.Groups[3].Value -eq 'cmd' -and [int]$m.Groups[2].Value -ge 1400) { $slow++ }
-      }
-    }
-    if ($gated -ge 20 -and $slow -ge 5 -and ($slow * 10) -ge $gated) {
-      return "$slow of $gated gated calls since $($since.ToString('HH:mm:ss'))Z waited out the 1.5 s daemon timeout"
+    $p = [Diagnostics.Process]::GetProcessById($ProcId)
+    if ($p.PriorityClass -in @([Diagnostics.ProcessPriorityClass]::Idle, [Diagnostics.ProcessPriorityClass]::BelowNormal, [Diagnostics.ProcessPriorityClass]::Normal)) {
+      $p.PriorityClass = [Diagnostics.ProcessPriorityClass]::AboveNormal
     }
   } catch { }
-  ''
 }
 
 # This task is also the keeper of the resident HOOK servers (hookc.exe's pipes, resident-ensure.ps1). It is the
@@ -114,13 +78,9 @@ $cur = Read-State
 if ($cur -and $cur.pid) {
   $h = Get-Health $cur
   if ($h -and $h.pid -eq $cur.pid) {
-    if (-not $want -or $h.version -eq $want) {
-      $slow = Get-GateDegradation ([int]$cur.pid)
-      if (-not $slow) { Done }
-      Write-EnsureLog "replacing daemon pid $($cur.pid): $slow"
-    }
-    # Alive but stale (the global install was upgraded: the native client would keep getting 409 version
-    # mismatches and falling back to the slow path) or too slow (above): replace it.
+    if (-not $want -or $h.version -eq $want) { Set-AboveNormal ([int]$cur.pid); Done }
+    # Alive but stale (the global install was upgraded): replace it so the native client stops
+    # getting 409 version mismatches and falling back to the slow path.
     Stop-Process -Id $cur.pid -Force
     Start-Sleep -Milliseconds 500
   } else {
@@ -147,7 +107,7 @@ do {
   $st = Read-State
   if ($st -and $st.pid -eq $proc.Id) {
     $h = Get-Health $st
-    if ($h -and $h.pid -eq $proc.Id -and (-not $want -or $h.version -eq $want)) { Done }
+    if ($h -and $h.pid -eq $proc.Id -and (-not $want -or $h.version -eq $want)) { Set-AboveNormal $proc.Id; Done }
   }
   if ($proc.HasExited) { Fail 5 "the daemon exited (code $($proc.ExitCode)) right after it was started; see $log.err" }
 } while ([DateTime]::UtcNow -lt $deadline)

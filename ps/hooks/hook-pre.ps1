@@ -29,7 +29,8 @@
   by ps/install.ps1. Until 2026-11 this file existed only in the installed folder.
 
   Cost log (OQ-012): every call appends one line to <coord>/hooks/cost-yyyyMMdd.jsonl
-  ({ ts, ms, startMs, tool, verb, deny, session }): ms = time spent in this script, startMs = from the call
+  ({ ts, ms, startMs, tool, verb, deny, session, guardMs, gateMs, gateVia, gateWhy, daemonMs }): ms = time spent
+  in this script, startMs = from the call
   reaching this process to the first line of the script (the part a resident daemon removes). On the
   resident path the daemon runs this script IN-PROCESS, so the process start is server UPTIME, not this
   call (2026-11-25: startMs 82 425 070 ms == the server's uptime while ms stayed ~800, and `agentq slo`
@@ -170,7 +171,9 @@ function Write-HookCost([bool]$Denied) {
     $now = [DateTime]::UtcNow
     $start = if ($null -ne $hookStartMs) { "$hookStartMs" } else { 'null' }
     # guardMs / gateMs (2026-12-05): split `ms` so the next latency round reads which phase costs, not guesses.
-    $line = '{{"ts":"{0}","ms":{1},"startMs":{2},"tool":"{3}","verb":"{4}","deny":{5},"session":"{6}","guardMs":{7},"gateMs":{8},"gateVia":"{9}"}}' -f $now.ToString('o'), [long]$hookSw.ElapsedMilliseconds, $start, $tool, $verb, $(if ($Denied) { 'true' } else { 'false' }), $sid, [long]$script:guardMs, [long]$script:gateMs, "$script:gateVia"
+    # gateWhy / daemonMs (2027-01-01): why the daemon gave no verdict and how long asking it took, so a `cmd` line
+    # says whether the daemon timed out (daemonMs ~1500), refused or was absent - the cause, not a guess.
+    $line = '{{"ts":"{0}","ms":{1},"startMs":{2},"tool":"{3}","verb":"{4}","deny":{5},"session":"{6}","guardMs":{7},"gateMs":{8},"gateVia":"{9}","gateWhy":"{10}","daemonMs":{11}}}' -f $now.ToString('o'), [long]$hookSw.ElapsedMilliseconds, $start, $tool, $verb, $(if ($Denied) { 'true' } else { 'false' }), $sid, [long]$script:guardMs, [long]$script:gateMs, "$script:gateVia", "$script:gateWhy", [long]$script:daemonMs
     $file = Join-Path $dir ("cost-{0}.jsonl" -f $now.ToString('yyyyMMdd'))
     $enc = New-Object Text.UTF8Encoding $false
     for ($try = 0; $try -lt 3; $try++) {
@@ -255,11 +258,28 @@ if ($runGate -and (Test-Path $axiomCmd)) {
 # for a 200 whose x-axiom-mac = hex(HMAC-SHA256(key, nonce "\n" exit "\n" sha256hex(body))) verifies
 # under the key in ~/.axiom/daemon.json; $null for anything else (the caller falls back). The client
 # is cached in the process so a resident host reuses one loopback connection pool.
+# $script:gateWhy names what failed, for the cost line: state (no usable daemon.json), dead (its pid is gone),
+# timeout, conn (the connection broke), http<status>, reply (no exit/MAC headers) or mac. Empty on a verdict.
+function Test-AxiomTimeout($Err) {
+  for ($x = $Err; $null -ne $x; $x = $x.InnerException) {
+    if ($x -is [OperationCanceledException] -or $x -is [TimeoutException]) { return $true }
+  }
+  $false
+}
 function Invoke-AxiomDaemonGate([string]$Payload, [string]$Cwd, [string[]]$GateArgs) {
+  $script:gateWhy = 'state'
   try {
     $stateFile = if ($env:AXIOM_DAEMON_STATE) { $env:AXIOM_DAEMON_STATE } else { Join-Path $HOME '.axiom\daemon.json' }
     $st = [IO.File]::ReadAllText($stateFile) | ConvertFrom-Json
     if ([int]$st.protocol -ne 2 -or "$($st.key)" -notmatch '^[0-9a-f]{64}$' -or $st.host -notin @('127.0.0.1', '::1', 'localhost')) { return $null }
+    # daemon.json outlives a daemon that died (the keeper replaces it within ten minutes). Connecting to its port then
+    # costs the whole client timeout, because Windows retries a refused loopback connect for ~2 s: every gated call
+    # paid 1.5 s for nothing (for days on 2026-12-19; a dead port read as `timeout` in the hook-pre suite). The axiom
+    # client checks the pid first for the same reason (packages/mcp/src/daemon-client.ts).
+    $script:gateWhy = 'dead'
+    $dp = $null
+    try { $dp = [Diagnostics.Process]::GetProcessById([int]$st.pid) } catch { }
+    if ($null -eq $dp -or $dp.HasExited) { return $null }
     $key = [byte[]]::new(32)
     for ($i = 0; $i -lt 32; $i++) { $key[$i] = [Convert]::ToByte($st.key.Substring($i * 2, 2), 16) }
     if ($null -eq $global:AgentqAxiomHttp) {
@@ -279,8 +299,10 @@ function Invoke-AxiomDaemonGate([string]$Payload, [string]$Cwd, [string[]]$GateA
     $null = $req.Headers.TryAddWithoutValidation('x-axiom-stdin', 'ok')
     $req.Content = [Net.Http.ByteArrayContent]::new([Text.Encoding]::UTF8.GetBytes($Payload))
     $req.Content.Headers.ContentType = [Net.Http.Headers.MediaTypeHeaderValue]::new('application/octet-stream')
+    $script:gateWhy = 'conn'
     $resp = $global:AgentqAxiomHttp.SendAsync($req).GetAwaiter().GetResult()
-    if ([int]$resp.StatusCode -ne 200) { return $null }
+    if ([int]$resp.StatusCode -ne 200) { $script:gateWhy = "http$([int]$resp.StatusCode)"; return $null }
+    $script:gateWhy = 'reply'
     $exitVals = $null; $macVals = $null
     if (-not $resp.Headers.TryGetValues('x-axiom-exit', [ref]$exitVals) -or -not $resp.Headers.TryGetValues('x-axiom-mac', [ref]$macVals)) { return $null }
     $exit = "$(@($exitVals)[0])"
@@ -289,9 +311,13 @@ function Invoke-AxiomDaemonGate([string]$Payload, [string]$Cwd, [string[]]$GateA
     $bodyHash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($body) | ForEach-Object { $_.ToString('x2') })
     $hmac = [Security.Cryptography.HMACSHA256]::new($key)
     $want = -join ($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes("$nonce`n$exit`n$bodyHash")) | ForEach-Object { $_.ToString('x2') })
-    if ($want -ne "$(@($macVals)[0])".Trim().ToLowerInvariant()) { return $null }
+    if ($want -ne "$(@($macVals)[0])".Trim().ToLowerInvariant()) { $script:gateWhy = 'mac'; return $null }
+    $script:gateWhy = ''
     return @{ Out = [Text.Encoding]::UTF8.GetString($body).TrimEnd("`r", "`n"); Exit = [int]$exit }
-  } catch { return $null }
+  } catch {
+    if ($script:gateWhy -eq 'conn' -and (Test-AxiomTimeout $_.Exception)) { $script:gateWhy = 'timeout' }
+    return $null
+  }
 }
 
 # Child prefilters (2026-12-05): invoking a child script costs ~15 ms even when its first statement
@@ -355,7 +381,7 @@ function Write-Context([string]$GateOut) {
   }
   $realOut.WriteLine(($obj | ConvertTo-Json -Compress -Depth 8)); $realOut.Flush()
 }
-$script:guardMs = 0; $script:gateMs = 0; $script:gateVia = ''
+$script:guardMs = 0; $script:gateMs = 0; $script:gateVia = ''; $script:gateWhy = ''; $script:daemonMs = 0
 $phaseSw = [Diagnostics.Stopwatch]::StartNew()
 foreach ($child in 'guard-tooluse.ps1', 'guard-rules-surface.ps1', 'guard-dev-vm.ps1') {
   $script:guardMs = $phaseSw.ElapsedMilliseconds
@@ -401,12 +427,20 @@ if ($axOwnRun) {
   # which fails open as it always has.
   $gateSw = [Diagnostics.Stopwatch]::StartNew()
   $axVerdict = Invoke-AxiomDaemonGate $rawIn $axDir @('--stdin', '--fail-open', '--format', 'auto')
+  $script:daemonMs = $gateSw.ElapsedMilliseconds
   $script:gateVia = 'daemon'
   if ($axVerdict) {
     $axOut = $axVerdict.Out; $axRc = $axVerdict.Exit
   } else {
     $script:gateVia = 'cmd'
+    # AXIOM_GATE_DAEMON=0: this process has just asked the daemon, and axiom.cmd would ask the SAME daemon again, with
+    # its own 1.5 s client timeout (axiom packages/mcp/src/cli.ts), before judging in-process. When the daemon was
+    # slow that was 1.5 s + node start + 1.5 s + the gate: the ~3.4 s cluster of every fallback in the cost log
+    # (1 266 of them on 2026-12-31). No failure mode is cured by asking twice: both read the same daemon.json.
+    $savedGd = $env:AXIOM_GATE_DAEMON
+    $env:AXIOM_GATE_DAEMON = '0'
     try { $axOut = (($rawIn | & $axiomCmd gate --stdin --fail-open --format auto 2>$null) | ForEach-Object { "$_" }) -join "`n"; $axRc = [int]$LASTEXITCODE } catch { $axOut = '' }
+    finally { if ($null -ne $savedGd) { $env:AXIOM_GATE_DAEMON = $savedGd } else { Remove-Item Env:AXIOM_GATE_DAEMON -ErrorAction SilentlyContinue } }
     # PowerShell decoded the gate's UTF-8 answer with the console code page: take those bytes back and read them as
     # UTF-8. A single-byte code page maps every byte to one character and back, so nothing is lost on the way; a
     # console already on UTF-8 decoded it right and is left alone.
