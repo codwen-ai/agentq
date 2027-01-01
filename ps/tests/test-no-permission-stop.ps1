@@ -471,6 +471,15 @@ $hookShell = if ($PSVersionTable.PSEdition -eq 'Desktop') {
     Join-Path $PSHOME 'pwsh.exe'
 } else { Join-Path $PSHOME 'pwsh' }
 $script:TestSessionIds = @()
+# The hook runs at its production class. The harness starts Stop hooks from a Normal process, and the 10 s budget below
+# is the one it registers; the gate runs this suite BelowNormal and a child inherits that class, so on a saturated host
+# a hook that answers in ~1 s went past 10 s on both attempts (land of 2027-01-01, 2 cases: "machine load, not a
+# verdict"). Raised right after the start, before the hook has done anything worth measuring.
+function Set-HookClass([Diagnostics.Process]$P) {
+    try {
+        if ($P.PriorityClass -in @([Diagnostics.ProcessPriorityClass]::Idle, [Diagnostics.ProcessPriorityClass]::BelowNormal)) { $P.PriorityClass = [Diagnostics.ProcessPriorityClass]::Normal }
+    } catch { }
+}
 function Invoke-Hook([hashtable]$Payload) {
     if ($Payload.session_id) { $script:TestSessionIds += [string]$Payload.session_id }
     # A fixture that vanished makes the hook exit 0 with no decision (its
@@ -516,6 +525,7 @@ function Invoke-Hook([hashtable]$Payload) {
         $sw = [Diagnostics.Stopwatch]::StartNew()
         try {
             [void]$process.Start()
+            Set-HookClass $process
             $stdout = $process.StandardOutput.ReadToEndAsync()
             $stderr = $process.StandardError.ReadToEndAsync()
             $process.StandardInput.WriteLine($json); $process.StandardInput.Close()
@@ -568,6 +578,7 @@ function Invoke-HookRaw([string]$Raw) {
     $proc = [Diagnostics.Process]::new(); $proc.StartInfo = $start
     try {
         [void]$proc.Start()
+        Set-HookClass $proc
         $so = $proc.StandardOutput.ReadToEndAsync(); $se = $proc.StandardError.ReadToEndAsync()
         if ($Raw) { $proc.StandardInput.Write($Raw) }
         $proc.StandardInput.Close()
