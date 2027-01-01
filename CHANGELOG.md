@@ -42,7 +42,7 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
-- **The AXIOM keeper no longer replaces a healthy daemon when the host is saturated, and two gate suites measure
+- **The AXIOM keeper no longer replaces a healthy daemon when the host is saturated, and three gate suites measure
   their subject instead of the host (2027-01-01, third round).**
   - The 'axiom-daemon' task starts `axiom-daemon-ensure.ps1` at task priority 7 (BelowNormal). On a saturated host a
     BelowNormal process runs only on the scheduler's anti-starvation boost (ADR 0038), so its 3 s health probe
@@ -58,6 +58,9 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     classic fallback inherited that class, and the call took 134-152 s (hook-pre alone 50-100 s in the cost log;
     the same deny call at Normal, 2.3 s). Guard hooks run at Normal (ADR 0038 D5), so the suite now runs the call
     at Normal and the bound is the client's again.
+  - `stop hook` failed this change's first land on its own 10 s budget (the one the Stop registration carries), on
+    both attempts, for 2 cases: "machine load, not a verdict". The hook process starts at its production class,
+    Normal, like the harness starts it; the rest of the suite stays BelowNormal.
 
 - **AXIOM gate timeouts: the daemon and the hook servers run AboveNormal, a dead daemon costs nothing, the fallback
   asks the daemon once, and the keeper no longer restarts a slow daemon (2027-01-01, second round).**
