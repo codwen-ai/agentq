@@ -183,7 +183,7 @@ $script:AqSuiteInputMap = [ordered]@{
         'land failure kind'       = @('ps/tests/test-land-failure-kind.ps1')
         'stalled reap hook'       = @('ps/tests/test-stalled-reap-hook.ps1')
         'session key'             = @('ps/tests/test-session-key.ps1')
-        'journal ts'              = @('ps/tests/test-agentq-journal-ts.ps1')
+        'journal ts'              = @('ps/tests/test-agentq-journal-ts.ps1', 'ps/bin/shared-clone-janitor.ps1', 'ps/bin/agentq-cloud.ps1', 'ps/devcloud/devcloud-autoscale.ps1', 'ps/bin/agentq-sync.ps1', 'ps/bin/git-autosync.ps1', 'ps/bin/reap-terminals.ps1')
         'dev vm guard'            = @('ps/tests/test-dev-vm-guard.ps1')
         'dev vm provision ticket' = @('ps/tests/test-dev-vm-provision-ticket.ps1', 'ps/devcloud/dev-vm-provision.ps1')
         # It reads EVERY tracked text file (and, since 2026-12-29, the BOM of every hook), so any change is its

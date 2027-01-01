@@ -256,7 +256,11 @@ function Write-DaemonJournal([hashtable]$e) {
   if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
   $line = ($e | ConvertTo-Json -Compress -Depth 6)
   $m = [Threading.Mutex]::new($false, "Global\agentq-journal$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })")
-  try { [void]$m.WaitOne(5000); [IO.File]::AppendAllText($jf, $line + "`n", [Text.UTF8Encoding]::new($false)) }
+  try {
+    try { [void]$m.WaitOne(5000) } catch [Threading.AbandonedMutexException] {}
+    # Best effort for real: a held journal used to throw out of here and end the pass. Retry ~4.3 s, then lose the line.
+    for ($i = 1; $i -le 25; $i++) { try { [IO.File]::AppendAllText($jf, $line + "`n", [Text.UTF8Encoding]::new($false)); break } catch { Start-Sleep -Milliseconds ([Math]::Min(25 * $i, 200)) } }
+  }
   finally { try { $m.ReleaseMutex() } catch { }; $m.Dispose() }
 }
 # Every agentq call this script makes (the stale-work ask, the move note, the drift-report note) goes through here,
