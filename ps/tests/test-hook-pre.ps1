@@ -102,6 +102,7 @@ function Invoke-Resident([hashtable]$p) {
       return [pscustomobject]@{ Out = ''; Err = "the host never listened (exited=$($srv.HasExited)) $($log -join ' | ')"; Rc = -1 }
     }
     $pl = [Text.Encoding]::UTF8.GetBytes(($p | ConvertTo-Json -Compress -Depth 10))
+    $prio = "$((Get-Process -Id $srv.Id -ErrorAction SilentlyContinue).PriorityClass)"
     $cp.Write([BitConverter]::GetBytes([int](-($pl.Length + 1))), 0, 4); $cp.Write($pl, 0, $pl.Length); $cp.Flush()
     $head = New-Object byte[] 12; $got = 0
     while ($got -lt 12) { $n = $cp.Read($head, $got, 12 - $got); if ($n -le 0) { break }; $got += $n }
@@ -109,7 +110,7 @@ function Invoke-Resident([hashtable]$p) {
     $ol = [BitConverter]::ToInt32($head, 4); $el = [BitConverter]::ToInt32($head, 8)
     $body = New-Object byte[] ($ol + $el); $got = 0
     while ($got -lt $body.Length) { $n = $cp.Read($body, $got, $body.Length - $got); if ($n -le 0) { break }; $got += $n }
-    [pscustomobject]@{ Out = [Text.Encoding]::UTF8.GetString($body, 0, $ol); Err = [Text.Encoding]::UTF8.GetString($body, $ol, $el); Rc = [BitConverter]::ToInt32($head, 0) }
+    [pscustomobject]@{ Out = [Text.Encoding]::UTF8.GetString($body, 0, $ol); Err = [Text.Encoding]::UTF8.GetString($body, $ol, $el); Rc = [BitConverter]::ToInt32($head, 0); Prio = $prio }
   }
   finally {
     if ($cp) { $cp.Dispose() }
@@ -242,6 +243,7 @@ try {
         else {
           $rrGot = Get-Decision $rr
           Ok ($rrGot -eq 'allow-context' -and $rr.Out -match [regex]::Escape("blocked/$($ro)-r.txt")) 'non-ASCII path through axiom.cmd (no daemon), RESIDENT host: byte for byte' "got $rrGot rc=$($rr.Rc) out=$("$($rr.Out)".Trim()) err=$("$($rr.Err)".Trim())"
+          Ok ($rr.Prio -eq 'AboveNormal') 'the RESIDENT host runs at AboveNormal (it serves every agent on a saturated CPU)' "priority=$($rr.Prio)"
         }
       } else { Write-Host '  SKIP  resident host case (installed layout: the host would serve the live guards)' }
     }
@@ -259,6 +261,51 @@ try {
       } finally { [IO.File]::WriteAllText($rsPath, $rsSaved) }
     }
   } else { Write-Host '  SKIP  13 AXIOM gate cases (the axiom command is not installed on this machine)' }
+
+  # --- 2027-01-01: why the daemon gave no verdict, and ONE daemon attempt per call ---
+  # axiom.cmd asked the same daemon again with its own 1.5 s timeout before judging in-process, so a slow daemon
+  # cost every fallback ~3.4 s. A stand-in axiom.cmd (APPDATA moved for these cases only) records the
+  # AXIOM_GATE_DAEMON it was started with and answers nothing; three stand-in daemon states make the three ways the
+  # daemon gives no verdict, and the cost line must name each one.
+  $stubAppData = Join-Path $fxRoot 'appdata'
+  $null = New-Item -ItemType Directory -Force -Path (Join-Path $stubAppData 'npm')
+  $stubSeen = Join-Path $fxRoot 'stub-axiom-seen.txt'
+  [IO.File]::WriteAllText((Join-Path $stubAppData 'npm\axiom.cmd'), "@echo off`r`n>>`"$stubSeen`" echo daemon=%AXIOM_GATE_DAEMON%`r`nexit /b 0`r`n")
+  $gwRepo = New-Repo 'gatewhy' '{"deny":["blocked/**"],"mode":"warn"}'
+  $gwKey = -join (1..32 | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
+  $mute = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $mute.Start()   # accepts, never answers
+  $gone = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $gone.Start(); $gonePort = $gone.LocalEndpoint.Port; $gone.Stop()
+  $deadProc = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', 'exit 0' -WindowStyle Hidden -PassThru; $deadProc.WaitForExit(); $deadPid = $deadProc.Id
+  $gwStates = @(
+    @{ n = 'no daemon state'; file = 'gw-none.json'; body = $null; why = 'state'; maxMs = 500 }
+    # The pid is gone: no connect at all. Windows retries a refused loopback connect for ~2 s, so this case was a
+    # 1.5 s timeout on every call before the pid check.
+    @{ n = 'a dead daemon pid'; file = 'gw-dead.json'; body = "{`"protocol`":2,`"pid`":$deadPid,`"host`":`"127.0.0.1`",`"port`":$gonePort,`"key`":`"$gwKey`"}"; why = 'dead'; maxMs = 500 }
+    @{ n = 'a daemon that never answers'; file = 'gw-mute.json'; body = "{`"protocol`":2,`"pid`":$PID,`"host`":`"127.0.0.1`",`"port`":$($mute.LocalEndpoint.Port),`"key`":`"$gwKey`"}"; why = 'timeout'; minMs = 1200; maxMs = 4000 }
+  )
+  $savedAppData = $env:APPDATA; $savedAxState2 = $env:AXIOM_DAEMON_STATE
+  try {
+    $env:APPDATA = $stubAppData
+    foreach ($g in $gwStates) {
+      $sf = Join-Path $coord $g.file
+      if ($g.body) { [IO.File]::WriteAllText($sf, $g.body) }
+      $env:AXIOM_DAEMON_STATE = $sf
+      Remove-Item -LiteralPath $stubSeen -Force -ErrorAction SilentlyContinue
+      $gwSid = 'test-hook-pre-gatewhy-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+      $null = Invoke-Hook @{ hook_event_name = 'PreToolUse'; session_id = $gwSid; cwd = $gwRepo; tool_name = 'create_file'; tool_input = @{ filePath = "$gwRepo\ok.txt"; content = 'x' } }
+      $cl = @(Cost-Lines | Where-Object { $_.session -eq $gwSid }) | Select-Object -Last 1
+      $seen = if (Test-Path -LiteralPath $stubSeen) { "$([IO.File]::ReadAllText($stubSeen))".Trim() } else { '' }
+      Ok ($cl -and $cl.gateVia -eq 'cmd' -and $cl.gateWhy -eq $g.why) "gate falls back on $($g.n): the cost line says gateVia=cmd gateWhy=$($g.why)" "line=$($cl | ConvertTo-Json -Compress)"
+      Ok ($seen -eq 'daemon=0') "gate falls back on $($g.n): axiom.cmd runs with AXIOM_GATE_DAEMON=0 (no second daemon attempt)" "stub saw '$seen'"
+      $dms = if ($cl) { [int]$cl.daemonMs } else { -1 }
+      Ok ($dms -ge [int]$g.minMs -and $dms -lt [int]$g.maxMs) "gate falls back on $($g.n): asking the daemon cost $(if ($g.minMs) { 'one client timeout' } else { 'no wait' }) (daemonMs in [$([int]$g.minMs), $($g.maxMs)))" "daemonMs=$dms"
+    }
+  }
+  finally {
+    $env:APPDATA = $savedAppData
+    if ($null -ne $savedAxState2) { $env:AXIOM_DAEMON_STATE = $savedAxState2 } else { Remove-Item Env:AXIOM_DAEMON_STATE -ErrorAction SilentlyContinue }
+    $mute.Stop()
+  }
 
   # --- F1/F2 (2026-11-23): the read fast path skips the AXIOM gate and the signal script ---
   # Contract: hook-pre.ps1 must not run the path/command-based AXIOM gate for a tool that can only READ

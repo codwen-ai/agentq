@@ -130,6 +130,16 @@ $env:CODAI_HOOK_RESIDENT = '1'
 # and cleared later would live on here, and the guard, which ignores only a value still persisted, would
 # read it as a process-scope escape for every call. Nothing a resident server runs is "the command at hand".
 Remove-Item Env:CODAI_SHARED_CLONE_WRITE_OK, Env:AGENTQ_SHARED_CLONE_COMMIT_OK -ErrorAction SilentlyContinue
+# AboveNormal (2027-01-01): this process answers the tool calls of every agent, one request at a time, on a machine
+# that runs at 100 % CPU for hours. At Normal it waits for the CPU behind build and test pools, which the measured
+# AXIOM daemon shows as a fast median with a tail past any hook budget (axiom-daemon-ensure.ps1 has the numbers).
+# Its own work is tens of ms per call, so nothing else loses measurably.
+try {
+    $me = [Diagnostics.Process]::GetCurrentProcess()
+    if ($me.PriorityClass -in @([Diagnostics.ProcessPriorityClass]::Idle, [Diagnostics.ProcessPriorityClass]::BelowNormal, [Diagnostics.ProcessPriorityClass]::Normal)) {
+        $me.PriorityClass = [Diagnostics.ProcessPriorityClass]::AboveNormal
+    }
+} catch { }
 # Create the pipe BEFORE announcing it. The original order logged `listening on ...` and THEN constructed
 # the stream, so a constructor failure left a log line claiming a listener that did not exist, with the
 # error nowhere: the process is hidden, so an uncaught throw prints to a console nobody sees. Measured

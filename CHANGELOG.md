@@ -19,6 +19,33 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **AXIOM gate timeouts: the daemon and the hook servers run AboveNormal, a dead daemon costs nothing, the fallback
+  asks the daemon once, and the keeper no longer restarts a slow daemon (2027-01-01, second round).**
+  - Cause, measured:
+    - The machine ran at 100 % CPU in 12 of 16 active hours on 2026-12-31 (agentq load probes).
+    - The gate daemon is ONE Normal-priority thread serving every agent, so under saturation it answers with a fast
+      median and a tail past hook-pre's 1.5 s timeout.
+    - Sandbox daemon under 40 Normal busy loops on 32 cores: Normal p90 100-594 ms, max 1 213 ms; AboveNormal p90
+      7-14 ms, max 22 ms.
+    - The daemon does NOT degrade with use: 18 000 requests at concurrency 4 kept a flat p50 of ~6 ms and flat memory.
+    - The restart rule added earlier the same day therefore cured nothing. Its five replacements that night did not
+      lower the timeout share in the next ten minutes (20 -> 79 %, 17 -> 11 %, 20 -> 31 %, 24 -> 38 %, 51 -> 42 %).
+  - `axiom-daemon-ensure.ps1` sets the daemon AboveNormal (after a start and on every run) and no longer reads the
+    cost log or replaces a daemon that answers health; `daemon-ensure.log` is no longer written.
+  - `resident-server.ps1` raises itself to AboveNormal, so every launcher (install, keeper, session start, the
+    acceptance check) gets it.
+  - `hook-pre.ps1`:
+    - skips a daemon whose pid is gone. daemon.json outlives a dead daemon, and Windows retries a refused loopback
+      connect for ~2 s, so every gated call paid the whole 1.5 s timeout until the keeper's next run (for days on
+      2026-12-19);
+    - runs the `axiom.cmd` fallback with `AXIOM_GATE_DAEMON=0`. axiom.cmd asked the same daemon again with its own
+      1.5 s timeout, which is the ~3.4 s cluster of every fallback (1 266 on 2026-12-31);
+    - adds `gateWhy` (state, dead, timeout, conn, http<status>, reply, mac) and `daemonMs` to the cost line, so a
+      `cmd` line names its cause.
+  - Suites: `hook pre` (three stand-in daemon states with a recording axiom.cmd, and the resident host's priority)
+    and `axiom ensure` (D: a started daemon runs AboveNormal; K: a healthy Normal daemon is kept and raised). Main
+    fails all of them.
+
 - **`verify-resident.ps1` no longer leaves the fleet without hook servers, or kills agent shells (2027-01-01).**
   - The acceptance check owns the production pipe name, so it stops every resident server on the machine, and it
     never started them again. Every later hook call of every agent paid the classic fallback until the next install
@@ -63,7 +90,8 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     peaking at 60 % at 14Z with the guards' own latency unchanged. It now reads hook-pre's cost lines and replaces
     the daemon when, in the last 10 minutes, at least 10 % of at least 20 gated calls timed out. Only calls made
     since the daemon started count, and only a daemon at least 20 minutes old (`AXIOM_DAEMON_RESTART_MIN_AGE_SEC`)
-    is replaced. Each replacement is logged to `daemon-ensure.log`. Suite cases K and L.
+    is replaced. Each replacement is logged to `daemon-ensure.log`. Suite cases K and L. (Withdrawn the same day:
+    the replacements did not help; see "AXIOM gate timeouts" above.)
   - `resident-server.ps1` drops the owner's shared-clone escapes from its environment. It is a launch-time snapshot
     serving every agent for days, so a value persisted and cleared later would have stayed open here.
   - `lib\FleetStop.ps1` used `ConvertFrom-Json -AsHashtable`, which Windows PowerShell 5.1 does not have, so the
