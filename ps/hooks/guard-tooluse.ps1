@@ -55,6 +55,28 @@ $script:CtStubs = {
 # because it was dot-sourced eagerly; keep that scope-wide effect now that loading is lazy.
 if (Test-Path -LiteralPath $ctLib) { Set-StrictMode -Off }
 
+# A refused HARD command is RECORDED (2027-01-01), so the agent can ask the owner for EXACTLY it with
+# `agentq approve -Refused <id>` instead of re-typing it: the ticket has to match the command text the
+# guard saw, character for character, and a re-typed copy can differ in one space. The record holds
+# no secret and authorises nothing; only the owner's ticket does. Best effort: a failed write costs
+# the convenience line, never the refusal. Records older than 2 days are dropped on the way.
+# The id is the first 12 hex digits of the SHA-256 of the command text: the same command gets the same
+# id and the same one file however often it is refused, and the denial text for one command is the
+# same on every call (hook-pre's `cost log on vs off` check compares two denials byte for byte).
+function Save-GuardRefusedCommand([string]$Command, [string]$Why) {
+  try {
+    $dir = Join-Path (Join-Path $script:CoordG 'approvals') 'refused'
+    [void][IO.Directory]::CreateDirectory($dir)
+    $cut = (Get-Date).AddDays(-2)
+    foreach ($f in [IO.Directory]::GetFiles($dir, '*.json')) { try { if ([IO.File]::GetLastWriteTime($f) -lt $cut) { [IO.File]::Delete($f) } } catch { } }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $id = (-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Command)) | ForEach-Object { $_.ToString('x2') })).Substring(0, 12) } finally { $sha.Dispose() }
+    $rec = [ordered]@{ id = $id; at = (Get-Date).ToUniversalTime().ToString('o'); cmd = $Command; why = $Why; tool = "$tool"; session = "$($payload.session_id)" }
+    [IO.File]::WriteAllText((Join-Path $dir "$id.json"), ($rec | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+    return $id
+  } catch { return '' }
+}
+
 try { $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json } catch { Flush-Stderr; exit 0 }
 $tool = "$($payload.tool_name)$($payload.toolName)$($payload.tool)$($payload.name)"
 # Single source of truth for "this block is HARD" (no agent override). Deny-Exit and the blocked-
@@ -658,6 +680,11 @@ if ($d2Refuse.Count) {
     [Console]::Error.WriteLine("If the slot was yours, your lease ended (released, reclaimed or re-leased): stop writing there. 'agentq lease -Purpose <why>' gives you a slot of your own; 'agentq recover' lists the backups of anything a reset displaced. Read-only git (status, log, diff, fetch, show) stays allowed.")
     [Console]::Error.WriteLine("Command: $cmd")
     [Console]::Error.WriteLine("OWNER-ONLY override (no agent override): & `"$(Join-Path $env:USERPROFILE '.copilot\hooks\command-ticket.ps1')`" -Issue -Hours 1 -Reason '<why>' -Match '<regex matching THIS command>'")
+    $d2Rid = Save-GuardRefusedCommand $cmd $d2Head
+    if ($d2Rid) {
+      [Console]::Error.WriteLine('AGENT: ask the owner in a window for EXACTLY this command (Windows Hello, 1 h), then run it again:')
+      [Console]::Error.WriteLine("  pwsh -NoProfile -File `"$(Join-Path $env:USERPROFILE '.copilot\bin\agentq.ps1')`" approve -Refused $d2Rid -Purpose '<why the owner should allow it>'")
+    }
     Signal-Blocked 'a slot belongs to its lease holder'
     Deny-Exit -HardBlock -HardBlockNote 'a destructive git operation in an agentq slot is allowed to its current lease holder only (ADR 0020)'
   }
@@ -1645,6 +1672,11 @@ foreach ($pat in $blocked.Keys) {
       [Console]::Error.WriteLine('OWNER-ONLY (no agent override; the owner authorises it, then the agent may run it):')
       [Console]::Error.WriteLine("  & `"$ct`" -Issue -Hours 1 -Reason '<why>' -Match '<regex matching THIS command>'")
       [Console]::Error.WriteLine("  then run:  $cmd")
+      $rid = Save-GuardRefusedCommand $cmd $msg
+      if ($rid) {
+        [Console]::Error.WriteLine('AGENT: ask the owner in a window for EXACTLY this command (Windows Hello, 1 h), then run it again:')
+        [Console]::Error.WriteLine("  pwsh -NoProfile -File `"$(Join-Path $env:USERPROFILE '.copilot\bin\agentq.ps1')`" approve -Refused $rid -Purpose '<why the owner should allow it>'")
+      }
     }
     Signal-Blocked $msg
     Deny-Exit

@@ -11,6 +11,8 @@
     - the scope reaches the ticket script as ONE comma-joined value (the form it splits itself)
     - an approved-but-failed mint is NOT reported as success
     - a mutation of the verdict comparison is DETECTED (the suite is not vacuously green)
+        - a COMMAND request covers exactly the command it names (and nothing longer), a pattern request
+            is recorded as WIDER, and the pattern + reason reach the mint byte for byte
 #>
 param()
 
@@ -29,6 +31,8 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ('aqapprove-' + [guid]::NewGuid().To
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 $env:AGENTQ_HOME = Join-Path $tmp 'coord'
 New-Item -ItemType Directory -Force -Path $env:AGENTQ_HOME | Out-Null
+# agentq-approve raises an alarm per request; a suite must put nothing on the owner's screen.
+$env:AGENTQ_NOTIFY = 'off'
 $approvals = Join-Path $env:AGENTQ_HOME 'approvals'
 $argvFile = Join-Path $env:AGENTQ_HOME 'ticket-args.txt'
 
@@ -171,6 +175,119 @@ try {
     $r = Run @('-File', $gui, '-Request', $reqNo, '-AutoApprove', '-TicketScript', (Join-Path $tmp 'nope.ps1'))
     if ($r.code -eq 5) { Ok 'a missing ticket script exits 5 (failed mint, never success)' }
     else { Bad 'a missing ticket script exits 5' "exit $($r.code)" }
+
+    # --- 9a. COMMAND ticket: -Command records a request that covers EXACTLY that command ----------
+    # The command holds a comma, a quote and spaces on purpose: the ticket script splits -Match on
+    # commas, and the mint call must survive quoting.
+    $cmdText = "git push origin --delete 'old,branch'"
+    $r = Run @('-File', $cli, '-Command', $cmdText, '-Purpose', "owner's dead branch", '-MaxMin', '0')
+    $reqCmd = NewestRequest
+    $recCmd = $null
+    if ($reqCmd) { $recCmd = Get-Content -LiteralPath $reqCmd.FullName -Raw | ConvertFrom-Json -DateKind String }
+    # @( ) around the whole `if`: an `if` used as an expression unrolls a one-element array to a
+    # bare string, and then $pat[0] would be its first CHARACTER.
+    $pat = @(if ($recCmd -and $recCmd.PSObject.Properties['match']) { $recCmd.match })
+    $exactOk = ($r.code -eq 4 -and $recCmd -and "$($recCmd.kind)" -ceq 'command' -and $pat.Count -eq 1 -and
+        "$($recCmd.command)" -ceq $cmdText -and -not $recCmd.wider -and [double]$recCmd.hours -eq 1 -and
+        $pat[0] -notmatch ',' -and ($cmdText -match $pat[0]) -and
+        -not ("$cmdText --force" -match $pat[0]) -and -not ("echo $cmdText" -match $pat[0]) -and
+        -not ($cmdText.ToUpperInvariant() -match $pat[0]))
+    if ($exactOk) { Ok '-Command records an exact, comma-free, case-sensitive pattern for 1 h' }
+    else { Bad '-Command records an exact pattern' "exit $($r.code) kind=$($recCmd.kind) match=$($pat -join ' ~ ') wider=$($recCmd.wider) hours=$($recCmd.hours)" }
+
+    # --- 9b. COMMAND ticket: what the mint would refuse never becomes a request --------------------
+    $before = @(Get-ChildItem -LiteralPath $approvals -Filter '*.json' | Where-Object { $_.Name -notlike '*.verdict.json' }).Count
+    $rBoth = Run @('-File', $cli, '-Paths', 'a', '-Command', 'git push --force', '-MaxMin', '0')
+    $rTwo = Run @('-File', $cli, '-Command', 'git push --force', '-Match', 'git push .+', '-MaxMin', '0')
+    $rShort = Run @('-File', $cli, '-Match', 'rm .+', '-MaxMin', '0')
+    $rEmpty = Run @('-File', $cli, '-Match', '(gsutil rm)*', '-MaxMin', '0')
+    $rComma = Run @('-File', $cli, '-Match', 'gsutil rm gs://a/x{1,3}', '-MaxMin', '0')
+    $rBadRx = Run @('-File', $cli, '-Match', 'gsutil rm ([a-z', '-MaxMin', '0')
+    $after = @(Get-ChildItem -LiteralPath $approvals -Filter '*.json' | Where-Object { $_.Name -notlike '*.verdict.json' }).Count
+    $codes = @($rBoth.code, $rTwo.code, $rShort.code, $rEmpty.code, $rComma.code, $rBadRx.code)
+    if (@($codes | Where-Object { $_ -ne 2 }).Count -eq 0 -and $after -eq $before) { Ok 'mixed kinds, a short / empty-matching / comma / invalid pattern all exit 2 and record nothing' }
+    else { Bad 'bad command requests exit 2 and record nothing' "codes=$($codes -join ',') requests $before->$after" }
+
+    # --- 9c. COMMAND ticket: -Match is recorded as WIDER, with the requested duration --------------
+    $r = Run @('-File', $cli, '-Match', 'gsutil -m rm gs://bucket/tmp/.+', '-Hours', '3', '-Purpose', 'cleanup', '-MaxMin', '0')
+    $reqWide = NewestRequest
+    $recWide = Get-Content -LiteralPath $reqWide.FullName -Raw | ConvertFrom-Json -DateKind String
+    if ($r.code -eq 4 -and "$($recWide.kind)" -ceq 'command' -and $recWide.wider -eq $true -and [double]$recWide.hours -eq 3 -and
+        -not $recWide.PSObject.Properties['command'] -and @($recWide.match)[0] -ceq 'gsutil -m rm gs://bucket/tmp/.+' -and $r.out -match 'WIDER') { Ok '-Match is recorded and printed as WIDER than one command, for the requested hours' }
+    else { Bad '-Match is recorded as WIDER' "exit $($r.code) wider=$($recWide.wider) hours=$($recWide.hours) match=$(@($recWide.match) -join ' ~ ')" }
+
+    # --- 9d. COMMAND ticket: the window mints with the pattern and the reason byte for byte --------
+    $fakeCmdTicket = Join-Path $tmp 'fake-command-ticket.ps1'
+    @'
+param([switch]$Issue, [string[]]$Match, [double]$Hours, [string]$Reason)
+$f = Join-Path $env:AGENTQ_HOME 'ticket-args.txt'
+"issue=$([bool]$Issue) n=$(@($Match).Count) match=$($Match -join '|') hours=$Hours reason=$Reason" | Set-Content -LiteralPath $f
+if ($env:FAKE_TICKET_EXIT) { exit [int]$env:FAKE_TICKET_EXIT }
+exit 0
+'@ | Set-Content -LiteralPath $fakeCmdTicket -Encoding UTF8
+    Remove-Item -Force -LiteralPath $argvFile -ErrorAction SilentlyContinue
+    $r = Run @('-File', $gui, '-Request', $reqCmd.FullName, '-AutoApprove', '-TicketScript', $fakeCmdTicket)
+    $argsLine = "$(Get-Content -LiteralPath $argvFile -Raw -ErrorAction SilentlyContinue)".Trim()
+    $want = "issue=True n=1 match=$($pat[0]) hours=1 reason=owner's dead branch"
+    $verdictCmd = Get-Content -LiteralPath ($reqCmd.FullName -replace '\.json$', '.verdict.json') -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json -DateKind String
+    if ($r.code -eq 0 -and $argsLine -ceq $want -and "$($verdictCmd.verdict)" -ceq 'approved' -and [int]$verdictCmd.ticket_exit -eq 0) { Ok 'the window mints a command ticket with the exact pattern and reason' }
+    else { Bad 'the window mints a command ticket' "exit $($r.code) got='$argsLine' want='$want'" }
+
+    # --- 9e. COMMAND ticket: a failed or throwing mint is never an approval -------------------------
+    $env:FAKE_TICKET_EXIT = '9'
+    $rFail = Run @('-File', $gui, '-Request', $reqCmd.FullName, '-AutoApprove', '-TicketScript', $fakeCmdTicket)
+    Remove-Item Env:FAKE_TICKET_EXIT -ErrorAction SilentlyContinue
+    $throwTicket = Join-Path $tmp 'throw-command-ticket.ps1'
+    "param([switch]`$Issue, [string[]]`$Match, [double]`$Hours, [string]`$Reason)`nthrow 'boom'" | Set-Content -LiteralPath $throwTicket -Encoding UTF8
+    $rThrow = Run @('-File', $gui, '-Request', $reqCmd.FullName, '-AutoApprove', '-TicketScript', $throwTicket)
+    $silentTicket = Join-Path $tmp 'silent-command-ticket.ps1'
+    'param([switch]$Issue, [string[]]$Match, [double]$Hours, [string]$Reason)' | Set-Content -LiteralPath $silentTicket -Encoding UTF8
+    $rSilent = Run @('-File', $gui, '-Request', $reqCmd.FullName, '-AutoApprove', '-TicketScript', $silentTicket)
+    if ($rFail.code -eq 5 -and $rThrow.code -eq 5 -and $rSilent.code -eq 5) { Ok 'a command mint that fails, throws, or never says 0 exits 5' }
+    else { Bad 'a command mint that fails, throws, or never says 0 exits 5' "fail=$($rFail.code) throw=$($rThrow.code) silent=$($rSilent.code)" }
+
+    # --- 9f. COMMAND ticket: the window shows what it mints, even for a request written by hand -----
+    # The request is a plain JSON file. One whose `command` text does not produce its `match` must be
+    # shown as the PATTERN, marked wider - never as the harmless-looking command.
+    $dOk = Run @('-File', $gui, '-Request', $reqCmd.FullName, '-Describe')
+    $descOk = $null; try { $descOk = (@($dOk.out -split "`n") | Where-Object { $_ -match '^\{' } | Select-Object -Last 1) | ConvertFrom-Json } catch { }
+    $forged = Join-Path $approvals '20260101-000000-forged.json'
+    @{ id = '20260101-000000-forged'; kind = 'command'; command = 'echo hello there'; match = @('git push .+'); wider = $false; hours = 1; purpose = 'forged' } |
+        ConvertTo-Json -Compress | Set-Content -LiteralPath $forged -Encoding UTF8
+    $dBad = Run @('-File', $gui, '-Request', $forged, '-Describe')
+    $descBad = $null; try { $descBad = (@($dBad.out -split "`n") | Where-Object { $_ -match '^\{' } | Select-Object -Last 1) | ConvertFrom-Json } catch { }
+    $honest = ($dOk.code -eq 0 -and $descOk -and $descOk.kind -ceq 'command' -and $descOk.wider -eq $false -and "$($descOk.shown)" -ceq $cmdText -and @($descOk.mints)[0] -ceq $pat[0])
+    $caught = ($dBad.code -eq 0 -and $descBad -and $descBad.wider -eq $true -and "$($descBad.shown)" -ceq 'git push .+' -and "$($descBad.shown)" -notmatch 'echo hello')
+    $noVerdict = -not (Test-Path -LiteralPath (Join-Path $approvals '20260101-000000-forged.verdict.json'))
+    if ($honest -and $caught -and $noVerdict) { Ok 'the window shows the exact command it mints, and a forged command line is shown as its wider pattern' }
+    else { Bad 'the window shows what it mints' "honest=$honest caught=$caught noVerdict=$noVerdict ok=$($dOk.out) bad=$($dBad.out)" }
+
+    # --- 9g. COMMAND ticket: -Refused reads the command from the guard's record, character for character
+    # The recorded text has a double space, a comma and a TRAILING space on purpose: the ticket must cover
+    # the text the guard saw, not a tidied copy of it.
+    $refDir = Join-Path $approvals 'refused'
+    New-Item -ItemType Directory -Force -Path $refDir | Out-Null
+    $refId = 'abc123abc123'
+    $refCmd = 'gsutil  rm gs://bucket/a,b '
+    [IO.File]::WriteAllText((Join-Path $refDir "$refId.json"), (@{ id = $refId; cmd = $refCmd; why = 'Object storage delete' } | ConvertTo-Json -Compress))
+    $r = Run @('-File', $cli, '-Refused', $refId, '-Purpose', 'from the guard', '-MaxMin', '0')
+    $reqRef = NewestRequest
+    $recRef = Get-Content -LiteralPath $reqRef.FullName -Raw | ConvertFrom-Json -DateKind String
+    $patRef = @(if ($recRef.PSObject.Properties['match']) { $recRef.match })
+    $verbatim = ($r.code -eq 4 -and "$($recRef.kind)" -ceq 'command' -and -not $recRef.wider -and "$($recRef.command)" -ceq $refCmd -and
+        "$($recRef.refused)" -ceq $refId -and $patRef.Count -eq 1 -and $patRef[0] -notmatch ',' -and ($refCmd -match $patRef[0]) -and
+        -not ($refCmd.Trim() -match $patRef[0]) -and -not ("$refCmd`n" -match $patRef[0]) -and -not (($refCmd -replace '  ', ' ') -match $patRef[0]))
+    $dRef = Run @('-File', $gui, '-Request', $reqRef.FullName, '-Describe')
+    $descRef = $null; try { $descRef = (@($dRef.out -split "`n") | Where-Object { $_ -match '^\{' } | Select-Object -Last 1) | ConvertFrom-Json } catch { }
+    $shownExact = ($descRef -and $descRef.wider -eq $false -and "$($descRef.shown)" -ceq $refCmd)
+    $before = @(Get-ChildItem -LiteralPath $approvals -Filter '*.json' | Where-Object { $_.Name -notlike '*.verdict.json' }).Count
+    $rBadId = Run @('-File', $cli, '-Refused', '..\..\x', '-MaxMin', '0')
+    $rNoRec = Run @('-File', $cli, '-Refused', 'ffffffffffff', '-MaxMin', '0')
+    $rMixed = Run @('-File', $cli, '-Refused', $refId, '-Command', 'git push --force', '-MaxMin', '0')
+    $after = @(Get-ChildItem -LiteralPath $approvals -Filter '*.json' | Where-Object { $_.Name -notlike '*.verdict.json' }).Count
+    $refCodes = @($rBadId.code, $rNoRec.code, $rMixed.code)
+    if ($verbatim -and $shownExact -and @($refCodes | Where-Object { $_ -ne 2 }).Count -eq 0 -and $after -eq $before) { Ok '-Refused covers the recorded command verbatim (spaces kept); a bad id, a missing record, mixed flags exit 2' }
+    else { Bad '-Refused covers the recorded command verbatim' "exit $($r.code) verbatim=$verbatim shownExact=$shownExact command='$($recRef.command)' match=$($patRef -join ' ~ ') codes=$($refCodes -join ',') requests $before->$after describe=$($dRef.out)" }
 
     # --- 10. MUTATION: flipping the verdict comparison must be DETECTED ---------------------------
     $mutant = Join-Path $tmp 'agentq-approve-mutant.ps1'

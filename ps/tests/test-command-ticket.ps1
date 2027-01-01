@@ -91,6 +91,44 @@ New-CommandTicket -Match ([regex]::Escape($del)) -Hours 1 -Reason 'suite' -Dir $
 $r = Hook $Guard ('DELETE ' + 'FROM users WHERE id = 1;')
 Check '6b a soft (WHERE) delete is unaffected by the mechanism' (-not (Denied $r)) $r.raw
 
+# --- 7. the refusal is RECORDED, and `agentq approve -Refused <id>` asks for exactly that command --
+# End to end without a human: guard refuses -> record -> approve request -> the pattern of THAT
+# request, minted with the real lib, lets the same command through and nothing longer.
+Clear-Ticket
+$r = Hook $Guard $del
+$rid = if ($r.raw -cmatch 'approve -Refused ([0-9a-f]{12})\b') { $Matches[1] } else { '' }
+$r7again = Hook $Guard $del
+# The reason text is compared, not the raw JSON: the guard builds the object from a plain hashtable,
+# so the ORDER of its keys differs from one process to the next.
+$reason1 = "$($r.json.hookSpecificOutput.permissionDecisionReason)"
+$reason2 = "$($r7again.json.hookSpecificOutput.permissionDecisionReason)"
+Check '7a2 the same command gets the same id and the same denial text on every refusal' ($rid -and $reason1 -and $reason2 -ceq $reason1) $r7again.raw
+Check '7a the HARD denial prints a ready approve -Refused <id> line' ([bool]$rid -and (Denied $r)) $r.raw
+$refFile = Join-Path $coord "approvals\refused\$rid.json"
+$refRec = if ($rid -and (Test-Path -LiteralPath $refFile)) { Get-Content -LiteralPath $refFile -Raw | ConvertFrom-Json } else { $null }
+Check '7b the record holds the exact command the guard saw' ($refRec -and "$($refRec.cmd)" -ceq $del) "file=$refFile cmd=$($refRec.cmd)"
+$approveCli = Join-Path (Split-Path -Parent (Split-Path -Parent $Guard)) 'bin\agentq-approve.ps1'
+if (-not (Test-Path -LiteralPath $approveCli)) { Check '7c agentq-approve.ps1 sits beside the hooks dir' $false $approveCli }
+elseif ($rid) {
+  # -MaxMin 0: the request is recorded and the wait ends at once (exit 4) - no window, no mint.
+  $null = & pwsh -NoProfile -File $approveCli -Refused $rid -Purpose 'suite' -MaxMin 0 2>&1
+  $approveExit = $LASTEXITCODE
+  $reqFile = Get-ChildItem -LiteralPath (Join-Path $coord 'approvals') -Filter '*.json' -File | Where-Object { $_.Name -notlike '*.verdict.json' } | Sort-Object LastWriteTime | Select-Object -Last 1
+  $reqRec = if ($reqFile) { Get-Content -LiteralPath $reqFile.FullName -Raw | ConvertFrom-Json } else { $null }
+  $reqPat = @(if ($reqRec -and $reqRec.PSObject.Properties['match']) { $reqRec.match })
+  Check '7c approve -Refused records a request for that one command' ($approveExit -eq 4 -and $reqPat.Count -eq 1 -and "$($reqRec.command)" -ceq $del -and "$($reqRec.refused)" -ceq $rid) "exit=$approveExit match=$($reqPat -join ' ~ ')"
+  if ($reqPat.Count -eq 1) {
+    New-CommandTicket -Match $reqPat[0] -Hours 1 -Reason 'suite-refused' -Dir $rules | Out-Null
+    $r = Hook $Guard $del
+    Check '7d a ticket minted from that request lets the SAME command through' (-not (Denied $r)) $r.raw
+    $r = Hook $Guard ($del + 'more/')
+    Check '7e the same ticket does NOT cover a longer command' (Denied $r) $r.raw
+    $r = Hook $Guard $other
+    Check '7f the same ticket does NOT cover another path' (Denied $r) $r.raw
+  }
+}
+Clear-Ticket
+
 # --- mutation controls: the checks above must be able to FAIL -----------------------------------
 function Mutate([string]$from, [string]$to, [string]$tag) {
   $m = Join-Path $root ("mut-$tag.ps1")

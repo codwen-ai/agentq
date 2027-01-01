@@ -4,6 +4,35 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ## [Unreleased] - ps scheduler v3 (ADR 0002)
 
+### Added
+
+- **`agentq approve` also asks for a COMMAND ticket, in the same window, with Windows Hello (2027-01-01, the owner
+  chose the model).**
+  - `-Command "<the blocked command>"` is the default form: the ticket covers exactly that command text (an
+    anchored, case-sensitive, escaped pattern) for 1 h.
+  - `-Refused <id>` is the form an agent uses. The command guard now records every HARD command it refuses
+    (`<coord>\approvals\refused\<id>.json`, kept 2 days) and prints the ready `agentq approve -Refused <id>`
+    line next to the owner-only one. The request reads the command from that record character for character,
+    so the ticket covers the text the guard will see again, not a re-typed copy. The record authorises
+    nothing by itself.
+  - The exact pattern is anchored with `\A` ... `\z` and is not trimmed: a trailing space or newline is part of
+    the command.
+  - `-Match "<regex>" [-Hours n]` is the form on explicit request, up to 24 h. The window, the printed request and
+    the request record mark it as WIDER than one command.
+  - One request is one ticket: `-Paths` cannot be combined with `-Command` / `-Match`. A pattern the mint would
+    refuse (shorter than 6 characters, matching the empty string, holding a literal comma, not a valid regex) exits
+    2 before a request exists.
+  - `command-ticket.ps1 -Issue` asks Windows Hello when it is reachable and a typed YES otherwise, like
+    `rules-ticket.ps1`; `-NoHello` goes straight to the typed YES.
+  - A ticket still covers every matching command until it expires; a one-use ticket is not part of this change.
+  - The window shows what it mints: a request whose `command` text does not produce its `match` pattern is shown
+    as the pattern, marked wider. `agentq-approve-gui.ps1 -Describe` prints that text as JSON without a verdict.
+  - Checked by `test-agentq-approve.ps1` (19 cases) with a stub window and a stub mint, and by
+    `test-command-ticket.ps1` 7a-7f end to end without a human: the guard refuses, the record holds the command,
+    `approve -Refused` records the request, and a ticket minted by the real lib from that request's pattern lets
+    the same command through and refuses a longer one and another path. The real window, a real Hello prompt and
+    a ticket minted through the window were not exercised by any suite.
+
 ### Changed
 
 - **The fleet-stop notice reaches a prompt once: `fleet-stop-notice.ps1` is no longer registered (2027-01-01, the
@@ -18,6 +47,17 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     never a post server.
 
 ### Fixed
+
+- **`agentq run` no longer dies with "Cannot operate on a 'null' input object" when fair share leaves no waiter
+  to rank (2027-01-01).**
+  - Seen: a run that had waited 19 min crashed on 2026-12-31, and on 2027-01-01 two runs of a session that already
+    held its two `build:machine` slots exited 1 in seconds without starting their command.
+  - Cause, read in the code: the fair-share filter in `Test-Admissible` can remove every waiter. `Sort-BySession`
+    emits nothing for an empty list, `Sort-InLockFirst` received `$null` and returned an array holding one null,
+    and the rank line piped that null into `ForEach-Object id`.
+  - `Sort-InLockFirst` now drops nulls first, so an empty list stays empty, the ticket ranks -1 and waits.
+  - `test-verify-inlock-first.ps1` A3a-A3c pin it with the engine's own rank expression, run under
+    `Set-StrictMode` like the engine (the null input only throws there), and a mutation control.
 
 - **AXIOM gate timeouts: the daemon and the hook servers run AboveNormal, a dead daemon costs nothing, the fallback
   asks the daemon once, and the keeper no longer restarts a slow daemon (2027-01-01, second round).**

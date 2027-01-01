@@ -71,7 +71,8 @@ $idx = Get-RowIndex $lines $job
 $row = if ($idx -ge 0) { $lines[$idx] } else { '' }
 Check '(c) one row was appended inside the first table (after its last row, before the prose)' ($r1.journalAdded -and $idx -gt 0 -and $lines[$idx - 1] -match '^\| 2026-11-24 \|' -and $lines[$idx + 1] -eq '') "added=$($r1.journalAdded) idx=$idx"
 Check '(c) the row follows the table columns exactly (7 cells, header order kept)' ((Get-RowCells $row) -eq 7 -and $lines[2] -match '^\| date \| job id \|') "cells=$(Get-RowCells $row)"
-Check '(c) the row carries date, purpose, job id, exit code, total seconds and the log path' ($row -match '^\| 2026-\d\d-\d\d \| ' -and $row.Contains($job) -and $row.Contains('exit 0') -and $row.Contains('total 1713.2 s') -and $row.Contains("runs/$job.log") -and $row.Contains('stage-2 cloud gate')) $row
+# The row carries TODAY's date: any year (a fixed 2026 turned this red on 2027-01-01).
+Check '(c) the row carries date, purpose, job id, exit code, total seconds and the log path' ($row -match '^\| 20\d\d-\d\d-\d\d \| ' -and $row.Contains($job) -and $row.Contains('exit 0') -and $row.Contains('total 1713.2 s') -and $row.Contains("runs/$job.log") -and $row.Contains('stage-2 cloud gate')) $row
 Check '(c) the row says how it ran (lane + command, pipe-safe cells)' ($row.Contains('(lane gate)') -and $row.Contains('`bash scripts/cloud-gate.sh`')) $row
 Check 'the prose below the table survived' ((Get-JournalLines $journalA) -contains 'Prose below the table that must survive.') ''
 

@@ -34,6 +34,31 @@ if ($block) {
   Check 'A2 the in-lock gate goes first and the others keep their order' (($ord -join ',') -eq 'g1,p1,p2,p3') ($ord -join ',')
   $ord2 = @(Sort-InLockFirst @(@{ id = 'p1' }, @{ id = 'p2' }) | ForEach-Object { $_.id })
   Check 'A3 with no in-lock gate the order is untouched' (($ord2 -join ',') -eq 'p1,p2') ($ord2 -join ',')
+  # A3b (2027-01-01): nothing in, nothing out. When fair share filters out EVERY waiter, Sort-BySession
+  # emits nothing, the helper received $null and answered an array holding one null, and Test-Admissible
+  # died on `$waiting | ForEach-Object id` ("Cannot operate on a null input object") instead of waiting.
+  # The rank expression below is the engine's own line, run the way the engine runs it: under
+  # Set-StrictMode. Without strict mode `ForEach-Object id` passes a null input through silently,
+  # so a check outside it could never fail (met 2027-01-01: the first mutation control did not throw).
+  $sbs = [regex]::Match($src, '(?s)function Sort-BySession\(.*?\r?\n\}').Value
+  Check 'A3a the round-robin helper is in agentq.ps1' ($sbs -match 'function Sort-BySession')
+  if ($sbs) {
+    Invoke-Expression $sbs
+    $empty = @(Sort-InLockFirst (Sort-BySession @() @('AAA', 'BBB')))
+    $rank = $null; $threw = ''
+    try { $rank = & { Set-StrictMode -Version Latest; [array]::IndexOf(@($empty | ForEach-Object id), 'x') } } catch { $threw = "$($_.Exception.Message)" }
+    Check 'A3b an empty waiting list stays empty and ranks -1 instead of throwing' ($empty.Count -eq 0 -and -not $threw -and $rank -eq -1) "count=$($empty.Count) rank=$rank threw=$threw"
+    # Mutation control: the helper WITHOUT its null filter is exactly the crash, so A3b is load-bearing.
+    $mut = $block -replace '(?m)^[ \t]*\$waiting = @\(\$waiting \| Where-Object \{ \$null -ne \$_ \}\)\r?\n', ''
+    if ($mut -cne $block) {
+      Invoke-Expression ($mut -replace 'function Sort-InLockFirst\(', 'function Sort-InLockFirstMutant(')
+      $m = @(Sort-InLockFirstMutant (Sort-BySession @() @('AAA', 'BBB')))
+      $mThrew = $false
+      try { [void](& { Set-StrictMode -Version Latest; [array]::IndexOf(@($m | ForEach-Object id), 'x') }) } catch { $mThrew = $true }
+      Check 'A3c mutation: without the null filter the list holds one null and the rank line throws' ($m.Count -eq 1 -and $null -eq $m[0] -and $mThrew) "count=$($m.Count) threw=$mThrew"
+    }
+    else { Check 'A3c mutation applied' $false 'the null-filter line was not found in Sort-InLockFirst (renamed?)' }
+  }
 }
 $ta = [regex]::Match($src, '(?s)function Test-Admissible\(.*?\r?\n\}').Value
 Check 'A4 admission pins in-lock gates after the priority sort AND after the fair-share round robin' (([regex]::Matches($ta, 'Sort-InLockFirst')).Count -ge 2) "uses=$(([regex]::Matches($ta, 'Sort-InLockFirst')).Count)"

@@ -453,6 +453,14 @@ $suites = [ordered]@{
   #    replaced by a stub window script and the mint by a stub ticket script, plus a mutation check on the
   #    verdict comparison - so an undetected regression there cannot pass as green.
   'agentq approve' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-approve.ps1'))
+  #  - agentq approve click (2027-01-01): the REAL window, its real buttons pressed. Shows 4 windows for
+  #    under a second each, on purpose: the suite above never touches a button and let a dead Approve ship.
+  'agentq approve click' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-approve-click.ps1'), '-Gui', (Join-Path $bin 'agentq-approve-gui.ps1'))
+  #  - agentq approve act (2027-01-01): the link behind the alarm's Approve / Deny buttons. It may only
+  #    SIGNAL the open window of a pending request; every other form of the link must be refused.
+  'agentq approve act' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-approve-act.ps1'), '-Bin', $bin)
+  #  - notify (2027-01-01): the toast / alarm helper. Never shows anything (-DryRun, AGENTQ_NOTIFY=off).
+  'notify' = @('-File', (Join-Path $PSScriptRoot 'test-notify.ps1'), '-Script', (Join-Path $bin 'notify.ps1'))
   # 2026-11-21: Invoke-Run runs the child at the resolved repo root when the caller is OUTSIDE it (the
   # "a brand-new slot starts hollow" install trap, commit 37fdf67) and keeps the caller's nested cwd
   # when INSIDE. Without this line the suite existed and never ran.
@@ -813,6 +821,8 @@ if ($useProc) {
 # that test admission clear the variable and fake the probe (AGENTQ_PROBE_FAKE).
 $prevNoAdmission = $env:AGENTQ_NO_ADMISSION
 $env:AGENTQ_NO_ADMISSION = '1'
+# No suite may put a toast or an approval alarm on the owner's screen (notify.ps1's off switch).
+$env:AGENTQ_NOTIFY = 'off'
 
 $bad = @(); $ran = 0; $skipped = 0; $initFailSig = @{}; $retried = 0
 $total = [Diagnostics.Stopwatch]::StartNew()
