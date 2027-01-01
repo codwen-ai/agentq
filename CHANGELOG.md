@@ -6,6 +6,27 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Changed
 
+- **The shared-clone edit rule denies docs, plans and markdown in a `refuse` repo (2027-01-01, owner; ADR 0004
+  decision 8).**
+  - `guard-tooluse.ps1` exempted `docs\`, `plan\`, `memories\` and `*.md|mdx|txt|csv` in every mode, silently:
+    no journal line (zero `shared-write` events in the 7 days before) and no advice. That was how agents kept
+    leaving files in the read-only clone. On 2027-01-01 two untracked docs blocked `E:\gh\codai`, each pushed only
+    to a `publish/*` topic that never landed.
+  - In a `refuse` repo with slots they are now journaled as `shared-write` and denied like source; only
+    `.copilot-tmp\` and `.git\` stay writable. Outside `refuse` mode, and in a refuse repo without slots (ADR 0009
+    OQ-008), docs stay silent as before.
+  - The denial says how to land a doc from the slot (`agentq publish ... -Onto main -Land`) and that `publish`
+    without `-Land` only pushes a topic ref. It no longer advertises the owner-only `CODAI_SHARED_CLONE_WRITE_OK`
+    escape.
+  - The 2026-11-22 warning for a `plan\*.csv` in a refuse clone (Rule B) is gone: that write is now denied.
+  - The owner's manual edits never reach the hook and are unaffected.
+  - `guard shared` suite:
+    - Refuse mode denies a doc (journaled), a root `README.md`, plan CSVs, a non-CSV under `plan\`, and a doc in a
+      nested clone with slots.
+    - Slots, `.copilot-tmp`, non-refuse repos and repos without slots stay silent.
+    - The previous guard fails exactly the 7 deny cases.
+  - `guard` suite: the plan-CSV checks follow the new rule, and the fixture journals into a private `AGENTQ_HOME`.
+
 - **The inbox line announces recent threads only, and a process-scoped session gets none (2027-01-01).**
   - The store held 877 messages, 533 of them open, and 493 of those open ones were older than 48 h: broadcasts to a
     repo or `any` that nobody answers once the asker has gone. The line counted them all, and every check read

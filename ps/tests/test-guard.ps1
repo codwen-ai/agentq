@@ -346,14 +346,14 @@ try {
 }
 
 # ---------------------------------------------------------------------------
-# Shared-clone shell commit (Rule A), plan/*.csv write (Rule B) and the write ESCAPE (Rule A3),
-# 2026-11-22; Rule A became a HARD DENY on 2026-12-15.
+# Shared-clone shell commit (Rule A), a doc/plan CSV written in a refuse clone and the write ESCAPE
+# (Rule A3), 2026-11-22; Rule A became a HARD DENY on 2026-12-15.
 # Rule A: a raw `git commit` in a SHARED clone (sharedCloneMode=refuse) is DENIED - it becomes an
 # unpushed commit that git-autosync refuses to move past (2026-11-22: 5f3f1a3b did exactly that to
 # codai). The owner's documented one-off escape is STILL honoured (Get-GuardSharedClone returns
 # $null for it), which the fourth check below pins.
-# Rule B: a tracker CSV left uncommitted blocks autosync the same way, and stays a WARNING
-# (D-40 warn-by-default).
+# A tracker CSV left uncommitted blocks autosync the same way. It was Rule B, a WARNING; since
+# 2027-01-01 (owner) the edit rule DENIES it, with every other doc, in a refuse clone.
 # Rule A3 (2026-12-15): an agent SETTING that escape from a tool call is denied - the escape is the
 # owner's manual one-off, and using it programmatically is the drift this guard exists to stop. A
 # mere MENTION of the variable stays allowed (a mention is not an escape).
@@ -386,13 +386,19 @@ if (Test-Path $srcGuard) {
   $prevAqCfg = $env:AGENTQ_CONFIG
   $prevAqWt = $env:CODAI_WT_ROOT
   $prevAqGh = $env:CODAI_GH_ROOT
+  $prevAqHomeSc = $env:AGENTQ_HOME
   $env:AGENTQ_CONFIG = $scCfg
   $env:CODAI_WT_ROOT = (Join-Path $scRoot 'wt')
   $env:CODAI_GH_ROOT = $scRoot
+  # A write the edit rule refuses is journaled (`shared-write`); this fixture's clone is named codai, so the
+  # real journal would count it as a codai write in `agentq slo`. Keep the fixture's journal in the fixture.
+  $env:AGENTQ_HOME = (Join-Path $scRoot 'coord')
+  New-Item -ItemType Directory -Force -Path $env:AGENTQ_HOME | Out-Null
   function Restore-GuardScEnv {
     $env:AGENTQ_CONFIG = $prevAqCfg
     $env:CODAI_WT_ROOT = $prevAqWt
     $env:CODAI_GH_ROOT = $prevAqGh
+    $env:AGENTQ_HOME = $prevAqHomeSc
     Remove-Item -LiteralPath $scRoot -Recurse -Force -ErrorAction SilentlyContinue
   }
   function Invoke-SrcGuard([string]$tool, [hashtable]$toolInput) {
@@ -419,12 +425,14 @@ if (Test-Path $srcGuard) {
   $r = Invoke-SrcGuard 'run_in_terminal' @{ command = 'git commit -m x -- a.ts'; cwd = $sharedRepo }
   Remove-Item Env:AGENTQ_SHARED_CLONE_COMMIT_OK
   if ($r.out -match 'SHARED clone') { $scWarn += 'Rule A: the journaled one-off was ignored' }
+  # 2027-01-01 (owner): a plan CSV - like any doc - in a refuse clone is DENIED by the edit rule now (Rule B's
+  # warning is gone); it stays silent in a leased slot and in a clone that has no slots.
   $r = Invoke-SrcGuard 'create_file' @{ filePath = "$sharedRepo\plan\x.csv"; content = 'a' }
-  if (-not ($r.code -eq 0 -and $r.out -match 'SHARED clone' -and $r.out -notmatch '"deny"')) { $scWarn += 'Rule B: a plan/*.csv write in the shared clone did not warn' }
+  if (-not ($r.out -match $denyRe -and $r.out -match 'SHARED clone')) { $scWarn += 'edit rule: a plan/*.csv write in the shared clone was not DENIED' }
   $r = Invoke-SrcGuard 'create_file' @{ filePath = "$sharedSlot\plan\x.csv"; content = 'a' }
-  if ($r.out -match 'SHARED clone') { $scWarn += 'Rule B: warned for a plan CSV in a leased slot' }
+  if ($r.out -match 'SHARED clone') { $scWarn += 'edit rule: flagged a plan CSV in a leased slot' }
   $r = Invoke-SrcGuard 'create_file' @{ filePath = "$otherRepo\plan\x.csv"; content = 'a' }
-  if ($r.out -match 'SHARED clone') { $scWarn += 'Rule B: warned outside a refuse shared clone' }
+  if ($r.out -match 'SHARED clone') { $scWarn += 'edit rule: flagged a plan CSV in a clone without slots' }
   Write-Host ("shared-clone warn rules   : {0} / {1}" -f (9 - $scWarn.Count), 9)
   if ($scWarn) {
     Write-Host 'HOLES (shared-clone warn rules):' -ForegroundColor Red
