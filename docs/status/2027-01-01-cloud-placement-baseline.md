@@ -46,6 +46,13 @@ B portability, C metrics, D fleet, E notification), each with its raw data besid
 - **Lessons recorded for the fleet** (`agentq lesson`, read back with `agentq lessons -Repo agentq`):
   the WEDGED-vs-reaper evidence split, the 622/34/0 habit finding, the pool infra classes, and the
   autoscaler pass-lock coupling.
+- **`ws-agentq-lx` validation ran - NEGATIVE verdict (measured, job `20270101-131642-b5c7a4`, exit 1):**
+  the full 110-suite gate on the Linux lane fails for PLATFORM, not product: ~30 suites assume Windows
+  (`cmd`/`cmd.exe` cleanup, `$env:TEMP`/`$env:USERPROFILE` null, `git.exe` on PATH,
+  `Start-Process -WindowStyle`, `Split-Path -Qualifier` on POSIX paths), while `ws-agentq-win` runs the
+  same list 110/110 green. So `ws-agentq-lx` is NOT a gate fallback until the suites get a portability
+  pass; `landGate.agentq` stays on `agentq-win` (the landed config). Log:
+  `runs/20270101-131642-b5c7a4.log` next to the caller.
 
 ## 3. Baseline numbers (first measurement; 7 days 2026-12-26 -> 2027-01-01)
 
@@ -100,7 +107,9 @@ Re-measure with: `agentq-profile.ps1` (workspace sharing + land p50/p90), `sat-r
 
 1. **Runner busy-heartbeat** (successor ticket `c0351f39`): closes the cost-watch mid-job suspend class
   (audit B §5, D §2). Then: record pooled gate verdicts in the gate cache (the pool half always runs
-   `-Only` -> "no verdict recorded"), one auto-retry on infra death, validate `ws-agentq-lx`.
+  `-Only` -> "no verdict recorded"), one auto-retry on infra death. `ws-agentq-lx` validation: DONE
+  2027-01-01 with a NEGATIVE verdict (Windows-bound suites, see §2) - a portability pass over the ~30
+  failing suites is the prerequisite for ever using the Linux lane as a fallback.
 2. **Autoscaler pass lock** (audit D R1/R3/R4): scope the lock so the demand tick is not dead; write the
    loadmap on every pass and prune ghost entries; delete the stale top-level `autoscale/loadmap.json`
    (12-17) the hub still reads as a lane row.
