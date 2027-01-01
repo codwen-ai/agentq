@@ -11,7 +11,7 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true # usage wave 2027-01-01: a superseded main run must not hold 4 runners
 
 permissions:
   contents: read
