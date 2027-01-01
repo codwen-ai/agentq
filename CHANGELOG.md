@@ -6,6 +6,20 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Changed
 
+- **`agentq run` no longer dies with "Cannot operate on a 'null' input object" when fair share ranks nobody
+  (2027-01-01).**
+  - Seen at `agentq.ps1:1926` whenever every waiter of a resource belonged to a session already at its share (a
+    session's second job behind its first): `Sort-BySession` emits nothing for an empty list, `Sort-InLockFirst`
+    turned that into an array holding one null, and the rank line threw under strict mode. The run ended with
+    exit 1 before the wrapped command started, which callers read as a failed build or test.
+  - `Sort-InLockFirst` now drops nulls (nothing in, nothing out) and `Test-Admissible` drops them again right
+    before it ranks. An empty rank list is rank -1: the ticket waits, as fair share meant it to. A healthy queue
+    ranks exactly as before.
+  - Checked by `verify in-lock first` A3b/A3c (the helper, with a mutation control) and A7a-A7c (the real
+    `Test-Admissible` on the queue that crashed, and two healthy queues).
+- **`landGate.arki` (2027-01-01, owner-ticked).** A land of arki runs five static Node checks and two
+  `arki-assurance` cargo test targets in the tree being landed, as one `cmd` chain that stops at the first
+  failure; allow-listed in `ps/tests/land-gate-pool.allow.json` with the reason and the measured times.
 - **The inbox line announces recent threads only, and a process-scoped session gets none (2027-01-01).**
   - The store held 877 messages, 533 of them open, and 493 of those open ones were older than 48 h: broadcasts to a
     repo or `any` that nobody answers once the asker has gone. The line counted them all, and every check read

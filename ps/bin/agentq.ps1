@@ -1466,6 +1466,11 @@ function Sort-BySession($waiting, [string[]]$sessions) {
 # when the holder's session already held a slot. Measured 2026-12-25: an in-lock gate at wait#7 behind six pre-gates
 # while land:codai sat held, lifted only by hand (`bump`). Stable: the order WITHIN each group is kept.
 function Sort-InLockFirst($waiting) {
+  # Nothing in must be nothing out. Sort-BySession emits NOTHING for an empty list, so the caller hands
+  # over $null; `@($null)` is an array holding ONE null, and Test-Admissible then died on
+  # `$waiting | ForEach-Object id` ("Cannot operate on a 'null' input object") instead of waiting -
+  # seen 2026-12-31 and 2027-01-01 whenever fair share filtered out every waiter of a resource.
+  $waiting = @($waiting | Where-Object { $null -ne $_ })
   $first = @($waiting | Where-Object { "$(P $_ 'gateFor' '')" })
   if (-not $first.Count) { return @($waiting) }
   @($first) + @($waiting | Where-Object { -not "$(P $_ 'gateFor' '')" })
@@ -1923,6 +1928,8 @@ function Test-Admissible($t, [scriptblock]$gate) {
       $waiting = @(Sort-InLockFirst (Sort-BySession $waiting $sess))
     }
   }
+  # A null in the rank list ended `agentq run` with exit 1 before its command started; an empty list ranks -1 and waits.
+  $waiting = @($waiting | Where-Object { $null -ne $_ })
   $rank = [array]::IndexOf(@($waiting | ForEach-Object id), $t.id)
   $ok = ($rank -ge 0 -and $rank -lt ($cap - $held.Count))
   if (-not $ok -and $t.resource -eq 'build:machine') {
