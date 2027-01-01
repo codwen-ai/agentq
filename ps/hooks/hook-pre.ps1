@@ -16,7 +16,10 @@
 
   Each child keeps its own file, tests and stdin contract: stdin is replayed per child via
   [Console]::SetIn, and `exit` inside a script called with & only ends that script.
-  Other harnesses (no hook_event_name, e.g. Copilot CLI): stderr + exit 2 as before.
+  Other harnesses (no hook_event_name: the Copilot CLI and the Copilot app's runtime): a deny is the runtime's
+  documented JSON answer {"permissionDecision":"deny","permissionDecisionReason":...} on stdout with exit 0, the
+  reason also on stderr. Until 2027-01-01 it was stderr + exit 2, which copilot 1.0.120 honours as a deny but shows
+  the model only "hook exited with code 2" - the guard's remedy never reached the agent (A18 probes P1/P2).
 
   A child that ALLOWS but has something to tell the model (D-40 soft-rule warnings, the askQuestions closing step,
   an edit in a slot nobody holds, a shared-clone write) prints additionalContext JSON; it is relayed as ONE object,
@@ -99,17 +102,34 @@ else {
 }
 $rawIn = $raw   # the payload exactly as the harness sent it (the AXIOM gate reads its own dialects)
 $isVsCode = $raw -match '"hook_event_name"'
-# Copilot CLI sends {toolName, toolArgs:"<json string>"}; the guards read tool_input/toolInput only,
-# so a CLI `git add -A` was never inspected. Give them a toolInput object (pre-existing gap, 2026-10-12).
+# Copilot CLI sends {toolName, toolArgs}; the guards read tool_input/toolInput only, so a CLI `git add -A` was never
+# inspected. Give them a toolInput object (pre-existing gap, 2026-10-12). toolArgs used to be a JSON string; copilot
+# 1.0.120 (the Copilot app's runtime, and the standalone CLI since 2027-01-01) sends an OBJECT, which this block
+# skipped: every guard was blind to that runtime's commands and paths (A18, measured with the runtime itself).
 if (-not $isVsCode -and $raw -match '"toolArgs"') {
   try {
     $p = $raw | ConvertFrom-Json
-    if ($p.toolArgs -is [string] -and -not $p.toolInput) {
-      $ti = try { $p.toolArgs | ConvertFrom-Json } catch { $p.toolArgs }
+    if ($null -ne $p.toolArgs -and -not $p.toolInput) {
+      $ti = if ($p.toolArgs -is [string]) { try { $p.toolArgs | ConvertFrom-Json } catch { $p.toolArgs } } else { $p.toolArgs }
       $p | Add-Member -NotePropertyName toolInput -NotePropertyValue $ti -Force
       $raw = $p | ConvertTo-Json -Compress -Depth 8
     }
   } catch { }
+}
+# A18 (2027-01-01): the app runtime RECORDS a batch of parallel tool calls as one preToolUse event,
+# {sessionId, cwd, toolCalls:[{id, name, args}]} (its session events.jsonl), but hands each command hook ONE call
+# ({sessionId, timestamp, cwd, toolCallId, toolName, toolArgs}) - measured with copilot 1.0.120-1. Should a batch ever
+# reach this hook, every call in it is judged on its own by the guards below and the first deny answers for the
+# batch, naming the call. A batch that does not parse is allowed (fail open), like any malformed payload.
+$batch = @()
+if (-not $isVsCode -and $raw -match '"toolCalls"\s*:\s*\[' -and $raw -notmatch '"(?:toolName|tool_name)"\s*:') {
+  try {
+    $bp = $raw | ConvertFrom-Json
+    foreach ($bc in @($bp.toolCalls)) {
+      if ($null -eq $bc -or -not "$($bc.name)") { continue }
+      $batch += ([ordered]@{ sessionId = "$($bp.sessionId)"; timestamp = $bp.timestamp; cwd = "$($bp.cwd)"; toolCallId = "$($bc.id)"; toolName = "$($bc.name)"; toolArgs = $bc.args; toolInput = $bc.args } | ConvertTo-Json -Compress -Depth 8)
+    }
+  } catch { $batch = @() }
 }
 # Classic path: what this script writes leaves as UTF-8 as well (see the stdin note above). New writers on the raw
 # handles, NOT [Console]::OutputEncoding: that setter changes the code page of the CONSOLE, which other processes
@@ -136,8 +156,10 @@ $mS = [regex]::Match($rawIn, '"(?:session_id|sessionId)"\s*:\s*"([^"\\]{1,80})"'
 # them (the gate's own answer to read_file on a denied path is empty - pinned by the F1 case in
 # ps\tests\test-hook-pre.ps1, and by "read tools are not judged"). Running it for a read is observe-only work on the
 # critical path of every call, and its node cold start measures ~108 ms here. An ALLOW list on purpose:
-# terminal tools, edits, unknown names and a malformed payload (no tool name) all keep the gate.
-$gateReadOnly = '^(read_file|read_notebook_cell_output|copilot_getNotebookSummary|grep_search|file_search|list_dir|semantic_search|get_errors|memory|session_store_sql|fetch_webpage|codai_web_search|codai_web_fetch|vscode_websearchforcopilot_webSearch|read_page|screenshot_page|terminal_last_command|terminal_selection|vscode_listCodeUsages|resolve_memory_file_uri|get_task_output|find-skills|who-owns-file)$'
+# terminal tools, edits, unknown names and a malformed payload (no tool name) all keep the gate. 2027-01-01 (A18): the
+# Copilot app runtime's read tools (view, grep, glob, read_powershell, ...) joined the list; its `powershell`, `edit`
+# and `create` keep the gate.
+$gateReadOnly = '^(read_file|read_notebook_cell_output|copilot_getNotebookSummary|grep_search|file_search|list_dir|semantic_search|get_errors|memory|session_store_sql|fetch_webpage|codai_web_search|codai_web_fetch|vscode_websearchforcopilot_webSearch|read_page|screenshot_page|terminal_last_command|terminal_selection|vscode_listCodeUsages|resolve_memory_file_uri|get_task_output|find-skills|who-owns-file|view|grep|glob|read_powershell|list_powershell|read_agent|list_agents|fetch_copilot_cli_documentation)$'
 $runGate = $toolName -notmatch $gateReadOnly
 
 # ROUND 4 (2026-11-28): only a tool that RUNS A COMMAND can name an agentq verb - the other payloads
@@ -145,7 +167,7 @@ $runGate = $toolName -notmatch $gateReadOnly
 # tool names across the harnesses seen here: VS Code's run_in_terminal, Claude Code's Bash, and the
 # generic shell names. An ALLOW list on purpose, like $gateReadOnly above: an unknown name is not
 # scanned rather than guessed at.
-$cmdTools = '^(run_in_terminal|Bash|bash|sh|shell|execute|execute_command|run_command|terminal)$'
+$cmdTools = '^(run_in_terminal|Bash|bash|sh|shell|execute|execute_command|run_command|terminal|powershell)$'
 # The verb is the word the launcher runs: `agentq.ps1 since`, `"...\agentq.ps1" land`,
 # `node dist/cli.mjs log`. Anything after a flag (`agentq.ps1 -Purpose x land`) does not match, which
 # is deliberate: an empty verb is honest, a guessed one would not be. Bounded to 24 characters and to
@@ -204,8 +226,17 @@ function Deny([string]$Reason, [string]$Json) {
     if ($Reason) { $realErr.WriteLine($Reason) }
     exit 0
   }
-  $realErr.WriteLine($Reason)
-  exit 2
+  # Copilot CLI / app runtime: the documented deny (see the header). A line that already has that shape (the AXIOM
+  # gate's CLI answer) goes out unchanged; anything else is rebuilt from the reason.
+  $cli = $null
+  if ($Json) { try { $jo = $Json | ConvertFrom-Json; if ("$($jo.permissionDecision)" -eq 'deny') { $cli = $Json.Trim() } } catch { } }
+  if (-not $cli) {
+    if (-not "$Reason".Trim()) { $Reason = 'Denied by the agentq preToolUse guard (hook-pre.ps1).' }
+    $cli = @{ permissionDecision = 'deny'; permissionDecisionReason = $Reason } | ConvertTo-Json -Compress
+  }
+  $realOut.WriteLine($cli); $realOut.Flush()
+  if ($Reason) { $realErr.WriteLine($Reason) }
+  exit 0
 }
 
 # S-1219 (2026-10-14): AXIOM for repos WITHOUT their own .axiom/gate-profile.json (those run the
@@ -383,22 +414,34 @@ function Write-Context([string]$GateOut) {
 }
 $script:guardMs = 0; $script:gateMs = 0; $script:gateVia = ''; $script:gateWhy = ''; $script:daemonMs = 0
 $phaseSw = [Diagnostics.Stopwatch]::StartNew()
-foreach ($child in 'guard-tooluse.ps1', 'guard-rules-surface.ps1', 'guard-dev-vm.ps1') {
-  $script:guardMs = $phaseSw.ElapsedMilliseconds
-  if (-not (Test-ChildCanAct $child)) { continue }
-  $r = Invoke-Child $child
-  $json = ($r.Out -split "`n" | Where-Object { $_ -match '"permissionDecision"\s*:\s*"deny"' } | Select-Object -First 1)
-  if ($json) { Deny $r.Err $json }
-  if ($r.Rc -eq 2) { Deny $r.Err $null }
-  if ($r.Err) { $warnings.Add($r.Err) }
-  if ($isVsCode -and $r.Out -match '"additionalContext"') {
-    foreach ($ln in @($r.Out -split "`n")) {
-      $t = $ln.Trim()
-      if (-not $t.StartsWith('{')) { continue }
-      try { $c = "$(($t | ConvertFrom-Json).hookSpecificOutput.additionalContext)"; if ($c) { $contexts.Add($c) } } catch { }
+# One pass of the guards over $raw. $Prefix names the call when a batch is judged call by call ($batch above).
+function Invoke-Guards([string]$Prefix) {
+  foreach ($child in 'guard-tooluse.ps1', 'guard-rules-surface.ps1', 'guard-dev-vm.ps1') {
+    $script:guardMs = $phaseSw.ElapsedMilliseconds
+    if (-not (Test-ChildCanAct $child)) { continue }
+    $r = Invoke-Child $child
+    $json = ($r.Out -split "`n" | Where-Object { $_ -match '"permissionDecision"\s*:\s*"deny"' } | Select-Object -First 1)
+    if ($json) { Deny ($Prefix + $r.Err) $json }
+    if ($r.Rc -eq 2) { Deny ($Prefix + $r.Err) $null }
+    if ($r.Err) { $warnings.Add($Prefix + $r.Err) }
+    if ($isVsCode -and $r.Out -match '"additionalContext"') {
+      foreach ($ln in @($r.Out -split "`n")) {
+        $t = $ln.Trim()
+        if (-not $t.StartsWith('{')) { continue }
+        try { $c = "$(($t | ConvertFrom-Json).hookSpecificOutput.additionalContext)"; if ($c) { $contexts.Add($c) } } catch { }
+      }
     }
   }
 }
+if ($batch.Count) {
+  foreach ($one in $batch) {
+    $raw = $one
+    $bId = ''; $bName = ''
+    try { $bo = $one | ConvertFrom-Json; $bId = "$($bo.toolCallId)"; $bName = "$($bo.toolName)" } catch { }
+    Invoke-Guards "toolCall $bId ($bName): "
+  }
+  $raw = $rawIn
+} else { Invoke-Guards '' }
 $script:guardMs = $phaseSw.ElapsedMilliseconds
 # Allowed: physical signal (never blocks, never fails the call).
 # F2 (2026-11-23): the signal script has work ONLY for askQuestions (POST an ask) or to cancel a live
@@ -413,7 +456,7 @@ if ($toolName -match 'askQuestions' -or (Test-Path -LiteralPath $askMark)) { $nu
 # repo hook used, and its answer goes to the harness unchanged (deny, or additionalContext in warn
 # mode). AFTER the guards on purpose: if the gate hangs, the hook timeout fails open and only the
 # gate's verdict is lost, never a guard deny. A call a guard denied is not sent to the gate.
-if ($axOwnRun) {
+if ($axOwnRun -and -not $batch.Count) {
   # The gate reads UTF-8. This was [Console]::InputEncoding, right only while the payload text had been decoded per
   # byte with that same code page (the classic path before 2026-12-29); on the resident host it turned an s-comma
   # into '?'. No BOM: Windows PowerShell 5.1 writes the preamble of an encoding that has one into the native stdin.
@@ -453,13 +496,18 @@ if ($axOwnRun) {
       $axWhy = 'AXIOM gate deny'; try { $axWhy = "$(($axDeny | ConvertFrom-Json).hookSpecificOutput.permissionDecisionReason)" } catch { }
       Deny $axWhy $axDeny
     }
+  } else {
+    # CLI / app runtime: the gate's deny leaves as the runtime's JSON answer, exit 0 (Deny). Another non-zero exit is
+    # the gate failing, not deciding: it is allowed, because that runtime turns any other hook exit into a DENY.
+    $axDeny = ($axOut -split "`n" | Where-Object { $_ -match '"permissionDecision"\s*:\s*"deny"' } | Select-Object -First 1)
+    if ($axDeny -or $axRc -eq 2) {
+      $axWhy = 'AXIOM gate deny'
+      if ($axDeny) { try { $ao = $axDeny | ConvertFrom-Json; $w = "$($ao.permissionDecisionReason)"; if (-not $w) { $w = "$($ao.hookSpecificOutput.permissionDecisionReason)" }; if ($w) { $axWhy = $w } } catch { } }
+      if ($warnings.Count) { $realErr.WriteLine(($warnings -join "`n")) }
+      Deny $axWhy $axDeny
+    }
   }
   if ($axOut.Trim() -or $contexts.Count) { Write-Context $axOut; $ctxDone = $true }
-  if (-not $isVsCode -and $axRc -ne 0) {
-    if ($warnings.Count) { $realErr.WriteLine(($warnings -join "`n")) }
-    Write-HookCost $true
-    exit $axRc
-  }
 }
 if (-not $ctxDone) { Write-Context '' }
 if ($warnings.Count) { $realErr.WriteLine(($warnings -join "`n")) }

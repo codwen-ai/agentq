@@ -70,6 +70,14 @@ with `if (-not $script:LastHookTimedOut) { ... }` and the suite continues.
   - Why (2026-12-25): the Copilot app runtime denies the call on a preToolUse hook's ERROR exit (copilot
     1.0.57+). A fail-closed client would stop every app session at once after one broken install.
     Suite: `hookc infra`.
+  - App sessions (A18, 2027-01-01) reach hookc through `codai-guard.json` in the app's `COPILOT_HOME\hooks`
+    (`ps/bin/install-app-guard.ps1`). The `cmd.exe` wrapper there keeps exit 2 and turns every other exit into 0,
+    so even a MISSING `hookc.exe` allows the call. A running app session keeps the hooks it started with, so the
+    wrapper, not the rollback, is what protects it. Suite: `app guard install`.
+- **A CLI/app deny is JSON.** For a payload without `hook_event_name`, `hook-pre.ps1` denies with
+  `{"permissionDecision":"deny","permissionDecisionReason":...}` on stdout and exit 0. That runtime honours exit 2
+  too, but then shows the model only "hook exited with code 2", not the remedy. The runtime sends `toolArgs` as an
+  object, and the dispatcher normalizes it to `toolInput` for the guards (suite `hook pre`).
 - **Verdicts are sacred.** A suite ends with `exit $(if ($script:Fail) { 1 } else { 0 })` and nothing
   may end it earlier with 0.
 - **Mutation-check the check.** A green suite proves nothing on its own; every rule here has a mutant
