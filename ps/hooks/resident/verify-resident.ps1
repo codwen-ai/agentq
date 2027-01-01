@@ -294,7 +294,7 @@ function VsCode($tool, $jsonIn) { @{ hook_event_name='PreToolUse'; session_id='v
 function Deny($r) { ($r.out -match '"permissionDecision"\s*:\s*"deny"') -or ($r.rc -eq 2) }
 
 # Same shape, but tool_input given as a hashtable so paths need no hand-escaped JSON.
-function VsCodeObj($tool, $ht) { @{ hook_event_name='PreToolUse'; session_id='verify'; tool_name=$tool; tool_input=$ht; cwd='E:\gh\codai' } | ConvertTo-Json -Compress -Depth 8 }
+function VsCodeObj($tool, $ht, [string]$Sid = 'verify') { @{ hook_event_name='PreToolUse'; session_id=$Sid; tool_name=$tool; tool_input=$ht; cwd='E:\gh\codai' } | ConvertTo-Json -Compress -Depth 8 }
 
 # The contract is the DECISION, not the byte layout: the decision + its reason, whitespace-normalized.
 function SemRaw([string]$txt) {
@@ -353,6 +353,11 @@ $denyJson  = VsCode 'run_in_terminal' '{"command":"git reset --hard"}'
 # One entry per guard path that matters. `want` is the decision the CLASSIC path produces TODAY
 # (measured, not assumed): if that ever changes, this check fails loudly instead of comparing the
 # resident path against a moving baseline. `want=$null` = "whatever classic says, resident must match".
+# `jr` is the resident call's payload when it must differ from `j`. The guard sends its askQuestions reminder once
+# per session per 10 minutes (askwarn-<session>.stamp), so with one session id for both paths the first call took the
+# reminder and the second came back silent (measured 2027-01-01: 638 B of stdout, then 0 B, same payload), and
+# 'ask marker' passed or failed parity by what earlier calls had left. Each path now asks as a new session.
+$askRun = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $corpus = @(
     @{ n = 'allow read_file';     j = (VsCode    'read_file' '{"path":"e:\\gh\\codai\\README.md"}'); want = 'ALLOW' }
     @{ n = 'allow git status';    j = (VsCode    'run_in_terminal' '{"command":"git status"}');      want = 'ALLOW' }
@@ -360,7 +365,7 @@ $corpus = @(
     @{ n = 'deny force push';     j = (VsCode    'run_in_terminal' '{"command":"git push --force"}'); want = 'deny' }
     @{ n = 'trust surface write'; j = (VsCodeObj 'create_file' @{ path = (Join-Path $env:USERPROFILE '.copilot\hooks\zz-verify-probe.txt'); content = 'probe' }); want = $null }
     @{ n = 'rules surface write'; j = (VsCodeObj 'create_file' @{ path = (Join-Path $env:USERPROFILE '.claude\rules\zz-verify-probe.md'); content = 'probe' }); want = $null }
-    @{ n = 'ask marker';          j = (VsCodeObj 'askQuestions' @{ question = 'probe' });             want = $null }
+    @{ n = 'ask marker';          j = (VsCodeObj 'askQuestions' @{ question = 'probe' } "verify-ask-cl-$askRun"); jr = (VsCodeObj 'askQuestions' @{ question = 'probe' } "verify-ask-rs-$askRun"); want = $null }
     # The CLI dialect writes NO stdout: the reason goes to stderr and the DECISION is the exit code,
     # so this entry pins wantRc instead of a stdout decision (and pins it hard, because losing the CLI
     # exit 2 is exactly the hole the 'file' host mode opened).
@@ -414,7 +419,7 @@ if (-not $srvOk) {
 $parity = $true; $noFallback = $true; $wantOk = $true; $bad = @(); $enc = 0; $encCases = @()
 foreach ($c in $corpus) {
     $cl = Call 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',$guard) $c.j "cl.$($c.n)"
-    $rs = Call $client @($guard, $pipe) $c.j "rs.$($c.n)"
+    $rs = Call $client @($guard, $pipe) $(if ($c.jr) { $c.jr } else { $c.j }) "rs.$($c.n)"
     $fell = $rs.err -match 'falling back'
     if ($fell) { $noFallback = $false }
     $sCl = Sem $cl.out; $sRs = Sem $rs.out
@@ -456,6 +461,10 @@ foreach ($c in $corpus) {
     }
 }
 W ("corpus: {0} cases, mismatch: {1}{2}" -f $corpus.Count, $(if ($bad.Count) { $bad -join ', ' } else { 'none' }), $(if ($enc) { "  encoding-only (decision identical, non-ASCII bytes differ): $($encCases -join ', ')" } else { '' }))
+# The two reminders each left a stamp where the guard keeps them (its Get-GuardTemp: TEMP, then TMP); this run's own.
+foreach ($t in @($env:TEMP, $env:TMP) | Where-Object { $_ } | Select-Object -Unique) {
+    foreach ($s in 'cl', 'rs') { Remove-Item -LiteralPath (Join-Path $t "askwarn-verify-ask-$s-$askRun.stamp") -Force -ErrorAction SilentlyContinue }
+}
 
 # 2. deny is a deny in both paths (the property that actually protects)
 $cd = Call 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',$guard) $denyJson 'd.cl'
