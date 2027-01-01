@@ -535,6 +535,47 @@ try {
   $o = Land10 'p10c' 2
   $fb10 = @(Ev 'land-gate-fallback' 'p10c')
   Check '10c main moved under BOTH pre-gates, landReverifyMax 1 -> one round outside, then the gate runs in the lock, and it lands' ($code -eq 0 -and (Remote 'p10c.txt') -eq 'p10c' -and @(Ev 'land-reverify-outside' 'p10c').Count -eq 1 -and @(Gates '^land pregate p10c').Count -eq 2 -and @(Gates '^land gate p10c').Count -eq 1 -and $fb10.Count -eq 1 -and "$($fb10[0].why)" -match 're-verified outside the lock 1 time') (($fb10 | ConvertTo-Json -Compress) + " gates=$((Gates 'p10c') -join ' | ') || $o")
+
+  # 11. ADR 0038 D2 stage L2-P (2027-01-01): a land waiting at rank 1 predicts the tree it will be granted (its topic on
+  #     origin/dev + the holder's topic, merge-tree only) and, at the grant, journals how the prediction compares with the
+  #     tree the lock built - shadow, never used. 11a: the holder lands and nothing else moves -> a hit. 11b: another land
+  #     moves origin/dev after the prediction -> a miss that says why, and the land itself is unchanged. 11c: off (the
+  #     default) -> no prediction at all. A blocker parked inside its in-lock gate keeps the waiter at rank 1.
+  function Land11([string]$blocker, [string]$waiter, [bool]$expectPredict, [bool]$blockerBad) {
+    foreach ($b in $blocker, $waiter) {
+      git -C $repo fetch -q origin; git -C $repo checkout -q -B $b origin/dev
+      Set-Content (Join-Path $repo "$b.txt") $b; git -C $repo add "$b.txt"
+      if ($blockerBad -and $b -eq $blocker) { Set-Content (Join-Path $repo 'bad.txt') 'x'; git -C $repo add bad.txt }
+      git -C $repo commit -qm "topic $b"; git -C $repo push -q origin $b 2>$null
+      git -C $repo checkout -q dev
+    }
+    $env:FAKE_GATE_HOLD = Join-Path $tmp "hold-$blocker"; [IO.File]::WriteAllText($env:FAKE_GATE_HOLD, '')
+    $script:bgProcs = @()
+    $bp = Start-Land $blocker "s$blocker"
+    $parked = WaitGates "land gate $blocker" 300
+    $wp = Start-Land $waiter "s$waiter"
+    $queued = WaitJournal 'queued' "s$waiter" 300
+    $predicted = $false
+    # the first poll of a waiter runs its hooks; with the shadow off there is nothing to wait for beyond a few polls
+    $polls = if ($expectPredict) { 600 } else { 20 }
+    for ($i = 0; $i -lt $polls -and -not $predicted; $i++) { if (@(Ev 'land-predict' $waiter).Count) { $predicted = $true } else { Start-Sleep -Milliseconds 500 } }
+    Remove-Item -LiteralPath $env:FAKE_GATE_HOLD -ErrorAction SilentlyContinue; Remove-Item Env:FAKE_GATE_HOLD -ErrorAction SilentlyContinue
+    Stop-Land 600
+    git -C $repo fetch -q origin 2>$null
+    [pscustomobject]@{ parked = $parked; queued = $queued; predicted = $predicted; pred = @(Ev 'land-predict' $waiter); shadow = @(Ev 'land-predict-shadow' $waiter)
+      out = ("blk=" + (Get-Content -LiteralPath $bp.out -Raw -EA SilentlyContinue) + " || w=" + (Get-Content -LiteralPath $wp.out -Raw -EA SilentlyContinue)) }
+  }
+  Cfg ",`"landPredictGate`":{`"$repoName`":`"shadow`"}"
+  $r11 = Land11 'blocker11a' 'p11a' $true $false
+  $s11 = @($r11.shadow)
+  Check '11a a waiter at rank 1 predicts the tree it will be granted (shadow) behind its holder' ($r11.parked -and $r11.predicted -and @($r11.pred).Count -ge 1 -and "$($r11.pred[-1].kind)" -eq 'tree' -and "$($r11.pred[-1].holderBranch)" -eq 'blocker11a') (($r11.pred | ConvertTo-Json -Compress) + " || $($r11.out)")
+  Check '11a ... the holder landed -> a hit: the predicted tree is the tree the lock built and pushed' ($s11.Count -eq 1 -and $s11[0].hit -and "$($s11[0].predicted)" -eq "$($s11[0].actual)" -and "$($s11[0].actual)" -eq (git -C $repo rev-parse 'origin/dev^{tree}') -and (Remote 'p11a.txt') -eq 'p11a' -and (Remote 'blocker11a.txt') -eq 'blocker11a') (($s11 | ConvertTo-Json -Compress) + " || $($r11.out)")
+  $r11 = Land11 'blocker11b' 'p11b' $true $true
+  $s11 = @($r11.shadow)
+  Check '11b the holder failed its gate and did not land -> a miss that says why, and the waiter itself still lands' ($r11.predicted -and $s11.Count -eq 1 -and -not $s11[0].hit -and -not $s11[0].mainMoved -and "$($s11[0].reason)" -match 'did not land' -and (Remote 'p11b.txt') -eq 'p11b' -and "$(Remote 'blocker11b.txt')" -eq '') (($s11 | ConvertTo-Json -Compress) + " || $($r11.out)")
+  Cfg
+  $r11 = Land11 'blocker11c' 'p11c' $false $false
+  Check '11c landPredictGate off (the default) -> no prediction, no shadow line, and it lands as before' ($r11.queued -and -not $r11.predicted -and @($r11.pred).Count -eq 0 -and @($r11.shadow).Count -eq 0 -and (Remote 'p11c.txt') -eq 'p11c') ($r11.out)
   Cfg
   }
   if (InPart 'c') {
