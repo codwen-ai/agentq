@@ -26,6 +26,17 @@ $prevState = $env:CODAI_STOP_STATE_DIR
 $stateDir = Join-Path ([IO.Path]::GetTempPath()) "hookstop-$PID"
 New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
 $env:CODAI_STOP_STATE_DIR = $stateDir
+# The coord tree too: the hook writes its Stop row to <AGENTQ_HOME>\hooks\stage-*.jsonl and the fleet gate reads the
+# fleet-stop latch there, so without this the suite wrote its rows into the machine's record and a real STOP FLEET in
+# force would have turned case 2 red.
+$prevHome = $env:AGENTQ_HOME
+$env:AGENTQ_HOME = Join-Path $stateDir 'coord'
+function Read-StageRow([string]$Session) {
+    $d = Join-Path $env:AGENTQ_HOME 'hooks'
+    if (-not (Test-Path -LiteralPath $d)) { return $null }
+    @(Get-ChildItem -LiteralPath $d -Filter 'stage-*.jsonl' | ForEach-Object { Get-Content -LiteralPath $_.FullName } |
+        ForEach-Object { try { $_ | ConvertFrom-Json } catch { } } | Where-Object { $_.session -eq $Session }) | Select-Object -Last 1
+}
 
 function Add-Pass([string]$Name) { $script:Pass++; if (-not $Quiet) { Write-Host "  PASS  $Name" -ForegroundColor DarkGreen } }
 function Add-Fail([string]$Name, [string]$Why) { $script:Fail++; Write-Host "  FAIL  $Name ($Why)" -ForegroundColor Red }
@@ -46,10 +57,22 @@ if ($out.Count -eq 1) {
 }
 if ($okOne) { Add-Pass 'blocking ending emits exactly one JSON object with decision=block' }
 else { Add-Fail 'blocking ending emits exactly one JSON object with decision=block' "got $($out.Count) line(s): $out" }
+# The Stop row times each child that ran and names the one that answered (2027-01-01): the total alone could not say
+# which of the five cost what.
+$row = Read-StageRow $sid
+$ran = if ($row -and $row.parts) { @($row.parts.PSObject.Properties.Name) } else { @() }
+if ($row -and $row.kind -eq 'stop' -and $row.blockedBy -eq 'no-permission-stop' -and $ran -contains 'no-permission-stop' -and $ran -notcontains 'nudge-parallel' -and "$($row.parts.'no-permission-stop')" -match '^\d+$') { Add-Pass 'a blocked Stop row times the children that ran and names the blocker' }
+else { Add-Fail 'a blocked Stop row times the children that ran and names the blocker' "row: $($row | ConvertTo-Json -Compress -Depth 4)" }
 
 # 2. A clean ending: NO output at all.
-$out = @(Invoke-Stop @{ hook_event_name = 'Stop'; session_id = "hookstop-clean-$([guid]::NewGuid())"; assistant_response = 'Am reparat importurile si am rulat testele. Toate cele 14 teste trec.' })
+$cleanSid = "hookstop-clean-$([guid]::NewGuid())"
+$out = @(Invoke-Stop @{ hook_event_name = 'Stop'; session_id = $cleanSid; assistant_response = 'Am reparat importurile si am rulat testele. Toate cele 14 teste trec.' })
 if ($out.Count -eq 0) { Add-Pass 'clean ending emits nothing' } else { Add-Fail 'clean ending emits nothing' "got: $out" }
+$row = Read-StageRow $cleanSid
+$ran = if ($row -and $row.parts) { @($row.parts.PSObject.Properties.Name) } else { @() }
+$want = @('no-permission-stop', 'fleet-stop-gate', 'copilot-signal', 'capture-handoff', 'nudge-parallel' | Where-Object { Test-Path -LiteralPath (Join-Path $HookRoot "$_.ps1") })
+if ($row -and -not $row.blockedBy -and $want.Count -and -not @($want | Where-Object { $ran -notcontains $_ }).Count) { Add-Pass 'a clean Stop row times every child present, and names no blocker' }
+else { Add-Fail 'a clean Stop row times every child present, and names no blocker' "want $($want -join ',') row: $($row | ConvertTo-Json -Compress -Depth 4)" }
 
 # 3. A subagent stop is never blocked.
 $out = @(Invoke-Stop @{ hook_event_name = 'SubagentStop'; session_id = "hookstop-sub-$([guid]::NewGuid())"; assistant_response = $blocking })
@@ -98,5 +121,6 @@ else { Add-Fail 'codai-hooks.json exists' "missing $cfg" }
 
 Remove-Item $stateDir -Recurse -Force -ErrorAction SilentlyContinue
 if ($prevState) { $env:CODAI_STOP_STATE_DIR = $prevState } else { Remove-Item Env:CODAI_STOP_STATE_DIR -ErrorAction SilentlyContinue }
+if ($prevHome) { $env:AGENTQ_HOME = $prevHome } else { Remove-Item Env:AGENTQ_HOME -ErrorAction SilentlyContinue }
 Write-Host "PASS $script:Pass   FAIL $script:Fail" -ForegroundColor $(if ($script:Fail) { 'Red' } else { 'Green' })
 exit $(if ($script:Fail) { 1 } else { 0 })
