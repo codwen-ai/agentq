@@ -57,6 +57,11 @@ if (Test-Path -LiteralPath $ctLib) { Set-StrictMode -Off }
 
 try { $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json } catch { Flush-Stderr; exit 0 }
 $tool = "$($payload.tool_name)$($payload.toolName)$($payload.tool)$($payload.name)"
+# The caller's session for journal lines and signals. VS Code sends session_id; the Copilot CLI and app runtime send
+# sessionId. Reading session_id alone left every CLI/app shared-write line with an empty session (A18 live probe,
+# 2027-01-01), so the agent that tried to write into a shared clone could not be named.
+$script:GuardSid = ''
+foreach ($k in 'session_id', 'sessionId') { if (-not $script:GuardSid -and $payload.PSObject.Properties.Name -contains $k -and $payload.$k) { $script:GuardSid = "$($payload.$k)" } }
 # Single source of truth for "this block is HARD" (no agent override). Deny-Exit and the blocked-
 # rules loop both read it; keeping one copy means a mutation to the list cannot desync the two.
 $script:HardBlockPat = '(?i)Force-push rewrites|git reset --hard destroys|git clean -f deletes|worktree remove --force\S* follows|is a LEASED worktree slot|Recursive (force )?delete|deploy/release from a DIRTY tree|Destructive SQL|DELETE with no WHERE|Object storage delete|Deleting a live codai1 production GPU node|a slot belongs to its lease holder'
@@ -177,7 +182,7 @@ function Get-GuardTemp {
   return $t
 }
 function Signal-Blocked([string]$Why) {
-  $sid = "$($payload.session_id)"
+  $sid = $script:GuardSid
   $envFile = 'E:\gh\vmui\.private\credentials.env'
   if (-not (Test-Path $envFile)) { return }
   $tmp = Join-Path (Get-GuardTemp) ("copilot-signal-{0}.json" -f [guid]::NewGuid())
@@ -321,7 +326,7 @@ if ($tool -match '(?i)ask(questions|user|_user)') {
     if ($askBad.Count) {
       # One reminder per session per 10 minutes (the shared-clone advisories are event-driven; this one
       # would otherwise repeat on every round the agent opens).
-      $askSid = "$($payload.session_id)"; if (-not $askSid) { $askSid = 'nosession' }
+      $askSid = $script:GuardSid; if (-not $askSid) { $askSid = 'nosession' }
       $askStamp = Join-Path (Get-GuardTemp) ("askwarn-" + ($askSid -replace '[^A-Za-z0-9._-]', '_') + '.stamp')
       $askQuiet = $false
       try {
@@ -998,7 +1003,7 @@ if ($isEditTool) {
         if ($scMode -ne 'off') {
           try {
             $jHome = if ($env:AGENTQ_HOME) { $env:AGENTQ_HOME } else { Join-Path $HOME '.codai\coord' }
-            $jl = @{ ts = [DateTime]::UtcNow.ToString('o'); event = 'shared-write'; repo = $scRepo; paths = @($rel.Replace('\', '/')); tool = $tool; mode = $scMode; override = $scOverride; overrideScope = $scOv.scope; session = "$($payload.session_id)" } | ConvertTo-Json -Compress
+            $jl = @{ ts = [DateTime]::UtcNow.ToString('o'); event = 'shared-write'; repo = $scRepo; paths = @($rel.Replace('\', '/')); tool = $tool; mode = $scMode; override = $scOverride; overrideScope = $scOv.scope; session = $script:GuardSid } | ConvertTo-Json -Compress
             $jm = [Threading.Mutex]::new($false, "Global\agentq-journal$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })")
             try { [void]$jm.WaitOne(2000); [IO.File]::AppendAllText((Join-Path $jHome 'journal.jsonl'), $jl + "`n", [Text.UTF8Encoding]::new($false)) } finally { try { $jm.ReleaseMutex() } catch {}; $jm.Dispose() }
           } catch { }
@@ -1632,7 +1637,7 @@ foreach ($pat in $blocked.Keys) {
       if ($covered) {
         try {
           $jt = Join-Path $script:CoordG 'command-ticket-uses.jsonl'
-          [IO.File]::AppendAllText($jt, (@{ ts = (Get-Date).ToString('o'); tool = $tool; why = $msg; cmd = $cmd; session = "$($payload.session_id)" } | ConvertTo-Json -Compress) + "`n")
+          [IO.File]::AppendAllText($jt, (@{ ts = (Get-Date).ToString('o'); tool = $tool; why = $msg; cmd = $cmd; session = $script:GuardSid } | ConvertTo-Json -Compress) + "`n")
         } catch { }
         $script:RealStderr.Write("ALLOWED by owner command-ticket: $msg" + [Environment]::NewLine)
         continue
