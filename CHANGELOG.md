@@ -70,6 +70,16 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - Suite `test-agentq-doctor.ps1` case 19 pins both directions (local rows + a live lane -> one warn
     naming repo and lane; the same rows with no live lane -> silence) and the Windows-path exclusion.
 
+- **`cloud-queue-report.ps1` gains a placement section: daily evidence of work that ran LOCAL while a
+  lane was live (2027-01-01).**
+  - Reads the journal's `placement` rows (bounded 12 MB tail) and, per repo, counts cloud-eligible LOCAL
+    runs in `-PlacementWindowHours` (default 24 h) with the reason split; reports (text + `-Json`) repos
+    at/over `-PlacementWarnMin` (default 3) whose member lane is live right now (< 240 s heartbeat, one
+    listing call), and exits 1 for that too - so the scheduled run is one signal for both "an entry
+    nobody claimed" and "work that should have used a lane". The Windows-only/Windows-path rows are
+    excluded (they stay local by construction). The classifiers are pure and driven by
+    `ps/tests/test-cloud-queue-report.ps1`; `-Json` now returns `{ queue, placement }` (was a bare array).
+
 - **The land lock does not run a gate when main moved after the pre-gate: the land re-verifies outside it (2027-01-01).**
   - ADR 0038 D1, stage 1, as the owner chose it ("main always green; re-verify outside the lock, keeping the place at
     the head"). Over 48 h, 40 of the 88 in-lock land gates (codai 38, agentq 2) ran only because `origin/<onto>` moved
