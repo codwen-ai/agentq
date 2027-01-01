@@ -34,11 +34,64 @@ if ($block) {
   Check 'A2 the in-lock gate goes first and the others keep their order' (($ord -join ',') -eq 'g1,p1,p2,p3') ($ord -join ',')
   $ord2 = @(Sort-InLockFirst @(@{ id = 'p1' }, @{ id = 'p2' }) | ForEach-Object { $_.id })
   Check 'A3 with no in-lock gate the order is untouched' (($ord2 -join ',') -eq 'p1,p2') ($ord2 -join ',')
+  # A3b (2027-01-01): nothing in, nothing out. When fair share filters out EVERY waiter, Sort-BySession
+  # emits nothing, the helper received $null and answered an array holding one null, and Test-Admissible
+  # died on `$waiting | ForEach-Object id` ("Cannot operate on a null input object") instead of waiting.
+  # The rank expression below is the engine's own line, run the way the engine runs it: under
+  # Set-StrictMode. Without strict mode `ForEach-Object id` passes a null input through silently,
+  # so a check outside it could never fail (met 2027-01-01: the first mutation control did not throw).
+  $sbs = [regex]::Match($src, '(?s)function Sort-BySession\(.*?\r?\n\}').Value
+  Check 'A3a the round-robin helper is in agentq.ps1' ($sbs -match 'function Sort-BySession')
+  if ($sbs) {
+    Invoke-Expression $sbs
+    $empty = @(Sort-InLockFirst (Sort-BySession @() @('AAA', 'BBB')))
+    $rank = $null; $threw = ''
+    try { $rank = & { Set-StrictMode -Version Latest; [array]::IndexOf(@($empty | ForEach-Object id), 'x') } } catch { $threw = "$($_.Exception.Message)" }
+    Check 'A3b an empty waiting list stays empty and ranks -1 instead of throwing' ($empty.Count -eq 0 -and -not $threw -and $rank -eq -1) "count=$($empty.Count) rank=$rank threw=$threw"
+    # Mutation control: the helper WITHOUT its null filter is exactly the crash, so A3b is load-bearing.
+    $mut = $block -replace '(?m)^[ \t]*\$waiting = @\(\$waiting \| Where-Object \{ \$null -ne \$_ \}\)\r?\n', ''
+    if ($mut -cne $block) {
+      Invoke-Expression ($mut -replace 'function Sort-InLockFirst\(', 'function Sort-InLockFirstMutant(')
+      $m = @(Sort-InLockFirstMutant (Sort-BySession @() @('AAA', 'BBB')))
+      $mThrew = $false
+      try { [void](& { Set-StrictMode -Version Latest; [array]::IndexOf(@($m | ForEach-Object id), 'x') }) } catch { $mThrew = $true }
+      Check 'A3c mutation: without the null filter the list holds one null and the rank line throws' ($m.Count -eq 1 -and $null -eq $m[0] -and $mThrew) "count=$($m.Count) threw=$mThrew"
+    }
+    else { Check 'A3c mutation applied' $false 'the null-filter line was not found in Sort-InLockFirst (renamed?)' }
+  }
 }
 $ta = [regex]::Match($src, '(?s)function Test-Admissible\(.*?\r?\n\}').Value
 Check 'A4 admission pins in-lock gates after the priority sort AND after the fair-share round robin' (([regex]::Matches($ta, 'Sort-InLockFirst')).Count -ge 2) "uses=$(([regex]::Matches($ta, 'Sort-InLockFirst')).Count)"
 Check 'A5 an in-lock gate is exempt from the per-session share (refusal and filter)' ($ta.Contains('(-not $tInLock)') -and $ta.Contains('"$(P $_ ''gateFor'' '''')" -or')) ''
 Check 'A6 status ranks the queue the same way' ($src -match '\$wq = @\(Sort-InLockFirst')
+# A7 (2027-01-01): the REAL Test-Admissible on the queue that ended `agentq run` with exit 1 before its command
+# started: cap 2, both slots held by two sessions, and every waiter belongs to a session already at its share, so
+# fair share ranks nobody. Only the collaborators are stubbed; strict mode is on, as in the engine.
+if ($ta -and $block -and $sbs) {
+  & {
+    Invoke-Expression $ta
+    function Get-Live($res) { @($script:A7Live) }
+    function Get-Capacity($res) { 2 }
+    function Get-VerifyPool($t, $live, $cap) { $null }
+    function Test-Held($t, $live, $cap) { [bool](P $t 'held' $false) }
+    function Get-EffPrio($t) { 0 }
+    function Get-FairShare { @{ enabled = $true; maxPerSession = 0 } }
+    function Write-Journal($e) { }
+    $script:FsNoted = $null; $script:PreemptNote = ''
+    $mk = { param($id, $sess, $seq, $held) [pscustomobject]@{ id = $id; resource = 'verify:fx'; session = $sess; seq = $seq; v = 3; held = $held; ready = $true } }
+    $admit = { param($t) $r = $null; $threw = ''; try { $r = & { Set-StrictMode -Version 3; Test-Admissible $t $null } } catch { $threw = "$($_.Exception.Message)" }; @{ r = $r; threw = $threw } }
+    $script:A7Live = @((& $mk 'h-a' 'AAA' 1 $true), (& $mk 'h-b' 'BBB' 2 $true), (& $mk 'w-a1' 'AAA' 3 $false), (& $mk 'w-a2' 'AAA' 4 $false))
+    $a = & $admit $script:A7Live[3]
+    Check 'A7a every waiter at its share: the ticket is told to wait (queue, rank -1, fair share), nothing throws' (-not $a.threw -and $a.r -and $a.r.ok -eq $false -and $a.r.why -eq 'queue' -and $a.r.rank -eq -1 -and $a.r.fairShare -eq $true) "threw=$($a.threw) ok=$(if ($a.r) { $a.r.ok }) why=$(if ($a.r) { $a.r.why }) rank=$(if ($a.r) { $a.r.rank })"
+    # The healthy queue is untouched: one free slot, the other session's waiter takes it, mine is refused by share.
+    $script:A7Live = @((& $mk 'h-a' 'AAA' 1 $true), (& $mk 'w-b1' 'BBB' 2 $false), (& $mk 'w-a1' 'AAA' 3 $false))
+    $b = & $admit $script:A7Live[1]
+    Check 'A7b a healthy queue: the other session''s waiter is admitted at rank 0' (-not $b.threw -and $b.r -and $b.r.ok -eq $true -and $b.r.rank -eq 0) "threw=$($b.threw) ok=$(if ($b.r) { $b.r.ok }) rank=$(if ($b.r) { $b.r.rank })"
+    $c = & $admit $script:A7Live[2]
+    Check 'A7c a healthy queue: the waiter of the session at its share waits (queue, fair share)' (-not $c.threw -and $c.r -and $c.r.ok -eq $false -and $c.r.why -eq 'queue' -and $c.r.fairShare -eq $true) "threw=$($c.threw) ok=$(if ($c.r) { $c.r.ok }) why=$(if ($c.r) { $c.r.why })"
+  }
+}
+else { Check 'A7 the admission function and both sort helpers were extracted' $false 'Test-Admissible, Sort-InLockFirst or Sort-BySession not found in agentq.ps1' }
 
 # ---------------------------------------------------------------- part B: real tickets, journal order
 $cfg = Join-Path $tmp 'cfg.json'
