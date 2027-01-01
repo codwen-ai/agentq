@@ -4,6 +4,19 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ## [Unreleased] - ps scheduler v3 (ADR 0002)
 
+### Changed
+
+- **The fleet-stop notice reaches a prompt once: `fleet-stop-notice.ps1` is no longer registered (2027-01-01, the
+  owner approved).**
+  - `user-prompt-resume.ps1` runs the same `Get-FleetStop` -> `Format-FleetStopNotice` -> ack clear on every prompt.
+    With both registered under `userPromptSubmitted`, a stop in force reached the chat twice, and every prompt paid
+    a second powershell.exe (~0.8 s p50 under 5.1) while none was.
+  - The reference `codai-hooks.json` and the live registration now list the resume hook only.
+  - `hook stop` case 5 asserts it, and the script stays installed for a client that registers only it.
+  - The live `session-start.ps1` (not written by the installer) now calls `resident\resident-ensure.ps1` instead of
+    its inline launcher. That launcher started one pre server with `Start-Process` when no pipe existed at all, and
+    never a post server.
+
 ### Fixed
 
 - **`verify-resident.ps1` no longer leaves the fleet without hook servers, or kills agent shells (2027-01-01).**

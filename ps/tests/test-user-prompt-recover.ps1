@@ -351,7 +351,7 @@ try {
   Ok ($ctxI -and -not [regex]::IsMatch("$($rI.Out)", $loneEscRx)) 'no lone surrogate reaches the model (the API rejects one)' (Get-Clip $rI.Out)
 
   # ================= J: an armed fleet stop turns "continue" into "do not resume" ========================
-  # (the owner's latch; fleet-stop-notice.ps1 tells the same chat to stop on the same prompt)
+  # (the owner's latch; the resume hook's fleet notice tells the same chat to stop on the same prompt)
   $latch = Join-Path $aqHome 'fleet-stop.json'
   $null = New-Item -ItemType Directory -Force -Path $aqHome
   [IO.File]::WriteAllText($latch, '{"armed":true,"at":"2026-12-31T04:00:00Z","reason":"test"}', $utf8)
