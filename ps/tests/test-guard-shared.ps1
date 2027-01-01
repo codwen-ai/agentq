@@ -32,8 +32,10 @@ if ($scPersisted) {
 }
 $fail = 0
 function Ok([bool]$c, [string]$m) { if ($c) { "PASS $m" } else { "FAIL $m"; $script:fail++ } }
-function Call([string]$tool, $ti, [string]$Exe = 'pwsh') {
-  $j = @{ hook_event_name = 'PreToolUse'; tool_name = $tool; tool_input = $ti } | ConvertTo-Json -Compress -Depth 5
+function Call([string]$tool, $ti, [string]$Exe = 'pwsh', [string]$Sid = '') {
+  $p = @{ hook_event_name = 'PreToolUse'; tool_name = $tool; tool_input = $ti }
+  if ($Sid) { $p.session_id = $Sid }
+  $j = $p | ConvertTo-Json -Compress -Depth 5
   $out = $j | & $Exe -NoProfile -ExecutionPolicy Bypass -File $Guard 2>$null
   [pscustomobject]@{ code = $LASTEXITCODE; out = ($out -join "`n") }
 }
@@ -84,6 +86,8 @@ $r = Call 'replace_string_in_file' @{ filePath = "$root\repo\docs\x.md"; oldStri
 # 2027-01-01 (owner): a doc is no longer exempt here. Agents left two untracked docs in E:\gh\codai that only
 # ever reached publish/* topics; the exemption is how they got there. Denied and journaled like source.
 Ok ($r.out -match '"permissionDecision":"deny"' -and $r.out -match 'docs\\\\x\.md' -and (Lines)[-1].mode -eq 'refuse' -and "$((Lines)[-1].paths)" -eq 'docs/x.md') 'refuse: a doc is denied and journaled like source'
+$r = Call 'create_file' @{ filePath = "$root\repo\docs\s.md"; content = 'x' } 'pwsh' 'vs-test'
+Ok ($r.out -match '"permissionDecision":"deny"' -and (Lines)[-1].session -eq 'vs-test') 'refuse: a VS Code shared-write line names its session (session_id)'
 $r = Call 'create_file' @{ filePath = "$root\repo\README.md"; content = 'x' }
 Ok ($r.out -match '"permissionDecision":"deny"') 'refuse: root markdown denied'
 $r = Call 'create_file' @{ filePath = "$root\repo\.copilot-tmp\note.md"; content = 'x' }
@@ -104,6 +108,9 @@ $r = Call 'multi_replace_string_in_file' @{ explanation = 'x'; replacements = @(
 Ok ($r.code -eq 0 -and $r.out -notmatch 'SHARED clone') 'refuse: multi_replace inside a slot stays writable'
 $r = CallCli 'create' @{ path = "$root\repo\docs\c.md"; file_text = 'x' }
 Ok ($r.code -eq 2 -and $r.out -match 'docs\\c\.md' -and $r.out -match 'sharedCloneMode=refuse') 'refuse: a CLI create of a doc is denied (exit 2)'
+# The CLI and app runtime name their session sessionId. The line used to read session_id alone, so every CLI/app
+# shared-write line carried an empty session and the offending agent could not be named (A18 live probe).
+Ok ((Lines)[-1].session -eq 'cli-test') 'refuse: a CLI/app shared-write line names its session (sessionId)'
 $r = CallCli 'create' @{ path = "$root\repo\src\c.ts"; file_text = 'x' }
 Ok ($r.code -eq 2 -and $r.out -match 'src\\c\.ts') 'refuse: a CLI create of source is denied (exit 2)'
 $r = CallCli 'create' @{ path = "$root\.wt\repo\task-1\docs\c.md"; file_text = 'x' }
