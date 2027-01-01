@@ -359,6 +359,7 @@ $suites = [ordered]@{
   'doctor'          = @('-File', (Join-Path $PSScriptRoot 'test-agentq-doctor.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'agentq-sync'    = @('-File', (Join-Path $PSScriptRoot 'test-agentq-sync.ps1'), '-Bin', $bin)
   'hook pre'        = @('-File', (Join-Path $PSScriptRoot 'test-hook-pre.ps1'), '-Hooks', $hooks)
+  'app guard install' = @('-File', (Join-Path $PSScriptRoot 'test-install-app-guard.ps1'), '-Script', (Join-Path $bin 'install-app-guard.ps1'))
     # 2026-11-28: every ps/hooks/*.ps1 (top level) must be REACHED - named in the dispatcher
     # (hook-pre.ps1), the harness registration (codai-hooks.json, when present) or the install map
     # (install.ps1). A hook file added to ps/hooks/ and wired nowhere (the reported nudge-parallel.ps1)

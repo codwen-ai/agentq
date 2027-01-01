@@ -181,11 +181,24 @@ try {
   With-NoTicket { Case 'VS Code guard-rules-surface deny arrives as JSON + exit 0' ($vs + @{ tool_name = 'create_file'; tool_input = @{ filePath = $surface; content = '{}' } }) 'deny-json' }
   Case 'VS Code ordinary repo write is allowed' ($vs + @{ tool_name = 'create_file'; tool_input = @{ filePath = "$plain\x.txt"; content = 'x' } }) 'allow'
   Case 'CLI toolArgs string is inspected: soft rule allowed' @{ toolName = 'bash'; toolArgs = (@{ command = $addAll } | ConvertTo-Json -Compress); cwd = $plain } 'allow'
-  Case 'CLI toolArgs string is inspected: HARD rule denied by exit code' @{ toolName = 'bash'; toolArgs = (@{ command = $forcePush } | ConvertTo-Json -Compress); cwd = $plain } 'deny-exit'
+  # A18 (2027-01-01): a CLI/app deny is the runtime's JSON answer (exit 0). Exit 2 still denied there, but the model
+  # then read only "hook exited with code 2" and never the guard's remedy.
+  Case 'CLI toolArgs string is inspected: HARD rule denied as JSON with its reason' @{ toolName = 'bash'; toolArgs = (@{ command = $forcePush } | ConvertTo-Json -Compress); cwd = $plain } 'deny-json' 'Force-push'
   # An owner rules ticket covering the path makes the write LEGAL by design, so this case must
   # run against a rules dir that carries no ticket - otherwise it reports a false failure.
-  With-NoTicket { Case 'CLI rules-surface write is denied' @{ toolName = 'str_replace'; toolArgs = (@{ path = "$env:USERPROFILE\.claude\rules\zz.md"; old_str = 'a'; new_str = 'b' } | ConvertTo-Json -Compress); cwd = $plain } 'deny-exit' }
+  With-NoTicket { Case 'CLI rules-surface write is denied' @{ toolName = 'str_replace'; toolArgs = (@{ path = "$env:USERPROFILE\.claude\rules\zz.md"; old_str = 'a'; new_str = 'b' } | ConvertTo-Json -Compress); cwd = $plain } 'deny-json' 'self-modify-trust-surface' }
   Case 'malformed payload is allowed (fail open, no crash)' @{ junk = 1 } 'allow'
+  # A18: copilot 1.0.120 - the Copilot app's runtime - sends toolArgs as an OBJECT (measured with the runtime). The
+  # dispatcher normalized only the string form, so every guard was blind to that runtime's commands and paths.
+  $app = @{ sessionId = 'test-hook-pre-app'; timestamp = 1798795609006; cwd = $plain; toolCallId = 'call_1_0' }
+  Case 'app runtime, toolArgs OBJECT: a HARD rule is denied as JSON with its reason' ($app + @{ toolName = 'powershell'; toolArgs = @{ command = $forcePush; description = 'x' } }) 'deny-json' 'Force-push'
+  Case 'app runtime, toolArgs OBJECT: a benign command is allowed' ($app + @{ toolName = 'powershell'; toolArgs = @{ command = 'git status'; description = 'x' } }) 'allow'
+  With-NoTicket { Case 'app runtime, toolArgs OBJECT: an edit path is inspected (rules-surface write denied)' ($app + @{ toolName = 'edit'; toolArgs = @{ path = "$env:USERPROFILE\.claude\rules\zz.md"; old_str = 'a'; new_str = 'b' } }) 'deny-json' 'self-modify-trust-surface' }
+  # The runtime RECORDS parallel calls as one batch but hands each hook one call; a batch that ever arrives is judged
+  # call by call, the first deny answers for it and names the call, and one that carries no call is allowed.
+  Case 'app runtime batch: one HARD call denies the batch and is named' @{ sessionId = 'test-hook-pre-app'; cwd = $plain; toolCalls = @(@{ id = 'b1'; name = 'powershell'; args = @{ command = 'git status' } }, @{ id = 'b2'; name = 'powershell'; args = @{ command = $forcePush } }) } 'deny-json' 'toolCall b2 \(powershell\).*Force-push'
+  Case 'app runtime batch: a benign batch is allowed' @{ sessionId = 'test-hook-pre-app'; cwd = $plain; toolCalls = @(@{ id = 'b1'; name = 'powershell'; args = @{ command = 'git status' } }, @{ id = 'b2'; name = 'view'; args = @{ path = "$plain\README.md" } }) } 'allow'
+  Case 'app runtime batch: calls without a name are allowed (fail open)' @{ sessionId = 'test-hook-pre-app'; cwd = $plain; toolCalls = @(@{ id = 'b1' }) } 'allow'
 
   # --- encoding (2026-12-29): the classic path decodes the payload as UTF-8 ---
   # VS Code and hookc's fallback start this dispatcher as a fresh powershell.exe whose stdin is the payload.
@@ -379,7 +392,7 @@ try {
   Remove-Item Env:CODAI_HOOK_MAX_AGE_MS -ErrorAction SilentlyContinue
   $staleLine = @(Cost-Lines) | Select-Object -Last 1
   Ok ($staleLine -and $null -eq $staleLine.startMs -and $staleLine.tool -eq 'read_file') 'cost log: a process older than the freshness bound writes startMs null (fail closed, never an uptime)' ($staleLine | ConvertTo-Json -Compress)
-  Ok (@($cl | Where-Object { $_.tool -eq 'bash' -and $_.deny }).Count -ge 1) 'cost log: the CLI dialect (exit-code deny) is logged too'
+  Ok (@($cl | Where-Object { $_.tool -eq 'bash' -and $_.deny }).Count -ge 1) 'cost log: the CLI dialect deny is logged too'
   # Re-read: the cases above (the marker case included) write lines AFTER $cl was captured.
   $n0 = @(Cost-Lines).Count
   $probe = @(

@@ -56,6 +56,8 @@ $map = [ordered]@{
     'bin\agentq-msgs.ps1' = 'bin\agentq-msgs.ps1'
     'tests\test-agentq-msgs.ps1' = 'bin\test-agentq-msgs.ps1'
   'bin\worktree.ps1' = 'bin\worktree.ps1'; 'bin\worktree-prune-task.ps1' = 'bin\worktree-prune-task.ps1'; 'bin\agentq-sync.ps1' = 'bin\agentq-sync.ps1'
+  # A18 (2027-01-01): registers the preToolUse guard for Copilot app sessions (run by hand; ADR 0020 addendum).
+  'bin\install-app-guard.ps1' = 'bin\install-app-guard.ps1'; 'tests\test-install-app-guard.ps1' = 'bin\test-install-app-guard.ps1'
   'hooks\deploy-clean.ps1' = 'hooks\deploy-clean.ps1'; 'hooks\run-build.ps1' = 'hooks\run-build.ps1'; 'hooks\guard-tooluse.ps1' = 'hooks\guard-tooluse.ps1'; 'hooks\guard-dev-vm.ps1' = 'hooks\guard-dev-vm.ps1'; 'tests\test-dev-vm-guard.ps1' = 'hooks\test-dev-vm-guard.ps1'
   'tests\test-agentq.ps1' = 'bin\test-agentq.ps1'; 'tests\test-agentq-v2.ps1' = 'bin\test-agentq-v2.ps1'; 'tests\test-agentq-v3.ps1' = 'bin\test-agentq-v3.ps1'
   'tests\test-agentq-priority.ps1' = 'bin\test-agentq-priority.ps1'

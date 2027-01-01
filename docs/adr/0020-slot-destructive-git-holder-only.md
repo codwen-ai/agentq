@@ -32,7 +32,7 @@ slot-writing verbs refuse a non-holder, `Assert-SlotWriter`).
     session.
   - Covering app sessions is the owner's decision (item A18), with a prepared hook file, a scratch-home probe plan,
     a latency budget and a one-file rollback. Until then the fleet rule is agentq verbs only in slots (fleet note
-    2026-12-25 13:41Z).
+    2026-12-25 13:41Z). A18 was decided YES on 2027-01-01; see the addendum of that date.
 
 ## Decision
 
@@ -176,7 +176,7 @@ Decision (coordinator ba444d3f; the coordinator's recommendation to the owner fo
   - a classic guard that crashed (powershell `-File` exits 1);
   - a script that crashed in the resident host, which now reports exit 1 instead of the deny code 2.
 - A reply without a decision never reaches stdout: the app runtime parses a hook's stdout as its JSON answer, and
-  stray text there would itself be an error.
+  stray text there would itself be an error. (2027-01-01, probe P9: copilot 1.0.120 ignores stray stdout text.)
 - Why: the Copilot app runtime denies the call on a preToolUse hook's ERROR exit (copilot 1.0.57, "preToolUse hook
   errors now deny the tool call instead of silently allowing execution"). The resident's old crash code 2 is a
   DENY there (1.0.70). Registered for app sessions, one broken install would stop every app session at once,
@@ -186,3 +186,87 @@ Decision (coordinator ba444d3f; the coordinator's recommendation to the owner fo
 - Tests: suite `hookc infra` builds hookc4.c with gcc and drives it with no server, classic guards (missing,
   crashing, denying, allowing) and a real resident host running a crashing script. On the previous client, 12 of
   16 checks fail; the deliberate deny and the allow pass before and after.
+
+## Addendum (2027-01-01): A18 - the guard covers Copilot app sessions
+
+Decision (owner, 2027-01-01): YES. Register the guard for app sessions, probe it first in a scratch `COPILOT_HOME`,
+and keep it fail-open.
+
+How the runtime runs a preToolUse hook. VERIFIED with copilot 1.0.120-1, the app's own binary
+(`CopilotCodeTabRuntime\0.1.828.0\copilot.exe`). It ran offline against a local provider that scripts the tool
+calls, with a scratch `COPILOT_HOME`, so no live profile was touched.
+
+- One hook invocation per tool call, parallel calls included. The stdin is
+  `{sessionId, timestamp, cwd, toolCallId, toolName, toolArgs}`, with no `hook_event_name`, and `toolArgs` is an
+  OBJECT.
+- The batched `{sessionId, cwd, toolCalls:[{id, name, args}]}` is only the runtime's own `hook.start` record: one per
+  batch, in the session's `events.jsonl`.
+
+| probe  | hook answer                                    | result                                           |
+| ------ | ---------------------------------------------- | ------------------------------------------------ |
+| P2     | JSON `permissionDecision: deny`, exit 0        | denied; the reason reaches the model             |
+| P1     | exit 2                                         | denied; the model sees "hook exited with code 2" |
+| P3, P4 | exit 3; a missing exe (`powershell` or `exec`) | denied ("hook errored"): fail-closed             |
+| P5     | slower than `timeoutSec`                       | allowed after the timeout                        |
+| P8, P9 | exit 0 with VS Code JSON or plain text         | allowed: stray stdout is ignored, not an error   |
+| PX     | the `exec`/`args` form                         | works, and no shell is started                   |
+| P7     | hook file renamed away mid-session             | still called: hooks load at session start only   |
+
+What the probes found. `hook-pre.ps1` turned only a STRING `toolArgs` into `toolInput`. Every guard was therefore
+blind to this runtime. Through the dispatcher, an app-shaped `create` of a doc in the shared clone and a raw
+`git commit` there were ALLOWED. With a string `toolArgs` they were denied. The standalone CLI on this machine is
+1.0.120-1 too.
+
+What changed:
+
+- `hook-pre.ps1` turns an object `toolArgs` into `toolInput` as well.
+- A CLI/app deny is now the runtime's JSON answer with exit 0, so the guard's remedy reaches the agent.
+  - The AXIOM gate's CLI deny follows the same path.
+  - Its other non-zero exits no longer propagate, because the runtime would turn them into a deny.
+- Should a batch ever reach the hook, each call is judged on its own.
+  - The first deny names the call.
+  - A batch that does not parse is allowed.
+- The app runtime's read tools (`view`, `grep`, `glob`, ...) skip the AXIOM round trip, like VS Code's reads (F1).
+- `ps/bin/install-app-guard.ps1` writes `<COPILOT_HOME>\hooks\codai-guard.json`. That file registers preToolUse only,
+  with `exec` `cmd.exe /d /s /v:on /c "<hookc.exe> & if !errorlevel! equ 2 (exit /b 2) else (exit /b 0)"` and
+  `timeoutSec` 20.
+  - The wrapper is the fail-open layer: a deliberate exit 2 stays a deny, and any other exit becomes 0.
+  - "Any other exit" covers a crashed client and a missing or half-installed `hookc.exe`.
+  - Measured through the runtime: a JSON deny and exit 2 still deny, while exit 3 and a missing client are allowed.
+
+Prerequisites, all honoured:
+
+- D4: the chat hint is written for VS Code payloads only, and app payloads carry no `hook_event_name`.
+- Infrastructure errors fail open: hookc's (2026-12-25), plus the wrapper.
+- D2 identity: the payload's `sessionId` is the app session id, which agentq records as the lease's `session`.
+
+P6 ran the real runtime through the wrapper and the installed `hookc.exe` into a probe resident on a private pipe.
+That resident hosted this `hook-pre.ps1` against a scratch fixture: a `refuse` shared clone, a slot leased by another
+session, and its own coord and config.
+
+| call (parallel batches)                                  | result                                          |
+| -------------------------------------------------------- | ----------------------------------------------- |
+| `view`, `git status`, `grep`, `glob` in the shared clone | allowed                                         |
+| `create` in the slot                                     | allowed (written)                               |
+| `create` of a doc, `edit` of README in the shared clone  | denied with the guard's reason; nothing written |
+| raw `git commit` in the shared clone                     | denied; no commit                               |
+| `git -C <slot> checkout` by a non-holder                 | denied (D2, `slot-git-refused`)                 |
+
+Latency: 20 single-call dispatches, `hook.start` to `hook.end`, with the CPU at 100 %.
+
+- p50 321-333 ms, p95 473-615 ms, max 720 ms. `hook-pre` itself: p50 27 ms.
+- The wrapper costs about 18 ms: a direct `exec` of hookc measured p50 315 ms.
+- The rest is the runtime starting the hook process, plus the resident round trip.
+- Budget: p50 250 ms, p95 1 s, p99 2 s. p50 is over it while the machine is saturated; p95 and the maximum are inside.
+
+What newly applies to app agents: every guard rule, hard blocks included.
+
+- The shared-clone edit rule (ADR 0004, docs included) and the raw-commit rule A.
+- D2 in slots.
+- Destructive git: force-push, `reset --hard`, `clean -f`, `worktree remove --force`.
+- Deploy from a dirty tree, destructive SQL, cloud deletes, and visible console spawns.
+- The freeze marks, the stale-script trap and the rules-surface guard.
+- In codai, the AXIOM gate in-process. Its profile is `warn`, and its four `hard` house rules duplicate the guard's.
+
+Rollback: `install-app-guard.ps1 -Remove`, or delete the file. New sessions start without the guard at once; a running
+session keeps it until it is restarted (P7).

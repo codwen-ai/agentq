@@ -63,6 +63,28 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - `gate input selection` suite, section (h): gateSuites-only, another key, map entry, map global list, all three
     tables as entries (narrows) and with another key (widens), a mutation that ignores other keys, and a drift check
     that every suite whose test reads `gateSuites` declares the pseudo-path.
+- **The guard covers Copilot app sessions (2027-01-01, owner item A18; ADR 0020 addendum).**
+  - copilot 1.0.120, the app's runtime and the standalone CLI's, sends `toolArgs` as an OBJECT. `hook-pre.ps1`
+    normalized only the string form, so every guard was blind to that runtime. Through the dispatcher an app-shaped
+    `create` in the shared clone and a raw `git commit` there were allowed. Both shapes are now normalized.
+  - A CLI/app deny is the runtime's JSON answer (`permissionDecision: deny`, exit 0). With exit 2 the model read
+    only "hook exited with code 2". The AXIOM gate's CLI deny follows the same path, and its other non-zero exits no
+    longer propagate (that runtime would deny them).
+  - A batched payload (`toolCalls[]`), should one ever reach the hook, is judged call by call. The runtime records
+    batches, but it hands each hook one call (measured).
+  - New `ps/bin/install-app-guard.ps1` (`-Check`, `-Remove`) writes `<COPILOT_HOME>\hooks\codai-guard.json`:
+    preToolUse through `cmd.exe` in front of `hookc.exe`. The wrapper keeps exit 2 a deny and turns any other exit
+    into 0, so a crashed or missing client never stops an app session. Measured through the runtime.
+  - The app runtime's read tools skip the AXIOM round trip, and its `powershell` commands log their agentq verb.
+  - Evidence: the app's copilot 1.0.120-1 was driven offline in a scratch `COPILOT_HOME` with scripted tool calls.
+    - Deny, timeout, missing-client and hot-reload semantics were probed.
+    - An end-to-end fixture passed: reads and slot writes were allowed; shared-clone writes, a raw commit and a
+      foreign slot checkout were denied, each with its reason.
+    - Latency: p50 ~320 ms and p95 ~470-615 ms per call with the CPU at 100 %; the wrapper costs ~18 ms of it.
+  - Suites:
+    - `hook pre`: object `toolArgs`, JSON denies and batches.
+    - New `app guard install`, 14 checks.
+
 - **The shared-clone edit rule denies docs, plans and markdown in a `refuse` repo (2027-01-01, owner; ADR 0004
   decision 8).**
   - `guard-tooluse.ps1` exempted `docs\`, `plan\`, `memories\` and `*.md|mdx|txt|csv` in every mode, silently:
