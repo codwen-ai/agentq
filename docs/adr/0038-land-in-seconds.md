@@ -133,6 +133,17 @@ Stages:
 - **Full train (W = live members + 1):** after D1, D3 and the shadow report. Batching (`landBatch`) becomes a train
   entry that carries several topics; bisect runs outside the lock.
 
+L2-P (2027-01-01, the first step of L2, built before it): the PREDICTION half alone, in shadow, at no gate cost. With
+`landPredictGate.<repo>` = `shadow` (on for codai and agentq; absent = off), a land waiting at rank 1 behind the one holder predicts the tree it will
+be granted - its topic merged onto (origin/<onto> + the holder's topic), `git merge-tree` plus one throw-away commit
+object, with the land's own merge drivers - in its poll hook, once per holder or tip change, and journals `land-predict`.
+At the grant the lock journals `land-predict-shadow`: predicted and actual tree, `hit`, `mainMoved`, `leadSec` (how long
+before the grant the prediction existed) and why a miss missed (the holder did not land, or main moved elsewhere). Nothing
+reads it back: no verdict, no gate, no change to the land. It answers the two L2 questions with the fleet's own traffic
+before a single predicted gate runs - how often the prediction is right (a miss is a gate L2 would waste) and whether
+the lead time would cover a gate (`leadSec` against the repo's pre-gate durations). Report, after >= 40 holds:
+`Get-Content ~\.codai\coord\journal.jsonl | ConvertFrom-Json | Where-Object event -eq 'land-predict-shadow' | Group-Object repo, hit`.
+
 ### D3. Constant-time pre-push for land pushes
 
 When agentq pushes `C` (`AGENTQ_LAND_PUSH=1`, `AGENTQ_LAND_GREEN_TREE` == the pushed tree) and the verdict file for

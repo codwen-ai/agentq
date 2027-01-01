@@ -54,6 +54,11 @@ $script:LandRevertBy = @{}
 $script:LandRevertUnattributed = @()
 # ADR 0038 D1 stage 1 (2027-01-01): how many times this land process left the lock to re-verify (Invoke-Land).
 $script:LandReverifyRound = 0
+# ADR 0038 D2 stage L2-P (2027-01-01): the last rank-1 prediction of this land (Invoke-LandPredictShadow), the holder|tip
+# it was made for, and whether a prediction error was journaled already.
+$script:LandPredict = $null
+$script:LandPredictKey = ''
+$script:LandPredictErrSaid = $false
 # B1 (2026-12-24): session -> @{ at; read } - the holder session's last working agentq call (Get-SessionBeatAt).
 $script:SessionBeatCache = @{}
 # P1 (2026-12-25): session -> @{ exists; at; read } from the Copilot app's own session store (Get-SessionStateAt),
@@ -6014,6 +6019,83 @@ function Test-LandReverifyOutside([object[]]$set, [object[]]$picked, [bool]$ledg
   $v.ok = $true
   $v
 }
+# ADR 0038 D2, stage L2-P (2027-01-01): the PREDICTION half of the land train, in shadow. While a land waits at rank 1
+# behind the one holder, it predicts the tree it will be granted - its own topic merged onto (origin/<onto> + the
+# holder's topic), built with `git merge-tree` and one throw-away commit object: no worktree, no gate, nothing used. At
+# the grant Invoke-LandSet journals `land-predict-shadow` (predicted vs actual tree). Over >= 40 holds that is the hit
+# rate a predicted pre-gate would have, and every miss a gate it would have wasted - the numbers the ADR asks for before
+# any predicted gate runs (L2 proper, then D2). landPredictGate.<repo> = 'shadow' turns it on (default off;
+# AGENTQ_LAND_PREDICT=off|shadow overrides). Fail-open: an error is journaled once and the land goes on untouched, and a
+# waiter pays one merge-tree pair per holder or tip change, in the poll hook, never in the lock.
+function Get-LandPredictMode([string]$repoName) {
+  if ("$env:AGENTQ_LAND_PREDICT" -in 'off', 'shadow') { return "$env:AGENTQ_LAND_PREDICT" }
+  $m = P (Get-Config) 'landPredictGate' $null
+  if ($m -is [Collections.IDictionary] -and $repoName -and $m.Contains($repoName) -and "$($m[$repoName])" -eq 'shadow') { return 'shadow' }
+  'off'
+}
+function Invoke-LandPredictShadow($repo, [string]$main, $t) {
+  if (-not $repo -or -not $t -or (Get-LandPredictMode $repo.Name) -ne 'shadow') { return }
+  try {
+    $res = "$($t.resource)"
+    $live = @(Get-Live $res)
+    $cap = Get-Capacity $res
+    $held = @($live | Where-Object { Test-Held $_ $live $cap })
+    if ($held.Count -ne 1) { return }
+    $wq = @(Sort-InLockFirst @($live | Where-Object { -not (Test-Held $_ $live $cap) } | Sort-Object @{ e = { Get-EffPrio $_ }; Descending = $true }, @{ e = { [long]$_.seq } }))
+    if (([array]::IndexOf(@($wq | ForEach-Object id), $t.id) + 1) -ne 1) { return }
+    $h = $held[0]
+    $hb = "$(P $h 'landBranch' '')"
+    if (-not $hb -or "$(P $h 'landOnto' $Onto)" -ne $Onto) { return }
+    $tip = "$(& git -C $main rev-parse "origin/$Onto" 2>$null)".Trim()
+    $key = "$($h.id)|$tip"
+    if (-not $tip -or $key -eq "$($script:LandPredictKey)") { return }
+    $script:LandPredictKey = $key
+    $hRef = "$(P $h 'landRef' '')"
+    if (-not $hRef) { $hRef = "$((Resolve-LandTopic $main $hb).ref)" }
+    $mRef = Resolve-LandRef $main $Branch
+    $hSha = if ($hRef) { "$(& git -C $main rev-parse --verify -q "$hRef^{commit}" 2>$null)".Trim() } else { '' }
+    $mSha = if ($mRef) { "$(& git -C $main rev-parse --verify -q "$mRef^{commit}" 2>$null)".Trim() } else { '' }
+    $p = [ordered]@{ at = (Iso (Now)); holder = "$($h.id)"; holderBranch = $hb; holderTopic = $hSha; tip = $tip; topic = $mSha; tree = ''; kind = '' }
+    if (-not $hSha -or -not $mSha) { $p.kind = 'unresolved' }
+    else {
+      # the same merge drivers the land applies (ADR 0038 L3b), so a prediction never differs from the land for that reason
+      $md = @(Get-LandMergeDriverArgs $repo.Name $main $Onto)
+      if ($md.Count) { $md = @(Get-LandAttrSourceArgs $Onto) + $md }
+      $m1 = @(& git -C $main @md merge-tree --write-tree --no-messages $tip $hSha 2>$null | ForEach-Object { "$_" })
+      if ($LASTEXITCODE -or -not $m1.Count) { $p.kind = 'holder-conflict' }
+      else {
+        $c1 = "$(& git -C $main -c user.name=agentq -c user.email=agentq@localhost commit-tree $m1[0].Trim() -p $tip -p $hSha -m 'agentq land predict (shadow)' 2>$null)".Trim()
+        # @() around the whole `if`: an `if` used as a value unrolls its output, so a one-line (or empty) result would
+        # not be an array and .Count throws under StrictMode
+        $m2 = @(if ($c1) { & git -C $main @md merge-tree --write-tree --no-messages $c1 $mSha 2>$null | ForEach-Object { "$_" } })
+        if (-not $c1) { $p.kind = 'unresolved' }
+        elseif ($LASTEXITCODE -or -not $m2.Count) { $p.kind = 'conflict' }
+        else { $p.kind = 'tree'; $p.tree = $m2[0].Trim() }
+      }
+    }
+    $script:LandPredict = $p
+    Write-Journal @{ event = 'land-predict'; resource = $res; branch = $Branch; onto = $Onto; ticket = "$($t.id)"; holder = $p.holder; holderBranch = $hb; tip = $tip; kind = $p.kind; tree = $p.tree; mode = 'shadow'; reason = "rank 1 behind ${hb}: predicted the tree this land will be granted (shadow: journaled, never used)"; repo = $repo.Name }
+  } catch {
+    if (-not $script:LandPredictErrSaid) {
+      $script:LandPredictErrSaid = $true
+      Write-Journal @{ event = 'land-predict-error'; resource = "$($t.resource)"; branch = $Branch; reason = "$($_.Exception.Message)"; repo = $repo.Name }
+    }
+  }
+}
+# The grant half of L2-P: one journal line comparing the last prediction with the tree the lock builds now.
+function Write-LandPredictShadow([string]$repoName, [string]$res, [string]$gateTree, [string]$baseRev, [bool]$verdict) {
+  $p = $script:LandPredict
+  $script:LandPredict = $null
+  if (-not $p) { return }
+  $lead = $null
+  try { $lead = [math]::Round(((Now) - (ParseUtc "$($p.at)")).TotalSeconds, 1) } catch { }
+  $hit = [bool]("$($p.kind)" -eq 'tree' -and "$($p.tree)" -eq "$gateTree")
+  $why = if ($hit) { 'the predicted tree is the tree the lock built' }
+    elseif ("$($p.kind)" -ne 'tree') { "no tree was predicted ($($p.kind))" }
+    elseif ("$baseRev" -eq "$($p.tip)") { "origin/$Onto did not move since the prediction: the holder did not land (re-verified, failed or yielded)" }
+    else { "origin/$Onto moved to $(Short $baseRev 12), not to the predicted holder merge" }
+  Write-Journal @{ event = 'land-predict-shadow'; resource = $res; branch = $Branch; onto = $Onto; ticket = "$($script:LandTicketId)"; predicted = "$($p.tree)"; actual = $gateTree; hit = $hit; kind = "$($p.kind)"; holderBranch = "$($p.holderBranch)"; tipAtPredict = "$($p.tip)"; tipAtGrant = $baseRev; mainMoved = [bool]("$baseRev" -ne "$($p.tip)"); verdict = $verdict; leadSec = $lead; mode = 'shadow'; reason = $why; repo = $repoName }
+}
 # One attempt to land a set of topics as ONE push (up to 3 rounds when origin moves). Uses $repo,
 # $main, $wt, $res from Invoke-Land. Result in $script:LandSetOut:
 #   results[branch] = @{ exit; sha; nothing }, failExit (whole-set failure), failSet, dropped, sha.
@@ -6380,6 +6462,8 @@ function Invoke-LandSet([object[]]$set) {
       # Stage 1 (ADR 0038 D1): whether the ledger knows this exact tree at all, before the two checks below may set
       # aside a verdict this process cannot use. A re-verify outside the lock would only find that same entry again.
       $ledgerHit = [bool]$green
+      # ADR 0038 D2 stage L2-P: the rank-1 prediction of this land against the tree the lock built (journal only).
+      if ($script:LandPredict -and @($picked).Count -eq 1 -and $picked[0].own) { Write-LandPredictShadow $repo.Name $res $gateTree $baseRev $ledgerHit }
       # B5': a restricted push of a toolchain tree goes only on the verdict recorded for that exact tree. A ledger
       # hit alone (e.g. a gate an unrestricted process passed, or a reused verdict) leaves none, so gate it again:
       # a passing gate records one. Skipping here would only move the failure to the push, inside the land lock.
@@ -7021,6 +7105,8 @@ function Invoke-Land {
     $script:PregateResult = $null
     $script:PregateTip = $null
     $script:PregateTree = $null
+    $script:LandPredict = $null
+    $script:LandPredictKey = ''
     $script:LandExit = $null
     Invoke-LandOnce
     if ($script:LandExit -ne 75) { return }
@@ -7414,7 +7500,10 @@ function Invoke-LandOnce {
     # WEDGED holder (gate green, no land event, heartbeat stale) so the cap-1 lock is not stuck forever
     # (2026-11-23). Cleared on BOTH the absorbed-in-a-batch return and the finally.
     $wedgeReap = ${function:Invoke-LandWedgeReap}
-    $script:WaitPoll = { & $wedgeReap $repo }.GetNewClosure()
+    # ADR 0038 D2 stage L2-P: the same poll predicts the tree this land will be granted while it waits at rank 1 (shadow;
+    # a no-op unless landPredictGate.<repo> is 'shadow').
+    $predictShadow = ${function:Invoke-LandPredictShadow}
+    $script:WaitPoll = { & $wedgeReap $repo; & $predictShadow $repo $main $t }.GetNewClosure()
     # B4 ext (b): at capacity 1 the lock is not GRANTED while another live land process still holds the `land`
     # slot - the waiter keeps its place in the queue instead of holding land:<repo> while it waits for the slot.
     $slotGate = $null

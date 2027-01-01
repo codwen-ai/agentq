@@ -6,6 +6,25 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Changed
 
+- **A land waiting at rank 1 can predict the tree it will be granted, in shadow (ADR 0038 D2 stage L2-P, 2027-01-01).**
+  - The prediction half of the land train, built before any predicted gate runs: with `landPredictGate.<repo>` =
+    `shadow` (on for codai and agentq, the two repos whose lands queue; absent = off; `AGENTQ_LAND_PREDICT=off|shadow`
+    overrides), the waiter's poll hook merges its topic onto
+    (origin/<onto> + the holder's topic) with `git merge-tree` and the land's own merge drivers, once per holder or tip
+    change, and journals `land-predict`; at the grant the lock journals `land-predict-shadow` - predicted vs actual
+    tree, `hit`, `mainMoved`, `leadSec` and why a miss missed. Nothing reads it back, so no land changes. Over >= 40
+    holds it gives the hit rate a predicted pre-gate would have (a miss is a wasted gate) and the lead time it would
+    have had, from real traffic, before L2 spends a gate on it. Fail-open: an error is journaled once.
+  - `land pregate reverify` suite, case 11: a waiter behind a holder parked in its gate predicts and hits when the
+    holder lands (11a), misses with the reason when the holder fails its gate (11b), and predicts nothing when off (11c).
+
+- **A devcloud runner's heartbeat says `busy` for the whole job, not only at claim time (2027-01-01).**
+  - `ws-agentq-win` was suspended 6.8 min into an agentq gate at 08:58:20Z by codai's `devcloud-cost-watch` (GCP audit
+    log, `codai-scheduler@codai-inference`): it counts a runner as busy only while its heartbeat is a `busy` one younger
+    than 3 min, and the runner wrote that heartbeat once, when it claimed the job. `gate.ps1` also reads a heartbeat
+    older than 240 s as a dead runner. `cloud/runner-agent.mjs` now refreshes the heartbeat with the busy marker every
+    60 s; it reaches a workspace through its metadata (docs/runbooks/devcloud-windows-workspaces.md).
+
 - **The land lock does not run a gate when main moved after the pre-gate: the land re-verifies outside it (2027-01-01).**
   - ADR 0038 D1, stage 1, as the owner chose it ("main always green; re-verify outside the lock, keeping the place at
     the head"). Over 48 h, 40 of the 88 in-lock land gates (codai 38, agentq 2) ran only because `origin/<onto>` moved
