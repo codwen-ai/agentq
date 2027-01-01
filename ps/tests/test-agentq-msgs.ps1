@@ -105,6 +105,39 @@ try {
   # an explicit inbox is never throttled and never consumed by the notice
   Check 'inbox is never throttled' ((InboxOf 'nobody-here') -match $id1) ''
 
+  # ---- 7b. a process-scoped session gets no notice and leaves no stamp (2027-01-01) ------------------
+  # job-start jobs and scheduled tasks run as nostable-<pid>-<start>, a new session on every agentq call: the stamp
+  # was never found again, so each call read the whole store, printed the line and left one more .notice-* file.
+  # The `any` message of section 5 is open and addressed to it, so the old code announced it here.
+  '{"machineCap":2,"quickBurst":0,"agingMin":0,"idleYieldMin":0,"minFreeCommitGB":0,"noticeMsgMin":0}' | Set-Content $cfg
+  $env:AGENTQ_SESSION = 'nostable-4242-1798700000'
+  $o4 = AQ note -Message 'a job-start job acting on its own'
+  $env:AGENTQ_SESSION = 'asker'
+  Check 'a process-scoped session gets no inbox notice' ($o4 -notmatch 'INBOX \d+ open message\(s\)') $o4
+  Check 'a process-scoped session leaves no notice stamp' (-not (Test-Path -LiteralPath (Join-Path $H 'msgs\.notice-nostable-4242-1798700000'))) ''
+
+  # ---- 7c. the notice counts threads that moved in the last noticeMsgMaxAgeHours (48) ----------------
+  # 'asker' has nothing else open (7 above), so the old thread alone decides whether a line is printed.
+  $oldAt = [DateTime]::UtcNow.AddDays(-5)
+  $oldRec = @{ v = 1; id = 'd0000old'; to = 'session:asker'; from = @{ session = 'old-sender' }; state = 'open'; message = 'a five-day-old question'; askedAt = $oldAt.ToString('o'); answers = @() }
+  $oldFile = Put 'msgs\d0000old.json' $oldRec
+  [IO.File]::SetLastWriteTimeUtc($oldFile, $oldAt)
+  $o5 = AQ note -Message 'the asker acts while only a five-day-old thread is open'
+  Check 'a thread older than noticeMsgMaxAgeHours is not announced' ($o5 -notmatch 'INBOX \d+ open message\(s\)') $o5
+  Check 'inbox still lists the old open thread' ((InboxOf 'asker') -match 'd0000old') ''
+  '{"machineCap":2,"quickBurst":0,"agingMin":0,"idleYieldMin":0,"minFreeCommitGB":0,"noticeMsgMin":0,"noticeMsgMaxAgeHours":0}' | Set-Content $cfg
+  $o6 = AQ note -Message 'the same, with the age limit off'
+  Check 'noticeMsgMaxAgeHours 0 announces it (every open thread, the old behaviour)' ($o6 -match 'INBOX 1 open message\(s\) for you - agentq inbox - d0000old') $o6
+  '{"machineCap":2,"quickBurst":0,"agingMin":0,"idleYieldMin":0,"minFreeCommitGB":0,"noticeMsgMin":0}' | Set-Content $cfg
+  # A follow-up today moves the thread: its age is its latest reply, not the ask.
+  $oldRec['answers'] = @(@{ session = 'asker'; at = $oldAt.AddHours(1).ToString('o'); message = 'looking' }, @{ session = 'old-sender'; at = [DateTime]::UtcNow.ToString('o'); message = 'still need it' })
+  $null = Put 'msgs\d0000old.json' $oldRec
+  $o7 = AQ note -Message 'the asker acts after a follow-up today'
+  Check 'an old thread with a reply today is announced' ($o7 -match 'INBOX 1 open message\(s\) for you - agentq inbox - d0000old') $o7
+  $oldRec['state'] = 'answered'
+  $null = Put 'msgs\d0000old.json' $oldRec
+  '{"machineCap":2,"quickBurst":0,"agingMin":0,"idleYieldMin":0,"minFreeCommitGB":0,"noticeMsgMin":30}' | Set-Content $cfg
+
   # ---- 8. unreadable input fails loudly ------------------------------------------------------------
   $out = AQ ask -To 'session one two' -Message 'a message that cannot be addressed'
   Check 'a malformed -To exits 2' ($script:code -eq 2) "exit=$($script:code) $out"

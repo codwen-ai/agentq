@@ -6,6 +6,29 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Changed
 
+- **The inbox line announces recent threads only, and a process-scoped session gets none (2027-01-01).**
+  - The store held 877 messages, 533 of them open, and 493 of those open ones were older than 48 h: broadcasts to a
+    repo or `any` that nobody answers once the asker has gone. The line counted them all, and every check read
+    every file (~0.4 s at 877 files on a loaded machine).
+  - `Show-MessageNotices` counts open threads whose last activity (the ask or the latest reply) is inside
+    `noticeMsgMaxAgeHours` (config, 48; 0 = every open thread, as before). Older files are skipped by their write
+    time before they are read: 28-60 ms for the 51 recent files against 430-509 ms for all 877 (same store, same
+    minute, machine under load). `agentq inbox` still lists every open message, whatever its age.
+  - A `nostable-<pid>-<start>` session gets no notice. job-start jobs and scheduled tasks are created through WMI or
+    the task scheduler, which do not pass the agent's session id on, so every agentq call inside them is a new
+    session (593 on 2026-12-31). Their stamp was never found again: each call read the whole store, printed the
+    line into a job log and left one more `.notice-*` file.
+  - `agent msgs` suite: 5 new checks (no notice and no stamp for a process-scoped session, a five-day-old thread
+    not announced but still listed, the limit off, an old thread with a reply today announced).
+
+- **`verify-resident.ps1` leaves nothing in `%TEMP%` unless a case failed (2027-01-01).**
+  - Its scratch directory was created above the freshness gate, so every `-CheckSource` run and every refusal -
+    the `resident freshness` suite runs both - left an empty `verify-resident-<pid>`: 46 of the 54 in this
+    session's `%TEMP%`. It is now created where the measurement starts.
+  - A run where every case passed removes its captures after printing the verdict; a failed case keeps them, and
+    `-KeepScratch` keeps them always.
+  - `resident freshness` case 10 runs both early exits under a private `%TEMP%` and finds no directory left.
+
 - **The fleet-stop notice reaches a prompt once: `fleet-stop-notice.ps1` is no longer registered (2027-01-01, the
   owner approved).**
   - `user-prompt-resume.ps1` runs the same `Get-FleetStop` -> `Format-FleetStopNotice` -> ack clear on every prompt.
