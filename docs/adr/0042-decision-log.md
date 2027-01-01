@@ -29,9 +29,11 @@ crash-recovery hook of 2026-12-31 (hooks README round 25). The Codwen product ha
 1. **Record at postToolUse, before the model sees the answer.** `hooks/capture-decisions.ps1` writes one record per
    answered round to `~/.codai/decisions/<session>.jsonl`, written through to disk, numbered D1, D2, ... per chat,
    deduplicated by tool call; a cancelled or fully skipped round records nothing. It re-renders `<session>.md`, the
-   block every resume path injects (newest 20 records, 6000 characters, older ones named). Store, parser and renderer
-   live in `hooks/lib/Decisions.ps1`. The store is outside `~/.codai/coord` on purpose: coord is mirrored to the hub,
-   the owner's answers stay on the machine.
+   block every resume path injects. Record and block are agent-core's `decision_log` (codai
+   `packages/agent-core/spec/agent-core.json`), the one the Codwen harnesses write: the same record plus harness,
+   session, cwd and tool, and the block byte for byte (newest 20 records, 6000 characters, older ones named; the
+   spec's samples are a case of the suite). Store, parser and renderer live in `hooks/lib/Decisions.ps1`. The store
+   is outside `~/.codai/coord` on purpose: coord is mirrored to the hub, the owner's answers stay on the machine.
 2. **VS Code and the standalone CLI capture through the existing dispatcher.** `capture-decisions.ps1` is the first
    child of `hook-post.ps1`; `hookc4.c` forwards the ask tools. No new registration: `codai-hooks.json` stays
    hand-managed.
@@ -40,7 +42,8 @@ crash-recovery hook of 2026-12-31 (hooks README round 25). The Codwen product ha
    - VS Code, a resume word: `user-prompt-resume.ps1` injects this chat's block before its plan and note, keyed by
      `session_id` only (the sibling-chat rule of 2026-12-17), with or without a workspace memory root.
    - The Copilot app: `hooks/decisions-hook.mjs` (node: it sits on every prompt) gives the block back on sessionStart,
-     on a resume word (the app wraps prompts in `<tag>` blocks first) and on the first prompt after a preCompact.
+     on a resume word (the app wraps prompts in `<tag>` blocks first) and on the first prompt after a preCompact,
+     ahead of the prompt (agent-core's `reinject` rule).
 4. **The app gets its own registration file, written by a registrar, never by the install.**
    `bin/install-app-hooks.ps1` writes exactly `<COPILOT_HOME>\hooks\codai-decisions.json`: postToolUse (matcher
    `ask_user|...`) -> capture, plus the node entries. No preToolUse entry, because the runtime turns a preToolUse hook

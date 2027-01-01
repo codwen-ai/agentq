@@ -316,7 +316,10 @@ in the Copilot app (Code tab).
   result goes back to the model: `~\.codai\decisions\<session>.jsonl` (one record per round, `D1`, `D2`, ...
   per chat, written through to disk, deduplicated by tool call) and the rendered block `<session>.md`.
   Outside `~\.codai\coord` on purpose (the coord dir is mirrored to the hub). Format, store and renderer:
-  `lib\Decisions.ps1` - the agent-core `decision_log` record shape the Codwen harnesses use too.
+  `lib\Decisions.ps1` - the agent-core `decision_log` record (codai `packages/agent-core/spec/agent-core.json`)
+  the Codwen harnesses write too, and its `block`, byte for byte: the renderer is a line-for-line port of the
+  desktop one, and the spec's 9 normative samples render identically under 5.1 and 7 (suite case 13). The log
+  path is named beside the block, never inside it.
   - VS Code and the standalone Copilot CLI: a child of `hook-post.ps1` (first in `$children`);
     `hookc4.c` now forwards the ask tools. The answer tells the agent the decision is already saved.
   - The Copilot app: `bin\install-app-hooks.ps1` writes ONE file, `<COPILOT_HOME>\hooks\codai-decisions.json`
@@ -331,7 +334,8 @@ in the Copilot app (Code tab).
   - The Copilot app (`decisions-hook.mjs`, node - `userPromptTransformed` runs on every prompt and a
     powershell.exe start cost 0.8-2.2 s under load here, node ~0.1 s): the block on `sessionStart` (a
     resumed session), on a resume word (inside the app's `<tag>` wrappers), and on the first prompt after
-    a `preCompact`.
+    a `preCompact` - ahead of the prompt, as agent-core's `reinject` rule says, so the user's own words stay
+    the last thing the model reads.
 
 **Found on the way.**
 
@@ -345,6 +349,10 @@ in the Copilot app (Code tab).
    one element - the list itself - so dedupe and numbering saw nothing. List functions now emit plainly.
 3. The app wraps every prompt in `<browser_selection>`-style blocks before hooks see it, so a whole-prompt
    resume-word match has to strip them first.
+4. PowerShell 7's `ConvertFrom-Json` turns every ISO-looking string into a `[DateTime]`: the block showed
+   `02:45Z` for an answer given at 04:45Z (this machine is +02:00), and a typed answer `2027-01-15T10:00:00`
+   was written back as `01/15/2027 10:00:00`. The lib parses with `-DateKind String` (7.5+; an older 7.x falls
+   back) and the stamp takes a `[DateTime]` as it is (cases 10c, 14; a mutation turns both red).
 
 **What this does not cover.** A compaction in the middle of a VS Code turn: the summary is model-written
 and VS Code ignores a PreCompact hook's output; the capture's note asks the agent to keep the decisions
@@ -352,5 +360,6 @@ verbatim in any summary, and the next resume word brings the block back. Codwen'
 the same record in the product code (agent-core `decision_log`).
 
 Evidence: `decision capture` suite (VS Code + Copilot shapes under 5.1, the dispatcher under 5.1 and 7,
-the node hook, the registrar, a mutation that drops the write); `recover hook` case Q; `resume hook`
-decision cases; `hookc infra` P1-P3 (post mode forwards the ask tools, drops a read in C).
+the node hook, the registrar, the agent-core samples under both engines, a mutation that drops the write);
+`recover hook` case Q; `resume hook` decision cases; `hookc infra` P1-P3 (post mode forwards the ask tools,
+drops a read in C).

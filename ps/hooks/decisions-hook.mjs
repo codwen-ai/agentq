@@ -12,7 +12,7 @@
                                                    -> {"additionalContext": <block>}
     node decisions-hook.mjs userPromptTransformed  the user typed a resume word ("continua", "continue", ...), or
                                                    the history was compacted since the block was last given
-                                                   -> {"modifiedTransformedPrompt": <prompt> + <block>}
+                                                   -> {"modifiedTransformedPrompt": <block> + <prompt>}
     node decisions-hook.mjs preCompact             marks <session>.compacted so the next prompt gets the block back
 
   Node, not PowerShell: userPromptTransformed runs on EVERY prompt of every app session, and a powershell.exe start
@@ -75,8 +75,8 @@ export function asciiJson(obj) {
   return JSON.stringify(obj).replace(/[\u007f-\uffff]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 }
 
-function wrap(block) {
-  return `<recorded_decisions>\n${block}\n</recorded_decisions>`;
+function wrap(block, log) {
+  return `<recorded_decisions>\n${block}\n</recorded_decisions>\n(session decision log: ${log})`;
 }
 
 // One event -> the JSON text to print, or '' for silence. Pure apart from the marker files in the store.
@@ -99,13 +99,13 @@ export function handle(event, payload, env = process.env) {
   if (!existsSync(md)) return '';
   const block = readFileSync(md, 'utf8').trim();
   if (!block) return '';
+  const log = join(dir, `${key}.jsonl`);
 
   if (event === 'sessionStart') {
     return asciiJson({
       additionalContext:
-        'This session already holds decisions the user made; they were recorded the moment each was answered. ' +
-        'Continue from them; do not ask them again.\n' +
-        wrap(block),
+        'This session already holds decisions the user made; continue from them and do not ask them again.\n' +
+        wrap(block, log),
     });
   }
   if (event === 'userPromptTransformed') {
@@ -120,7 +120,9 @@ export function handle(event, payload, env = process.env) {
         /* a marker that cannot be removed only repeats the block once more */
       }
     }
-    return asciiJson({ modifiedTransformedPrompt: `${base}\n\n${wrap(block)}` });
+    // agent-core decision_log rule `reinject`: the block goes AHEAD of the prompt it precedes, so the user's own
+    // words stay the last thing the model reads.
+    return asciiJson({ modifiedTransformedPrompt: `${wrap(block, log)}\n\n${base}` });
   }
   return '';
 }
