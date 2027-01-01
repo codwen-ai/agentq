@@ -6,9 +6,16 @@
 # live stages print SKIP - the source and registration checks still run.
 [CmdletBinding()]
 param(
-  [string]$Bin = (Join-Path $env:USERPROFILE '.copilot\bin')
+  # PORTABILITY (2027-01-01): null-safe so the platform guard below is REACHABLE where $env:USERPROFILE
+  # is unset - Join-Path with a null path throws at parameter BINDING, before any body line could skip.
+  [string]$Bin = $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.copilot\bin' })
 )
 $ErrorActionPreference = 'Continue'
+# PORTABILITY (2027-01-01): this suite's subject - console windows, the desktop heap and the WSH launcher - exists only on Windows. On any other host it SKIPS instead of failing the gate there
+# (job 20270101-131642-b5c7a4, ws-agentq-lx: exit 1, exit 1). Same predicate as run-all.ps1:657 -
+# $IsWindows is a PS7 automatic variable and is $null under 5.1 (Windows-only), so resolve it explicitly.
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
+if (-not $isWinHost) { Write-Host 'SKIP console flash catcher: not Windows (console windows, desktop heap and WSH exist only here)'; exit 0 }
 $fail = 0
 function Check([string]$n, [bool]$ok, [string]$d = '') {
   if ($ok) { Write-Host "PASS $n" } else { Write-Host "FAIL $n $d" -ForegroundColor Red; $script:fail++ }

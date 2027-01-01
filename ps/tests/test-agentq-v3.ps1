@@ -1,6 +1,11 @@
 # Behavioural tests for the agentq v3 scheduler (devcloud F1): lanes/priority, atomic multi-ticket
 # grant (no repo hold while waiting for build:machine), soft slots, idle-yield accounting, overrides
 # with reasons, metrics, journal reasons. Isolated AGENTQ_HOME + AGENTQ_CONFIG + temp git repo.
+# PORTABILITY (2027-01-01): the fixture spawns its holders and waiters as hidden-window processes (Start-Process -WindowStyle Hidden), a parameter that exists only on Windows. On any other host it SKIPS instead of failing the gate there
+# (job 20270101-131642-b5c7a4, ws-agentq-lx: exit 1, "The parameter '-WindowStyle' is not supported"). Same predicate as run-all.ps1:657 -
+# $IsWindows is a PS7 automatic variable and is $null under 5.1 (Windows-only), so resolve it explicitly.
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
+if (-not $isWinHost) { Write-Host 'SKIP agentq v3: not Windows (fixtures spawn hidden-window holder/waiter processes: Start-Process -WindowStyle)'; exit 0 }
 $ErrorActionPreference = 'Stop'
 $aq = Join-Path $PSScriptRoot 'agentq.ps1'
 if (-not (Test-Path $aq)) { $aq = Join-Path (Split-Path $PSScriptRoot) 'bin\agentq.ps1' }

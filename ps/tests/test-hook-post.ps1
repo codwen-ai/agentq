@@ -13,6 +13,11 @@
 #>
 [CmdletBinding()]
 param([switch]$Quiet, [string]$HookRoot)
+# PORTABILITY (2027-01-01): every case drives the dispatcher the way the client's fallback path does - through `cmd` and Windows PowerShell 5.1 (powershell.exe), both Windows-only. On any other host it SKIPS instead of failing the gate there
+# (job 20270101-131642-b5c7a4, ws-agentq-lx: exit 1, "The term 'cmd' is not recognized"). Same predicate as run-all.ps1:657 -
+# $IsWindows is a PS7 automatic variable and is $null under 5.1 (Windows-only), so resolve it explicitly.
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
+if (-not $isWinHost) { Write-Host 'SKIP hook post: not Windows (drives the dispatcher through cmd + powershell.exe 5.1)'; exit 0 }
 if (-not $HookRoot) {
   $HookRoot = if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'hook-post.ps1')) { $PSScriptRoot } else { Join-Path (Split-Path -Parent $PSScriptRoot) 'hooks' }
 }

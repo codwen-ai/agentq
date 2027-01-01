@@ -13,6 +13,11 @@
     - a mutation of the verdict comparison is DETECTED (the suite is not vacuously green)
 #>
 param()
+# PORTABILITY (2027-01-01): the approval path this suite drives is an interactive OWNER window on an STA thread (agentq-approve-gui.ps1): "-STA is not supported on this platform" and the tool dies. On any other host it SKIPS instead of failing the gate there
+# (job 20270101-131642-b5c7a4, ws-agentq-lx: exit 1, exit 1). Same predicate as run-all.ps1:657 -
+# $IsWindows is a PS7 automatic variable and is $null under 5.1 (Windows-only), so resolve it explicitly.
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
+if (-not $isWinHost) { Write-Host 'SKIP agentq approve: not Windows (the edit-ticket approval window is an STA desktop window)'; exit 0 }
 
 $ErrorActionPreference = 'Stop'
 if (Test-Path variable:PSNativeCommandUseErrorActionPreference) { $PSNativeCommandUseErrorActionPreference = $false }

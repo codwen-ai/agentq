@@ -20,6 +20,11 @@
 # hang the whole run AND leave the `%TEMP%\aqspawn-*` fixture behind, because the `finally` cleanup below only
 # runs once the child returns. The bound is on the CHILD, never on the assertions.
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'))
+# PORTABILITY (2027-01-01): the measurement is Windows-process specific - the fixture prepends a `git.cmd` shim to PATH (a .cmd cannot run on Linux) and the suite fails outright without git.exe. On any other host it SKIPS instead of failing the gate there
+# (job 20270101-131642-b5c7a4, ws-agentq-lx: exit 1, "FAIL git.exe not found on PATH"). Same predicate as run-all.ps1:657 -
+# $IsWindows is a PS7 automatic variable and is $null under 5.1 (Windows-only), so resolve it explicitly.
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
+if (-not $isWinHost) { Write-Host 'SKIP lease spawns: not Windows (fixture prepends a git.cmd shim and requires git.exe)'; exit 0 }
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
 $binDir = Split-Path -Parent $Aq
