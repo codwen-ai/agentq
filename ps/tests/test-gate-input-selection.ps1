@@ -372,6 +372,87 @@ exit 0
     $gm = TableSelect $t2 $t3
     Check 'MUTATION-G the accept-anything table check would narrow a runner edit (the widening check is not vacuous)' ($gm.Proved) "mutant proved=$($gm.Proved) reason=$($gm.Reason)"
     . $modulePath   # restore the real module
+
+    # ---- (h) the input map and `gateSuites`: entries-only edits narrow too, every other edit widens ----
+    # 2027-01-01: a land that added ONE suite (decision capture: one `gateSuites` line, one run-all.ps1 entry) ran all
+    # ~70 gate suites on this host for 58 min and was reaped; a new suite usually touches all three harness tables (13
+    # of the 68 commits on them in 30 days). Each table reads as entries-only or the gate widens: a `gateSuites` edit runs
+    # the suites a list gained plus the suites that read `gateSuites` (the pseudo-path), NOT the ones that declare the
+    # config for its other keys; a map edit runs the entries it touched plus the map's declarers.
+    $hr = Join-Path $tmp 'harness'
+    New-Item -ItemType Directory -Force (Join-Path $hr 'ps/tests'), (Join-Path $hr 'ps/bin') | Out-Null
+    & git -C $hr init -q 2>$null | Out-Null
+    & git -C $hr config user.email 'gate-harness@example.invalid' 2>$null | Out-Null
+    & git -C $hr config user.name 'gate harness test' 2>$null | Out-Null
+    & git -C $hr config commit.gpgsign false 2>$null | Out-Null
+    & git -C $hr config core.autocrlf false 2>$null | Out-Null
+    function HarnessCommit([hashtable]$Files, [string]$Msg) {
+        foreach ($k in $Files.Keys) { [IO.File]::WriteAllText((Join-Path $hr $k), (($Files[$k] -join "`n") + "`n"), [Text.UTF8Encoding]::new($false)) }
+        & git -C $hr add -A 2>$null | Out-Null
+        & git -C $hr commit -q -m $Msg 2>$null | Out-Null
+        "$(& git -C $hr rev-parse HEAD 2>$null)".Trim()
+    }
+    function HarnessCfg([string[]]$Agentq, [int]$Cap = 2) { $list = (@($Agentq) | ForEach-Object { '"' + $_ + '"' }) -join ', '; @('{', ('  "gateMachineCap": ' + $Cap + ','), '  "gateSuites": {', ('    "agentq": [' + $list + ']'), '  },', '  "landGate": { "agentq": "pwsh -File gate.ps1" }', '}') }
+    $mHead = @('# the input map', '$script:AqSuiteInputMap = [ordered]@{')
+    $mTail = @('}', '$script:AqGlobalInputGlobs = @(', "    'ps/tests/run-all.ps1'", "    'ps/bin/agentq-config.json'", "    'ps/bin/agentq-suite-inputs.ps1'", ')', 'function Get-X { 1 }')
+    $mDemo = "    'demo suite'    = @('ps/demo/**')"
+    $mNew = "    'new suite'     = @('ps/new/**')"
+    $rHead = @('param([int]$Parallel = 4)', '$suites = [ordered]@{')
+    $rDemo = "  'demo suite'  = @('-File', (Join-Path `$PSScriptRoot 'test-demo.ps1'))"
+    $rNew = "  'new suite'   = @('-Command', 'exit 0')"
+    $rTail = @('}', 'foreach ($k in $suites.Keys) { $k }')
+    $cf = 'ps/bin/agentq-config.json'; $mf = 'ps/bin/agentq-suite-inputs.ps1'; $rf = 'ps/tests/run-all.ps1'
+    $h0 = HarnessCommit @{ $cf = (HarnessCfg @('demo suite')); $mf = (@($mHead) + @($mDemo) + @($mTail)); $rf = (@($rHead) + @($rDemo) + @($rTail)) } 'harness base'
+    $h1 = HarnessCommit @{ $cf = (HarnessCfg @('demo suite', 'new suite')) } 'gateSuites gains a suite'
+    $h2 = HarnessCommit @{ $cf = (HarnessCfg @('demo suite', 'new suite') 3) } 'another config key changed'
+    $h3 = HarnessCommit @{ $mf = (@($mHead) + @($mDemo, '    # the new suite guards the decision log', $mNew) + @($mTail)) } 'a map entry and a comment'
+    $h4 = HarnessCommit @{ $mf = (@($mHead) + @($mDemo, '    # the new suite guards the decision log', $mNew) + @('}', '$script:AqGlobalInputGlobs = @(', "    'ps/tests/run-all.ps1'", ')', 'function Get-X { 1 }')) } 'the global list changed'
+    $h5 = HarnessCommit @{ $cf = (HarnessCfg @('demo suite', 'new suite', 'third suite') 3); $mf = (@($mHead) + @($mDemo, '    # the new suite guards the decision log', $mNew, "    'third suite'   = @('ps/third/**')") + @('}', '$script:AqGlobalInputGlobs = @(', "    'ps/tests/run-all.ps1'", ')', 'function Get-X { 1 }')); $rf = (@($rHead) + @($rDemo, $rNew, "  'third suite' = @('-Command', 'exit 0')") + @($rTail)) } 'a new suite in all three tables'
+    Check '(h) the harness fixture has its six commits' (@($h0, $h1, $h2, $h3, $h4, $h5 | Where-Object { $_ }).Count -eq 6)
+    $hmap = @{ 'demo suite' = @('ps/demo/**'); 'new suite' = @('ps/new/**'); 'third suite' = @('ps/third/**'); 'config reader' = @('ps/bin/agentq-config.json'); 'lists reader' = @('ps/bin/agentq-config.json#gateSuites'); 'map check' = @('ps/bin/agentq-suite-inputs.ps1'); 'table check' = @('ps/tests/run-all.ps1') }
+    $hSuites = @('demo suite', 'new suite', 'third suite', 'config reader', 'lists reader', 'map check', 'table check')
+    $hGlobals = @($rf, $cf, $mf)
+    function HarnessSelect([string]$B, [string]$H) { Select-AqSuites -Suites $hSuites -Base $B -Head $H -RepoRoot $hr -Map $hmap -GlobalGlobs $hGlobals }
+    $cd1 = Get-AqConfigGateSuitesDelta -RepoRoot $hr -Base $h0 -Head $h1
+    Check '(h) a gateSuites-only config edit reads as entries-only, naming the suite a list gained' ($cd1.TableOnly -and (@($cd1.Suites) -join ',') -eq 'new suite') "tableOnly=$($cd1.TableOnly) suites=$(@($cd1.Suites) -join ',') reason=$($cd1.Reason)"
+    $s1 = HarnessSelect $h0 $h1
+    Check '(h) ...so the gate runs the gained suite and the gateSuites readers, not the config''s other declarers' ($s1.Proved -and (@($s1.Run) -join ',') -eq 'new suite,lists reader' -and (@($s1.Skip) -contains 'config reader')) "run=$(@($s1.Run) -join ',') skip=$(@($s1.Skip) -join ',') reason=$($s1.Reason)"
+    Check '(h) ...and the reason names the gateSuites exception' ("$($s1.Reason)" -match 'agentq-config\.json changed only in gateSuites \(entries: new suite\)') "$($s1.Reason)"
+    $s2 = HarnessSelect $h1 $h2
+    Check '(h) another config key widens to every suite, naming the key rule' ((-not $s2.Proved) -and @($s2.Skip).Count -eq 0 -and "$($s2.Reason)" -match 'a key other than gateSuites changed') "proved=$($s2.Proved) reason=$($s2.Reason)"
+    $s3 = HarnessSelect $h2 $h3
+    Check '(h) a map entry plus a comment runs that suite and the map''s declarers only' ($s3.Proved -and (@($s3.Run) -join ',') -eq 'new suite,map check' -and "$($s3.Reason)" -match 'agentq-suite-inputs\.ps1 changed only in its input map \(entries: new suite\)') "run=$(@($s3.Run) -join ',') reason=$($s3.Reason)"
+    $s4 = HarnessSelect $h3 $h4
+    Check '(h) a change to the map file outside the map (the global list) widens' ((-not $s4.Proved) -and @($s4.Skip).Count -eq 0 -and "$($s4.Reason)" -match 'not a suite-table entry') "proved=$($s4.Proved) reason=$($s4.Reason)"
+    $s5 = HarnessSelect $h4 $h5
+    Check '(h) a new suite added to all three tables as entries only runs it and the three tables'' readers, nothing else' ($s5.Proved -and (@($s5.Run | Sort-Object) -join ',') -eq 'lists reader,map check,new suite,table check,third suite' -and (@($s5.Skip) -contains 'config reader') -and (@($s5.Skip) -contains 'demo suite')) "run=$(@($s5.Run) -join ',') skip=$(@($s5.Skip) -join ',') reason=$($s5.Reason)"
+    $h6 = HarnessCommit @{ $cf = (HarnessCfg @('demo suite', 'new suite', 'third suite', 'fourth suite') 4); $mf = (@($mHead) + @($mDemo, '    # the new suite guards the decision log', $mNew, "    'third suite'   = @('ps/third/**')", "    'fourth suite'  = @('ps/fourth/**')") + @('}', '$script:AqGlobalInputGlobs = @(', "    'ps/tests/run-all.ps1'", ')', 'function Get-X { 1 }')); $rf = (@($rHead) + @($rDemo, $rNew, "  'third suite' = @('-Command', 'exit 0')", "  'fourth suite' = @('-Command', 'exit 0')") + @($rTail)) } 'a new suite in all three tables and another config key'
+    $s6 = Select-AqSuites -Suites (@($hSuites) + 'fourth suite') -Base $h5 -Head $h6 -RepoRoot $hr -Map $hmap -GlobalGlobs $hGlobals
+    Check '(h) ...but with another config key changed in the same range it widens' ((-not $s6.Proved) -and @($s6.Skip).Count -eq 0 -and "$($s6.Reason)" -match 'a key other than gateSuites changed') "proved=$($s6.Proved) reason=$($s6.Reason)"
+    $rawH = Get-Content -LiteralPath $modulePath -Raw
+    $anchorH = 'if ($rest[''-''] -cne $rest[''+'']) { $no.Reason = "a key other than gateSuites changed in $Path"; return $no }'
+    Check 'MUTATION-H anchor present in the module' ($rawH.Contains($anchorH))
+    $mutHPath = Join-Path $mutDir 'agentq-suite-inputs-config.ps1'
+    [IO.File]::WriteAllText($mutHPath, $rawH.Replace($anchorH, ''), [Text.UTF8Encoding]::new($false))
+    . $mutHPath   # a config check that ignores every other key
+    $hm = HarnessSelect $h1 $h2
+    Check 'MUTATION-H a config check blind to other keys would narrow a real config change (the widening check is not vacuous)' ($hm.Proved) "mutant proved=$($hm.Proved) reason=$($hm.Reason)"
+    . $modulePath   # restore the real module
+    # The pseudo-path is only as good as its declarers: every suite whose test file reads `gateSuites` must declare it
+    # (or a glob that covers it, like install's ps/**), or a gateSuites-only land would skip a suite that reads the lists.
+    $realRun = Get-Content -LiteralPath (Join-Path $realRoot 'ps\tests\run-all.ps1')
+    $fileToSuite = @{}
+    foreach ($l in $realRun) { if ("$l" -match "^\s*'([^']+)'\s*=\s*@\('-File',\s*\(Join-Path\s+\`$PSScriptRoot\s+'([^']+)'\)") { $fileToSuite[$Matches[2].ToLowerInvariant()] = $Matches[1] } }
+    $readers = @(Get-ChildItem -LiteralPath (Join-Path $realRoot 'ps\tests') -Filter 'test-*.ps1' -File | Where-Object { Select-String -LiteralPath $_.FullName -Pattern 'gateSuites' -SimpleMatch -Quiet } | ForEach-Object { $_.Name })
+    $realMap = Get-AqSuiteInputMap
+    $gsRx = ConvertFrom-AqGlob $script:AqGateSuitesInput
+    $blind = @(foreach ($rf0 in $readers) {
+        $sn = $fileToSuite[$rf0.ToLowerInvariant()]
+        if (-not $sn) { "$rf0 (no suite-table entry)"; continue }
+        $globs = @($realMap[$sn])
+        if ((Test-AqGlobSetChanged -Globs $globs -Paths @($script:AqGateSuitesInput)) -ne 'match') { "$sn ($rf0)" }
+    })
+    Check '(h) every suite that reads gateSuites declares the gateSuites pseudo-path (or a glob that covers it)' ($readers.Count -ge 3 -and $blind.Count -eq 0 -and $gsRx) "readers=$($readers -join ',') blind=$($blind -join '; ')"
     $script:sawEnd = $true
 }
 finally {

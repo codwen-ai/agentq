@@ -5,10 +5,12 @@
 # (355 s alone, 77 checks). The cases fall into three groups that share no state, so run-all starts the
 # file three times, each with its OWN fixture, and the pool runs them side by side. `all` (the default)
 # is the whole suite in one fixture, as before. No check was removed: a + b + c = all.
-#   a = 1-4, 7, 8   (the slot path, the switches, the green ledger - 8 needs the greens of 1/3 and 7)
-#   b = 5-5e, 5g-5h, 6-6b  (the shared clone, the scratch pool, dirty slots, slot ownership (57), the lockfile skip)
+#   a = 1-4, 7-9   (the slot path, the switches, the green ledger - 8 needs the greens of 1/3 and 7 - and main moving
+#                   under the pre-gate (9))
+#   d = 10         (the land lock that never gates, ADR 0038 D1 stage 1: it runs alone in minutes)
+#   b = 5-5e, 5i, 5g-5h, 6-6b  (the shared clone, the scratch pool, a host-less lander (5i), dirty slots, slot ownership (57), the lockfile skip)
 #   c = B1-B2, A, D, C (quarantine, dirty scratch reset, placement, wrong clone)
-param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'), [ValidateSet('all', 'a', 'b', 'c')][string]$Part = 'all')
+param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'), [ValidateSet('all', 'a', 'b', 'c', 'd')][string]$Part = 'all')
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqpg-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
@@ -100,6 +102,16 @@ function LandFrom([string]$dir, [string[]]$more) {
 function AsSession([string]$sid, [scriptblock]$body) {
   $prev = $env:AGENTQ_SESSION; $env:AGENTQ_SESSION = $sid
   try { & $body } finally { $env:AGENTQ_SESSION = $prev }
+}
+# A HOST-LESS process (5i): no session named by the environment and no agent host among the ancestors - the shape of
+# a job-start job or a scheduled task. AGENTQ_FAKE_NO_AGENT_HOST makes agentq skip the ancestor walk, which would
+# otherwise find the VS Code / Copilot app host this suite itself runs under.
+function AsHostless([scriptblock]$body) {
+  $names = 'AGENTQ_SESSION', 'COPILOT_SESSION_ID', 'COPILOT_AGENT_SESSION_ID', 'CLAUDE_SESSION_ID', 'CODEX_SESSION_ID', 'AGENTQ_FAKE_NO_AGENT_HOST'
+  $keep = @{}; foreach ($n in $names) { $keep[$n] = [Environment]::GetEnvironmentVariable($n) }
+  foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $null) }
+  $env:AGENTQ_FAKE_NO_AGENT_HOST = '1'
+  try { & $body } finally { foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $keep[$n]) } }
 }
 # ---- helpers for the quarantine / dirty-scratch / wrong-clone cases (2026-11-23) -----------------
 $script:bgProcs = @()
@@ -297,6 +309,27 @@ try {
   Check '5e ... and the session''s own slot is back on its commit, clean' ((git -C $l5e.path rev-parse HEAD) -eq $head5e -and -not (git -C $l5e.path status --porcelain))
   $null = AQ unlease -Repo $l5e.path -LeaseId $l5e.leaseId -Reason 'test 5e done'
 
+  # 5i (2027-01-01). A land from a HOST-LESS process - a job-start job, a scheduled task: no session in the
+  #     environment and no agent host among its ancestors, so its key is process-scoped (nostable-<pid>-<start>).
+  #     The pre-gate rents its slot through a CHILD `agentq lease`, which minted a key of its own: the land read the
+  #     slot as "no longer leased by this session", skipped the pre-gate and gated inside the land lock, and the
+  #     child `unlease` was refused as foreign, so the slot stayed held until a stale reclaim. Measured over 48 h:
+  #     34 of 88 in-lock land gates (codai 28, brivio 4, agentq 2), every one from a nostable-* lander.
+  git -C $repo fetch -q origin; git -C $repo checkout -q -B p5i origin/dev
+  Set-Content (Join-Path $repo 'p5i.txt') 'p5i'; git -C $repo add p5i.txt; git -C $repo commit -qm 'topic p5i'; git -C $repo push -q origin p5i 2>$null
+  git -C $repo checkout -q dev
+  $o = AsHostless { LandFrom $repo @('-Branch', 'p5i', '-Purpose', 'land p5i from a host-less process') }
+  $pre5i = @(Ev 'land-pregate-ok' 'p5i')
+  $land5i = if ($pre5i.Count) { "$($pre5i[0].session)" } else { '' }
+  $lease5i = @(Journal | Where-Object { $_.event -eq 'lease' -and "$($_.purpose)" -match 'land pre-gate for p5i' })
+  $rel5i = @(Ev 'land-pregate-slot-released' 'p5i')
+  Check '5i a host-less land runs under a process-scoped key' ($land5i -match '^nostable-\d+-\d+$') "session=[$land5i] || $o"
+  Check '5i ... its pre-gate slot is leased under the LAND''s key, not a child''s' ($lease5i.Count -eq 1 -and "$($lease5i[0].session)" -eq $land5i) ("lease=" + (($lease5i | ForEach-Object { "$($_.session)" }) -join ',') + " land=$land5i")
+  Check '5i ... so the pre-gate ran there, nothing was skipped, and it lands' ($code -eq 0 -and (Remote 'p5i.txt') -eq 'p5i' -and @(Gates 'land pregate p5i').Count -eq 1 -and @(Ev 'land-pregate-skipped' 'p5i').Count -eq 0 -and @(Ev 'land-pregate-slot-lost' 'p5i').Count -eq 0) $o
+  Check '5i ... the queue did not gate again' (@(Gates '^land gate p5i').Count -eq 0) ((Gates 'p5i') -join ' | ')
+  $held5i = if (Test-Path -LiteralPath $scratchDir) { @(Get-ChildItem -LiteralPath $scratchDir -Filter 'scratch-*.json' -File -ErrorAction SilentlyContinue) } else { @() }
+  Check '5i ... and the land gave the slot back itself (its child unlease is not foreign)' ($rel5i.Count -eq 1 -and $rel5i[0].exit -eq 0 -and $held5i.Count -eq 0) ("released=" + ($rel5i | ConvertTo-Json -Compress) + " held=" + (($held5i | ForEach-Object { $_.Name }) -join ','))
+
   # 6. a dirty CALLER slot is no longer a reason to skip the pre-gate: it rents the resettable scratch slot
   #    and gates the rebased result there (6b). It skips ONLY when no scratch can be had either - that is
   #    6, with the pool held full by the fixture. Measured 2026-11-23: 171 of the `land-pregate-skipped`
@@ -465,6 +498,43 @@ try {
   $eq9c = @(Ev 'land-gate-green-excluded-only' 'blocker9c')
   Check '9c one pre-gate round, main moved ONLY in .agentq/** -> the in-queue gate keeps the pre-gate verdict, and it lands' ($r9.parked -and $r9.exit -eq 0 -and (Remote 'p9c.txt') -eq 'blocker9c' -and @(Gates 'blocker9c').Count -eq 1 -and @(Gates '^land gate blocker9c').Count -eq 0) ("exit=$($r9.exit) gates=$((Gates 'blocker9c') -join ' | ') || $($r9.out)")
   Check '9c ... journaled: land-gate-green-excluded-only names the pre-gate tree and the excluded path' ($eq9c.Count -eq 1 -and $r9.ok.Count -eq 1 -and "$($eq9c[0].of)" -eq "$($r9.ok[0].tree)" -and @($eq9c[0].excludedOnly) -contains '.agentq/state.json') ($eq9c | ConvertTo-Json -Compress)
+  Cfg
+  }
+  if (InPart 'd') {
+  # 10. ADR 0038 D1 stage 1 (owner 2027-01-01): the land lock never runs a gate. Another land moves origin/dev WHILE the
+  #     pre-gate runs (fake-gate FAKE_GATE_ADVANCE_*, one pre-gate round), so the verdict is stale when the lock is
+  #     granted. Measured over 48 h: 40 of 88 in-lock gates were exactly this, each holding land:<repo> for the whole
+  #     gate (codai p50 473 s). Now the land hands the lock on at once, re-verifies OUTSIDE it and re-queues at the head
+  #     (10a); landReverifyMax 0 keeps the old in-lock gate (10b); past the bound the gate runs in the lock, so a land
+  #     never loops (10c).
+  # Its own slot: part d runs alone in the pool (the other parts' slots are not there).
+  $l10s = Slot 'p10s'
+  $adv = Join-Path $tmp 'adv'
+  git clone -q $bare $adv 2>$null; git -C $adv config core.autocrlf false
+  function Land10([string]$branch, [int]$times) {
+    git -C $l10s.path fetch -q origin; git -C $l10s.path checkout -q -B $branch origin/dev 2>$null; git -C $l10s.path reset -q --hard origin/dev
+    Commit $l10s "$branch.txt" $branch $branch
+    Remove-Item -LiteralPath "$adv.count" -ErrorAction SilentlyContinue
+    $env:FAKE_GATE_ADVANCE_FOR = "^land pregate $branch"; $env:FAKE_GATE_ADVANCE_CLONE = $adv; $env:FAKE_GATE_ADVANCE_TIMES = "$times"
+    try { LandFrom $l10s.path @('-Branch', $branch, '-Purpose', "land $branch") }
+    finally { foreach ($v in 'FAKE_GATE_ADVANCE_FOR', 'FAKE_GATE_ADVANCE_CLONE', 'FAKE_GATE_ADVANCE_TIMES') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue } }
+  }
+  Cfg ",`"landPregateRounds`":1"
+  $o = Land10 'p10a' 1
+  $rv10 = @(Ev 'land-reverify-outside' 'p10a')
+  Check '10a main moved under the pre-gate -> the land lands with NO gate inside the lock' ($code -eq 0 -and (Remote 'p10a.txt') -eq 'p10a' -and (Remote 'advance-1.txt') -ne '' -and @(Gates '^land gate p10a').Count -eq 0) ("gates=$((Gates 'p10a') -join ' | ') || $o")
+  Check '10a ... it left the lock once (land-reverify-outside, round 1 of 2, head marker written) and gated the new tip outside it' ($rv10.Count -eq 1 -and [int]$rv10[0].round -eq 1 -and [int]$rv10[0].max -eq 2 -and $rv10[0].marker -and @(Gates '^land pregate p10a').Count -eq 2) (($rv10 | ConvertTo-Json -Compress) + " gates=$((Gates 'p10a') -join ' | ')")
+  $rq10 = @(Journal | Where-Object { $_.event -eq 'land-requeue-head' -and "$($_.branch)" -eq 'p10a' })
+  Check '10a ... its second ticket re-queued at the HEAD, ranked from the first ticket''s queue time' ($rq10.Count -eq 1 -and "$($rq10[0].from)" -eq "$($rv10[0].ticket)") ($rq10 | ConvertTo-Json -Compress)
+  Check '10a ... and the tree that landed is the tree the second pre-gate judged' (@(GateTrees '^land pregate p10a').Count -eq 2 -and (GateTrees '^land pregate p10a')[1].tree -eq (git -C $repo rev-parse 'origin/dev^{tree}'))
+  Cfg ",`"landPregateRounds`":1,`"landReverifyMax`":0"
+  $o = Land10 'p10b' 1
+  $fb10 = @(Ev 'land-gate-fallback' 'p10b')
+  Check '10b landReverifyMax 0 -> the gate runs inside the lock as before, and says why' ($code -eq 0 -and (Remote 'p10b.txt') -eq 'p10b' -and @(Gates '^land gate p10b').Count -eq 1 -and @(Ev 'land-reverify-outside' 'p10b').Count -eq 0 -and $fb10.Count -eq 1 -and "$($fb10[0].why)" -match 'landReverifyMax is 0') (($fb10 | ConvertTo-Json -Compress) + " || $o")
+  Cfg ",`"landPregateRounds`":1,`"landReverifyMax`":1"
+  $o = Land10 'p10c' 2
+  $fb10 = @(Ev 'land-gate-fallback' 'p10c')
+  Check '10c main moved under BOTH pre-gates, landReverifyMax 1 -> one round outside, then the gate runs in the lock, and it lands' ($code -eq 0 -and (Remote 'p10c.txt') -eq 'p10c' -and @(Ev 'land-reverify-outside' 'p10c').Count -eq 1 -and @(Gates '^land pregate p10c').Count -eq 2 -and @(Gates '^land gate p10c').Count -eq 1 -and $fb10.Count -eq 1 -and "$($fb10[0].why)" -match 're-verified outside the lock 1 time') (($fb10 | ConvertTo-Json -Compress) + " gates=$((Gates 'p10c') -join ' | ') || $o")
   Cfg
   }
   if (InPart 'c') {
