@@ -1,5 +1,5 @@
 ﻿# Focused acceptance check for the resident hook (run after ANY change to hookc4/resident-server).
-#   pwsh -NoProfile -File verify-resident.ps1 [-N 5] [-BindMs 30000] [-CheckSource]
+#   pwsh -NoProfile -File verify-resident.ps1 [-N 5] [-BindMs 30000] [-CheckSource] [-KeepScratch]
 #       [-SourceRoot <resident dir|repo root>] [-AllowUnprovenSource]
 # Prints ONE verdict block and writes its scratch (the report plus the per-case captures) under %TEMP%.
 # Asserts, in this order:
@@ -35,7 +35,7 @@
 # must reproduce the classic command: with the server down (it literally runs it).
 [CmdletBinding()]
 param([int]$N = 5, [int]$TimeoutMs = 10000, [int]$DeadlineMs = 3000, [int]$BindMs = 30000,
-    [string]$SourceRoot = '', [switch]$AllowUnprovenSource, [switch]$CheckSource)
+    [string]$SourceRoot = '', [switch]$AllowUnprovenSource, [switch]$CheckSource, [switch]$KeepScratch)
 $ErrorActionPreference = 'Continue'
 $here = $PSScriptRoot
 # 2026-11-29: scratch used to be written BESIDE THIS SCRIPT, i.e. inside ~\.copilot\hooks\resident\ on an
@@ -44,10 +44,8 @@ $here = $PSScriptRoot
 # accumulate. It now goes to a per-process directory under %TEMP%, announced in the report so the
 # evidence is still findable. `server.log` is deliberately NOT part of this: the HOST writes that beside
 # resident-server.ps1, cases 2 and 6 read it from there, and the runbook documents it as the only place a
-# served request is visible.
-$scratch = Join-Path ([IO.Path]::GetTempPath()) ("verify-resident-" + $PID)
-[void][IO.Directory]::CreateDirectory($scratch)
-$out  = Join-Path $scratch 'verify-resident.out.txt'
+# served request is visible. The directory is created where the measurement starts (below the freshness gate),
+# and a run where every case passed removes it unless -KeepScratch is given.
 $L = [System.Collections.Generic.List[string]]::new()
 function W($s) { $L.Add([string]$s) }
 
@@ -175,7 +173,12 @@ if ($CheckSource) {
 }
 
 # The run's own scratch location, printed with the verdict: the captures are no longer written beside
-# this script, so a reader needs the path to trace a number back to the file it came from.
+# this script, so a reader needs the path to trace a number back to the file it came from. Created HERE and not
+# at the top: the freshness refusal (exit 9) and -CheckSource (exit 0) measure nothing, and the `resident
+# freshness` suite runs both paths - each run left an empty directory in %TEMP% (46 of the 54 found on 2027-01-01).
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ("verify-resident-" + $PID)
+[void][IO.Directory]::CreateDirectory($scratch)
+$out  = Join-Path $scratch 'verify-resident.out.txt'
 W ("verify-resident scratch: " + $scratch)
 
 # The corpus budget is deliberately GENEROUS. It measures the DECISION, not latency, and this machine's
@@ -599,7 +602,12 @@ Stop-Matched '*dummy-silent*'
 W ''
 W ("VERDICT corpus={0}/{1} parity={2} classicUnchanged={3} pipeUsed={4} deny={5} fallback={6} deadline={7} encOnly={8} installedForm={9} emptyPayload={10} rudeClient={11} concurrent={12}" -f `
     ($corpus.Count - $bad.Count), $corpus.Count, $parity, $wantOk, $noFallback, $denyOk, $downOk, $deadlineOk, $enc, $bareOk, $emptyOk, $rudeOk, $concOk)
-W ("  ALL PASS: {0}" -f ($parity -and $wantOk -and $noFallback -and $denyOk -and $downOk -and $deadlineOk -and $bareOk -and $emptyOk -and $rudeOk -and $concOk))
+$allPass = $parity -and $wantOk -and $noFallback -and $denyOk -and $downOk -and $deadlineOk -and $bareOk -and $emptyOk -and $rudeOk -and $concOk
+W ("  ALL PASS: {0}" -f $allPass)
 Restore-LiveHookServers
+# A failed case keeps its captures for the reader; a green run has nothing left to trace.
+$dropScratch = $allPass -and -not $KeepScratch
+if ($dropScratch) { W 'verify-resident scratch removed: every case passed (-KeepScratch keeps the captures)' }
 $L | Set-Content -LiteralPath $out -Encoding utf8
 Get-Content $out
+if ($dropScratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }

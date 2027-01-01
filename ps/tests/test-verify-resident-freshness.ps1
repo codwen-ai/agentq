@@ -189,6 +189,19 @@ try {
     Check '9 a fallback notice is excluded from the parity comparison' ($code -match 'hookc:\.\*falling back')
     $m9 = $concLine.Replace('($poolN -ge 2) -and ', '')
     Check '9 MUTATION: dropping the pool claim turns case 9 red, so it is not vacuous' (($m9 -cne $concLine) -and ($m9 -notmatch '\$poolN -ge 2')) $m9
+
+    # 10. an early exit leaves nothing in %TEMP% (2027-01-01: the scratch directory was created above the freshness
+    #     gate, so every -CheckSource run and every refusal of this suite left an empty verify-resident-<pid>).
+    $tmp10 = [IO.Path]::Combine($root, 'tmp10')
+    [void][IO.Directory]::CreateDirectory($tmp10)
+    $savedTemp = $env:TEMP; $savedTmp = $env:TMP
+    try {
+        $env:TEMP = $tmp10; $env:TMP = $tmp10
+        $r10a = Run-Verify $scriptPath @('-CheckSource', '-SourceRoot', $liveDir) $emptyDir
+        $r10b = Run-Verify $scriptPath @('-CheckSource', '-SourceRoot', $mutDir) $emptyDir
+    } finally { $env:TEMP = $savedTemp; $env:TMP = $savedTmp }
+    $left10 = @([IO.Directory]::GetDirectories($tmp10, 'verify-resident-*'))
+    Check '10 -CheckSource and a refusal leave no scratch directory behind' ($r10a.code -eq 0 -and $r10b.code -ne 0 -and $left10.Count -eq 0) "exit=$($r10a.code)/$($r10b.code) left=$($left10 -join ', ')"
 }
 finally {
     if ($null -ne $savedRepoRoot) { $env:AGENTQ_REPO_ROOT = $savedRepoRoot }

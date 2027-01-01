@@ -14,7 +14,8 @@
     - `ask` prints how many LIVE agents the address reaches (from the agent registry), so "asked" and
       "asked nobody" are different outcomes and the sender can tell them apart;
     - a non-read-only agentq call prints the number of open messages addressed to this session, throttled
-      to once per noticeMsgMin minutes, so nobody has to poll the journal.
+      to once per noticeMsgMin minutes, so nobody has to poll the journal. It counts the threads active in
+      the last noticeMsgMaxAgeHours (48; 0 = all), and a process-scoped session (nostable-*) gets no notice.
 
   Read: `agentq help ask`. Acting verbs: ask, reply, inbox. State: $Root/msgs, $Root/agents (read-only here).
 
@@ -45,10 +46,12 @@ function Read-MsgJson([string]$f) {
 # 1.5 s for the 822 messages Show-MessageNotices reads on every acting verb (2026-12-29); the batch costs 0.24 s. Same
 # files as `Get-ChildItem -Filter *.json -File` (hidden and system files left out), same types as Read-MsgJson, and
 # only dictionaries come back - a file that is not one JSON object is skipped, as a failed Read-MsgJson was.
-function Read-MsgDirRecords([string]$dir) {
+# -Since skips the files last written before it, unread: a message file is written when it is asked and on every
+# reply, so its time is never older than the thread's last activity (Get-MsgLastActivity).
+function Read-MsgDirRecords([string]$dir, [datetime]$Since = [datetime]::MinValue) {
   if (-not (Test-Path -LiteralPath $dir)) { return @() }
   $skip = [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System
-  $files = @([IO.DirectoryInfo]::new($dir).GetFiles('*.json') | Where-Object { -not ($_.Attributes -band $skip) })
+  $files = @([IO.DirectoryInfo]::new($dir).GetFiles('*.json') | Where-Object { -not ($_.Attributes -band $skip) -and $_.LastWriteTimeUtc -ge $Since })
   if (-not $files.Count) { return @() }
   $parsed = Read-AqJsonFiles ([string[]]@(foreach ($f in $files) { $f.FullName }))
   @(foreach ($r in $parsed) { if ($r -is [Collections.IDictionary]) { $r } })
@@ -384,15 +387,37 @@ function Show-Inbox {
   if ($Json) { ConvertTo-Json -InputObject @($rows) -Depth 6; return }
   Write-MsgList $rows $(if ($All) { 'total' } else { 'open' })
 }
+# The newest moment a thread moved: the ask, or its latest reply.
+function Get-MsgLastActivity($m) {
+  $t = ParseUtc $m['askedAt']
+  foreach ($a in @($m['answers'])) { if ($a -is [Collections.IDictionary] -and $a['at']) { $at = ParseUtc $a['at']; if ($at -gt $t) { $t = $at } } }
+  $t
+}
 # Delivery without polling: any non-read-only agentq call prints the count of open messages addressed to
 # this session, at most once per noticeMsgMin minutes (the file remembers when it last showed them).
 function Show-MessageNotices {
   try {
+    # A process-scoped session (nostable-<pid>-<start>) names ONE agentq process. job-start jobs and scheduled
+    # tasks are created through WMI or the task scheduler, which do not pass the agent's session id on, so every
+    # agentq call inside them is a new session: 593 of them on 2026-12-31. The rate-limit stamp below was never
+    # found again, so each of those calls read the whole store (~0.4 s at 877 messages), printed the line into a
+    # job log and left one more .notice-* file. Nothing can be addressed to such a session, and `agentq inbox`
+    # still lists every message for whoever asks.
+    if ("$Session" -like 'nostable-*') { return }
     $min = 10
+    # Only threads that moved in the last noticeMsgMaxAgeHours are counted (0 = all). On 2027-01-01 the store held
+    # 533 open messages and 493 of them were older than 48 h - broadcasts to a repo or `any` that nobody answers
+    # once the asker has gone - so the count was mostly old news, and every check read all 877 files.
+    # `agentq inbox` still lists every open message, whatever its age.
+    $maxAgeH = 48.0
     $cf = if ($env:AGENTQ_CONFIG) { $env:AGENTQ_CONFIG } else { Join-Path $PSScriptRoot 'agentq-config.json' }
     # `$null -ne` and not truthiness: 0 is a valid setting ("show it on every call"), and PowerShell reads a
     # bare 0 as false, which silently turned the knob off (caught by test-agentq-msgs.ps1).
-    try { $c = Get-Content -LiteralPath $cf -Raw | ConvertFrom-Json -AsHashtable; if ($c -and $null -ne $c['noticeMsgMin']) { $min = [int]$c['noticeMsgMin'] } } catch {}
+    try {
+      $c = Get-Content -LiteralPath $cf -Raw | ConvertFrom-Json -AsHashtable
+      if ($c -and $null -ne $c['noticeMsgMin']) { $min = [int]$c['noticeMsgMin'] }
+      if ($c -and $null -ne $c['noticeMsgMaxAgeHours']) { $maxAgeH = [double]$c['noticeMsgMaxAgeHours'] }
+    } catch {}
     # Deliberately NOT Get-MsgDir: that one creates the store, so attaching a notice to every verb made a
     # read-only-looking call mutate the coord tree ("whatif changed nothing" in test-agentq-prune.ps1).
     # No directory means no message can be addressed to me, so there is nothing to announce.
@@ -402,7 +427,8 @@ function Show-MessageNotices {
     if (Test-Path -LiteralPath $stamp) {
       try { if ((Now) - (ParseUtc ((Get-Content -LiteralPath $stamp -Raw).Trim())) -lt [TimeSpan]::FromMinutes($min)) { return } } catch {}
     }
-    $open = @(Get-AllMsgs | Where-Object { "$($_['state'])" -ne 'answered' } | Where-Object { Test-MsgMine $_ })
+    $cut = if ($maxAgeH -gt 0) { (Now).AddHours(-1 * $maxAgeH) } else { [datetime]::MinValue }
+    $open = @(Read-MsgDirRecords $dir $cut | Where-Object { $_['id'] -and "$($_['state'])" -ne 'answered' -and (Get-MsgLastActivity $_) -ge $cut } | Where-Object { Test-MsgMine $_ })
     if (-not $open) { return }
     [IO.File]::WriteAllText($stamp, (Iso (Now)), [Text.UTF8Encoding]::new($false))
     $newest = @($open | Sort-Object -Property @{ Expression = { ParseUtc $_['askedAt'] } } -Descending)[0]
