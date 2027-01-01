@@ -5,16 +5,9 @@ Small tool for the owner and for agents: version, whoami, list repositories, and
 
     %USERPROFILE%\.copilot\bin\forgejo.ps1
 
-The source is mirrored at `E:\gh\agentq\ps\bin\forgejo.ps1` (the agentq install-map
-source tree). It is not a key in `ps\install.ps1`'s `$map` yet: the install-wiring
-suite requires every map key to be a git-TRACKED file, and the files above were
-delivered without a commit. Add the two lines to `$map` in the same commit that
-tracks them:
-
-    'bin\forgejo.ps1' = 'bin\forgejo.ps1'
-    'bin\forgejo.md'  = 'bin\forgejo.md'
-
-Keep the live copy and the mirror byte-identical.
+The source is `E:\gh\agentq\ps\bin\forgejo.ps1` (the agentq install-map source tree).
+Both files are keys of `ps\install.ps1`'s `$map` since 2027-01-02, so `install.ps1`
+(and install-sync) deploys them: change the source and land it, never the live copy.
 
 ## API base (discovered 2027-01-01)
 
