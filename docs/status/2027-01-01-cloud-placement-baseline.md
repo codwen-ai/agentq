@@ -99,7 +99,7 @@ Re-measure with: `agentq-profile.ps1` (workspace sharing + land p50/p90), `sat-r
 ## 5. Remaining work, ranked (owners/anchors in the reports)
 
 1. **Runner busy-heartbeat** (successor ticket `c0351f39`): closes the cost-watch mid-job suspend class
-   (audit B SS5, D SS2). Then: record pooled gate verdicts in the gate cache (the pool half always runs
+  (audit B §5, D §2). Then: record pooled gate verdicts in the gate cache (the pool half always runs
    `-Only` -> "no verdict recorded"), one auto-retry on infra death, validate `ws-agentq-lx`.
 2. **Autoscaler pass lock** (audit D R1/R3/R4): scope the lock so the demand tick is not dead; write the
    loadmap on every pass and prune ghost entries; delete the stale top-level `autoscale/loadmap.json`
