@@ -3,7 +3,9 @@
 # `$since` filter, taking `agentq status`/`since` down fleet-wide (2026-11-29). Acceptance:
 #  (1) a malformed `ts` is SKIPPED, never thrown; the valid entries still show;
 #  (2) the writer refuses a non-ISO `ts` at write time and keeps the caller value under `stamp`;
-#  (3) the janitor no longer passes its stash stamp as `ts`.
+#  (3) the janitor no longer passes its stash stamp as `ts`;
+#  (4) every tool's own journal writer outlasts a short exclusive lock on the file and writes ONE JSON line, and
+#      returns instead of throwing when the lock outlasts its retries (2027-01-01).
 # Runs against THIS checkout (pass -Aq to point at another agentq.ps1), isolated in %TEMP%.
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'))
 $ErrorActionPreference = 'Continue'
@@ -68,6 +70,52 @@ try {
       Check 'the caller value is preserved under `stamp`, never lost' ($raw -match '"stamp":"20261123-045110"') "line=$raw"
     }
     Check 'the janitor no longer writes `ts = $row.ts`' (-not @(Select-String -LiteralPath $jan -Pattern 'ts = $row.ts' -SimpleMatch).Count) 'a caller still passes the stash stamp as ts'
+  }
+
+  # (4) 2027-01-01 10:33Z: a sharing violation on journal.jsonl threw out of agentq-cloud.ps1's Write-Journal, so a codai
+  #     cloud pre-gate was never submitted and its land gated inside land:codai. Readers hold the file too (the mutex only
+  #     orders the writers), and every tool below runs with ErrorActionPreference Stop. Each tool's own writer, extracted
+  #     by AST, must outlast a 1.2 s exclusive lock and write ONE JSON line, and must return, not throw, when the lock
+  #     outlasts its retries: the line is evidence, the operation goes on (agentq.ps1's Append-JournalLine, 2026-11-25).
+  Add-Type -TypeDefinition 'public static class JtsLock { public static System.Threading.Tasks.Task ReleaseAfter(System.IO.FileStream fs, int ms) { return System.Threading.Tasks.Task.Run(async () => { await System.Threading.Tasks.Task.Delay(ms); fs.Dispose(); }); } }'
+  $wdir = Join-Path $tmp 'wcoord'; New-Item -ItemType Directory -Force $wdir | Out-Null
+  $Journal = Join-Path $wdir 'journal.jsonl'; $CoordRoot = $wdir; $Session = 'probe'; $Utf8 = $utf8
+  $script:JournalMutex = [Threading.Mutex]::new($false, 'Global\agentq-journal-jts-' + [guid]::NewGuid().ToString('N'))
+  function Iso([datetime]$d) { $d.ToUniversalTime().ToString('o') }
+  $writers = @(
+    @{ file = 'agentq-cloud.ps1'; fn = 'Write-Journal' }
+    @{ file = 'devcloud-autoscale.ps1'; fn = 'Write-Journal' }
+    @{ file = 'shared-clone-janitor.ps1'; fn = 'Write-Journal' }
+    @{ file = 'agentq-sync.ps1'; fn = 'Write-JournalLine' }
+    @{ file = 'git-autosync.ps1'; fn = 'Write-DaemonJournal' }
+    @{ file = 'reap-terminals.ps1'; fn = 'Write-Reap' }
+  )
+  foreach ($w in $writers) {
+    # beside agentq.ps1 when installed (bin\), ps\devcloud\ for the autoscaler in the checkout
+    $wpath = @((Join-Path $binDir $w.file), (Join-Path (Split-Path $binDir -Parent) "devcloud\$($w.file)")) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    $wast = if ($wpath) { [System.Management.Automation.Language.Parser]::ParseFile($wpath, [ref]$null, [ref]$null) }
+    $wfn = @(if ($wast) { $wast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $w.fn }, $true) })
+    if ($wfn.Count -ne 1) { Check "$($w.file) defines $($w.fn) (extracted by AST)" $false "path=$wpath found=$($wfn.Count)"; continue }
+    Invoke-Expression $wfn[0].Extent.Text
+    foreach ($holdMs in 1200, 6000) {
+      $mark = "jts-$($w.file)-$holdMs"
+      $lock = [IO.File]::Open($Journal, 'OpenOrCreate', 'ReadWrite', 'None')
+      $release = [JtsLock]::ReleaseAfter($lock, $holdMs)
+      $threw = ''
+      try {
+        $ErrorActionPreference = 'Stop'
+        if ($w.fn -eq 'Write-Reap') { Write-Reap ([pscustomobject]@{ pid = 0; ageH = 0; privMB = 0; chat = '' }) $mark }
+        else { & $w.fn @{ event = 'journal-lock-probe'; reason = $mark } }
+      } catch { $threw = "$($_.Exception.Message)" } finally { $ErrorActionPreference = 'Continue' }
+      [void]$release.Wait(15000)
+      if ($holdMs -lt 4000) {
+        $hits = @([IO.File]::ReadAllLines($Journal) | Where-Object { $_.Contains($mark) })
+        $one = $false; if ($hits.Count -eq 1) { try { $one = [bool]($hits[0] | ConvertFrom-Json) } catch { $one = $false } }
+        Check "$($w.file) $($w.fn) outlasts a 1.2 s lock on the journal and writes its line as ONE JSON line" (-not $threw -and $one) "threw='$threw' lines=$($hits.Count) first='$(if ($hits.Count) { $hits[0] })'"
+      } else {
+        Check "$($w.file) $($w.fn) returns instead of throwing when the lock outlasts its retries" (-not $threw) "threw='$threw'"
+      }
+    }
   }
 }
 finally { Pop-Location; Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }

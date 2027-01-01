@@ -133,7 +133,11 @@ $reap = @($idle | Group-Object parent | ForEach-Object {
 function Write-Reap($r, [string]$how) {
   $line = @{ ts = [DateTime]::UtcNow.ToString('o'); session = 'reap-terminals'; event = 'reap-terminal'; pid = $r.pid; ageH = $r.ageH; privMB = $r.privMB; chat = $r.chat; how = $how } | ConvertTo-Json -Compress
   $m = [Threading.Mutex]::new($false, "Global\agentq-journal$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })")
-  try { try { [void]$m.WaitOne(5000) } catch [Threading.AbandonedMutexException] {}; [IO.File]::AppendAllText($Journal, $line + "`n", [Text.UTF8Encoding]::new($false)) } finally { try { $m.ReleaseMutex() } catch {}; $m.Dispose() }
+  try {
+    try { [void]$m.WaitOne(5000) } catch [Threading.AbandonedMutexException] {}
+    # A held journal must not stop the reap: retry ~4.3 s, then lose the line (agentq-cloud.ps1 Write-Journal, 2027-01-01).
+    for ($i = 1; $i -le 25; $i++) { try { [IO.File]::AppendAllText($Journal, $line + "`n", [Text.UTF8Encoding]::new($false)); break } catch { Start-Sleep -Milliseconds ([Math]::Min(25 * $i, 200)) } }
+  } finally { try { $m.ReleaseMutex() } catch {}; $m.Dispose() }
 }
 # same process as the one we judged idle? (pids are recycled)
 function Test-Same($r) { try { $g = Get-Process -Id $r.pid -ErrorAction Stop; [math]::Abs(($g.StartTime - $r.created).TotalSeconds) -le 2 } catch { $false } }
