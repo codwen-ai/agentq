@@ -151,6 +151,17 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A shared-write journal line names the CLI or app session that made it (2027-01-01, A18 follow-up).**
+  - The guard wrote `session = payload.session_id`, the VS Code key, into the `shared-write` and
+    `command-ticket-uses` lines and the blocked signal. The Copilot CLI and app runtime send `sessionId`, so every
+    line they caused carried an empty session. The first live app probe (session 310438ea, 11:08Z) was denied
+    twice in `E:\gh\codai` and journaled `"session":""` both times, so the offending agent could not be named.
+  - One `$script:GuardSid` (from `session_id`, else `sessionId`) now feeds those writers. The rules that already
+    read both keys (D2's holder and the chat keepalive) are unchanged. `.last.json` stays VS Code-only: it keys on
+    `hook_event_name`, not on the session key.
+  - `guard shared` suite: a CLI `create` line carries `cli-test`, and a VS Code line still carries its
+    `session_id`. Against the previous guard, only the CLI case fails.
+
 - **A land from a host-less process keeps its pre-gate slot (2027-01-01).**
   - A job-start job or a scheduled task has no session in its environment and no agent host among its ancestors, so
     its key is process-scoped (`nostable-<pid>-<start>`) - and every agentq child it spawned minted a key of its own.
