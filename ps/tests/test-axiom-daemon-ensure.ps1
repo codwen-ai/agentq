@@ -182,6 +182,8 @@ try {
   # older keeper) runs at Normal, so every run raises it - and keeps it: restarting does not cure that tail.
   $b = New-Box 'k-priority'
   $normal = Start-Fake $b
+  # A land gate runs this suite at BelowNormal and the fake inherits it: pin the scenario, a daemon started at Normal.
+  try { (Get-Process -Id $normal.Id).PriorityClass = 'Normal' } catch { }
   $before = (Get-Process -Id $normal.Id).PriorityClass
   $r = Invoke-Ensure $b
   $after = (Get-Process -Id $normal.Id -ErrorAction SilentlyContinue).PriorityClass
