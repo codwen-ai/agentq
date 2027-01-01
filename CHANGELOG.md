@@ -6,6 +6,12 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Added
 
+- **`forgejo.ps1` + `forgejo.md` are tracked and installed (2027-01-02, owner).** The Forgejo client for the homepi
+  server (`-Version`, `-Whoami`, `-List`, and `-DeleteRepo`, which refuses without an owner command ticket) was
+  delivered live on 2027-01-01 without a commit. Its untracked copies in the shared clone kept `ps\` dirty, so
+  install-sync refused every pass and the 5 suites of the lx portability slice never reached the live tree. Both files
+  are now `$map` keys, byte-identical to the live copies.
+
 - **The DECISION LOG: the user's answers to askQuestions / ask_user are recorded before the agent sees them, and
   come back after an interruption (2027-01-01, owner report).**
   - Why: VS Code's transcript keeps `success:true` for an askQuestions call and never the answers, `hookc-post.exe`

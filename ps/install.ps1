@@ -551,6 +551,11 @@ $map = [ordered]@{
   'tests\test-breakable-liveness.ps1' = 'bin\test-breakable-liveness.ps1'
   'tests\test-build-orphan-lock.ps1' = 'bin\test-build-orphan-lock.ps1'
   'tests\test-cloud-queue-report.ps1' = 'bin\test-cloud-queue-report.ps1'
+  # 2027-01-02: the Forgejo client (version / whoami / list, and the command-ticket-gated repo delete) and its doc.
+  # Both were delivered live on 2027-01-01 without a commit, so the untracked copies kept ps\ dirty and install-sync
+  # refused every pass; tracked and mapped in one commit ('install wiring' checks 3 and 13).
+  'bin\forgejo.ps1' = 'bin\forgejo.ps1'
+  'bin\forgejo.md' = 'bin\forgejo.md'
 }
 $dst = if ($env:AGENTQ_INSTALL_DIR) { $env:AGENTQ_INSTALL_DIR } else { Join-Path $env:USERPROFILE '.copilot' }
 # --- externally owned destinations (ADR 0036) ------------------------------------------------------------------
