@@ -84,6 +84,45 @@ if (-not (Test-Path -LiteralPath $stdEngine)) {
 $env:CODWEN_STANDARD = $stdRoot
 "AGENTQ-POOL-SUITES: CODWEN_STANDARD=$stdRoot (ledger engine present)"
 
+# ---- gitleaks, the scanner every backup / snapshot push must pass (2027-01-01) ----------------------
+# agentq pushes a slot backup, a wip snapshot or a cloud delta patch only after gitleaks passed it, and keeps
+# it on the machine when no gitleaks can run (SECURITY P0, ps/bin/agentq-secret-filter.ps1: fail closed).
+# Measured 2027-01-01 on ws-agentq-win: the pool box had no gitleaks, so six suites that push a backup
+# (secret filter, agentq v2, lease liveness, recover, autosync wip snapshot, land changelog) failed for the
+# BOX - 23 FAIL lines, every one "gitleaks is not available in this process". Provision the pinned release
+# ONCE per VM, verify its SHA-256 (the release's own checksums file) before it ever runs, and put it on
+# PATH - test-secret-filter.ps1 clears AGENTQ_GITLEAKS and finds the scanner the way production does - as
+# well as in AGENTQ_GITLEAKS, the seam Find-AqGitleaks reads first. Environment preparation, not a gate
+# relaxation: a scanner that cannot be provisioned is LOUD (exit 2).
+$glVersion = '8.30.1'
+$glPin = @{ file = "gitleaks_${glVersion}_linux_x64.tar.gz"; sha256 = '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb'; exe = 'gitleaks' }
+if ($IsWindows) { $glPin = @{ file = "gitleaks_${glVersion}_windows_x64.zip"; sha256 = 'd29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e'; exe = 'gitleaks.exe' } }
+$glDir = Join-Path (Join-Path $HOME '.gitleaks') $glVersion
+$glExe = Join-Path $glDir $glPin.exe
+function Test-PoolGitleaks([string]$Exe) {
+    if (-not $Exe -or -not (Test-Path -LiteralPath $Exe -PathType Leaf)) { return $false }
+    try { $v = @(& $Exe version 2>$null); return (-not $LASTEXITCODE -and "$($v | Select-Object -First 1)" -match '\d+\.\d+') } catch { return $false }
+}
+if (-not (Test-PoolGitleaks $glExe)) {
+    "AGENTQ-POOL-SUITES: gitleaks $glVersion (the scanner every backup push must pass) is absent - provisioning it into $glDir ..."
+    New-Item -ItemType Directory -Force -Path $glDir | Out-Null
+    $glArchive = Join-Path ([IO.Path]::GetTempPath()) ("aq-gitleaks-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '-' + $glPin.file)
+    try {
+        Invoke-WebRequest -Uri "https://github.com/gitleaks/gitleaks/releases/download/v$glVersion/$($glPin.file)" -OutFile $glArchive -UseBasicParsing -TimeoutSec 120
+        $glHash = (Get-FileHash -LiteralPath $glArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($glHash -ne $glPin.sha256) { "AGENTQ-POOL-SUITES: gitleaks $($glPin.file) has SHA-256 $glHash, not the pinned $($glPin.sha256) - refusing to run it (exit 2)."; exit 2 }
+        if ($IsWindows) { Expand-Archive -LiteralPath $glArchive -DestinationPath $glDir -Force }
+        else { & tar -xzf $glArchive -C $glDir gitleaks; & chmod +x $glExe }
+    } catch {
+        "AGENTQ-POOL-SUITES: gitleaks $glVersion could not be provisioned ('$($_.Exception.Message)') - the suites that push a backup cannot pass; refusing to run a gate that must fail (exit 2)."
+        exit 2
+    } finally { Remove-Item -LiteralPath $glArchive -Force -ErrorAction SilentlyContinue }
+    if (-not (Test-PoolGitleaks $glExe)) { "AGENTQ-POOL-SUITES: gitleaks $glVersion was provisioned into $glDir but does not run - refusing (exit 2)."; exit 2 }
+}
+$env:PATH = $glDir + [IO.Path]::PathSeparator + $env:PATH
+$env:AGENTQ_GITLEAKS = $glExe
+"AGENTQ-POOL-SUITES: AGENTQ_GITLEAKS=$glExe (gitleaks $glVersion, SHA-256 pinned; on PATH)"
+
 $runAll = Join-Path $root 'ps/tests/run-all.ps1'
 if (-not (Test-Path -LiteralPath $runAll)) { "AGENTQ-POOL-SUITES: no $runAll - refusing."; exit 2 }
 # -LogDir: run-all.ps1 writes one FULL log per suite under this dir. Without it they go to a

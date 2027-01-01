@@ -6,6 +6,64 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Changed
 
+- **The land lock does not run a gate when main moved after the pre-gate: the land re-verifies outside it (2027-01-01).**
+  - ADR 0038 D1, stage 1, as the owner chose it ("main always green; re-verify outside the lock, keeping the place at
+    the head"). Over 48 h, 40 of the 88 in-lock land gates (codai 38, agentq 2) ran only because `origin/<onto>` moved
+    after the topic's pre-gate had passed; each held `land:<repo>` for the whole gate (codai p50 473 s, p90 1,023 s)
+    while every other land of the repo waited. The tickets that gated in the lock had themselves waited p50 197 s;
+    the ones that found their verdict fresh waited p50 1 s.
+  - Such a land now hands the lock on at once, with nothing pushed: `Invoke-LandSet` journals `land-reverify-outside`
+    and returns exit 75, and `Invoke-Land` runs the topic again from the top. Its pre-gate judges the new tip outside
+    the lock, and its next ticket re-queues at the HEAD, ranked from its first queue time (the ADR 0029 head marker).
+  - Only where a pre-gate can judge the same content again: one topic, the holder's own, whose pre-gate passed in this
+    attempt and whose base really moved, with no ledger entry for the tree. A batch, a bisect, a skipped pre-gate and
+    `landReverifyMax` rounds (config, default 2; 0 = the old in-lock gate) keep the gate in the lock, journaled
+    `land-gate-fallback` with the reason, so every in-lock gate now says why it ran. A land is never less safe than
+    before (the pushed tree is still the gated tree) and never loops.
+  - `land pregate reverify` suite (`test-land-pregate.ps1 -Part d`, case 10, its own fixture so it runs in minutes): the
+    land lands with no gate in the lock and its second ticket re-queued at the head (10a), `landReverifyMax` 0 gates in
+    the lock as before (10b), and past the bound the gate runs in the lock (10c). `fake-gate.ps1` gains
+    `FAKE_GATE_ADVANCE_*`: another land moves `origin/<onto>` while a matching gate runs. The `land pregate*` entries of
+    the input map now declare `fake-gate.ps1`, which they all run.
+
+- **agentq's own land gate runs on the pool again (`landGate.agentq ... -Workspace agentq-win`, 2027-01-01).**
+  - Local since 2026-12-15 (`-LocalOnly`, after a wedged pool runner). On this workstation the local gate had become
+    the queue: 60-90 min per land at 100 % CPU and ~1,050 processes; one was reaped after 58 min, and every other
+    agentq land waited in `verify:agentq` (cap 1) behind it. The owner chose to validate one pool run and then switch:
+    this change landed on a gate that ran on `ws-agentq-win`. A lane with no live runner still falls back to the local
+    run (`gate.ps1`).
+  - The validation found one BOX red and fixed it: the pool box had no gitleaks, and agentq keeps a backup, a wip
+    snapshot or a delta patch on the machine when no gitleaks can scan it (fail closed, `agentq-secret-filter.ps1`), so
+    six suites that push a backup failed there for the box (secret filter, agentq v2, lease liveness, recover, autosync
+    wip snapshot, land changelog; 23 FAIL lines, every one "gitleaks is not available in this process").
+    `pool-suites.ps1` now provisions gitleaks 8.30.1 once per VM like the ledger engine: the release archive is verified
+    against the pinned SHA-256 from its checksums file before it ever runs, then put on PATH and in `AGENTQ_GITLEAKS`;
+    a scanner that cannot be provisioned exits 2. `land gate pool` pins the rule (mutation-checked).
+  - Two earlier validation runs died for the pool's infrastructure, not for a suite: a RUNNING `ws-agentq-win` whose
+    runner had been dead 15 h (heartbeat 55,147 s old; the heal reset it and the claimed job was lost), and a mid-job
+    suspend at 08:58:20Z by codai's `devcloud-cost-watch` (GCP audit log, `codai-scheduler@codai-inference`), which
+    counts a runner as busy only while its heartbeat is a `busy` one younger than 3 min - the runner writes that
+    heartbeat once, at claim time.
+
+- **agentq's land gate no longer widens to every suite for an input-map or `gateSuites` entry (2027-01-01).**
+  - `ps/bin/agentq-config.json` and `ps/bin/agentq-suite-inputs.ps1` are harness globals, so ANY edit of them ran all
+    ~110 gate suites - ~60 min on this host under load. A new suite usually edits all three harness tables (13 of the
+    68 commits on them in 30 days): measured 2027-01-01, the decision-capture land (one `gateSuites` line, one run-all
+    entry) ran the full list for 58 min and was reaped.
+  - The run-all table exception (2026-12-31) now has two siblings. An input-map edit confined to entries and comments
+    runs the entries it touched plus the map's declarers (`Get-AqInputMapDelta`). A config edit that changes nothing
+    but `gateSuites` (both sides parse and are equal with that key set aside) runs the suites a list gained plus the
+    suites that read the lists - they declare `ps/bin/agentq-config.json#gateSuites` - and not the suites that declare
+    the config for its other keys (`Get-AqConfigGateSuitesDelta`). Every changed harness global must read as
+    entries-only; anything else widens as before.
+  - The here-string / block-comment guard asks the PowerShell tokenizer: the plain text search refused the input map
+    because this module quotes `<#` itself; a text that does not parse is now unsafe too.
+  - Backtest on origin/main, 30 days: 17 of the 67 commits that touched the harness tables narrow further, 5,944 ->
+    4,848 suite runs; the decision-capture commit runs 29 of 110 suites instead of 110.
+  - `gate input selection` suite, section (h): gateSuites-only, another key, map entry, map global list, all three
+    tables as entries (narrows) and with another key (widens), a mutation that ignores other keys, and a drift check
+    that every suite whose test reads `gateSuites` declares the pseudo-path.
+
 - **The inbox line announces recent threads only, and a process-scoped session gets none (2027-01-01).**
   - The store held 877 messages, 533 of them open, and 493 of those open ones were older than 48 h: broadcasts to a
     repo or `any` that nobody answers once the asker has gone. The line counted them all, and every check read
@@ -41,6 +99,20 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     never a post server.
 
 ### Fixed
+
+- **A land from a host-less process keeps its pre-gate slot (2027-01-01).**
+  - A job-start job or a scheduled task has no session in its environment and no agent host among its ancestors, so
+    its key is process-scoped (`nostable-<pid>-<start>`) - and every agentq child it spawned minted a key of its own.
+    The pre-gate rents its slot through a child `agentq lease`: the land then read that slot as "no longer leased by
+    this session", skipped the pre-gate and ran the gate inside the land lock, and the child `unlease` was refused as
+    foreign, so the slot stayed held until a stale reclaim (~15 min). Over 48 h: 34 of the 88 in-lock land gates
+    (codai 28, brivio 4, agentq 2), every one from a `nostable-*` lander.
+  - A process whose key is process-scoped now exports it as `AGENTQ_SESSION`, so its agentq children keep its identity
+    (`agentq run` and `agentq commit` already did this for the command they run). Only the process that minted the
+    key journals `session-unstable`.
+  - `land pregate` suite, case 5i: a land with no session and no agent host (`AGENTQ_FAKE_NO_AGENT_HOST`, a test seam
+    in `Get-AgentHostPid`) leases its pre-gate slot under its own key, pre-gates there, does not gate in the queue and
+    gives the slot back itself.
 
 - **The AXIOM keeper no longer replaces a healthy daemon when the host is saturated, and three gate suites measure
   their subject instead of the host (2027-01-01, third round).**
