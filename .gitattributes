@@ -1,1 +1,7 @@
 * text=auto eol=lf
+# CHANGELOG.md merges as the union of both sides (git's built-in driver). Every topic adds its entry at the top of
+# "### Changed", so any two topics conflict there, and the land pre-gate predicts its tree with `git merge-tree`: on that
+# conflict it was skipped ("the merge onto the tip needs the land resolver") and the gate ran inside land:agentq
+# (2027-01-01 10:32:53Z, both lands of one session). The land's own picks already resolved it the same way
+# (Merge-UnionBytes: ours, then theirs). merge-tree reads this file from the clone's checkout, so it works once on main.
+CHANGELOG.md merge=union
