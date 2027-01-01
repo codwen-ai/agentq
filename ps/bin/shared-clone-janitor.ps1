@@ -80,9 +80,23 @@ WHAT ONE PASS DOES, per repo whose config marks it `sharedCloneMode=refuse` and 
 
   A stale ticket blocks a repo until agentq reaps it (any working verb does); that is deliberate — this
   tool never decides a held ticket is dead.
+
+GIT HEALTH (2027-01-01), every selected repo, every pass (not under -Prune):
+  WHY: E:\gh\codai carried objects\maintenance.lock from 2026-12-19 18:53 - the maintenance run that took it was
+  killed with its agent's job tree, and a killed process never removes its lock. `git maintenance run --auto` skips
+  SILENTLY while that file exists, so for 12 days nothing packed the repository: 274k loose objects (2.7 GB), 10k loose
+  refs, a commit-graph 1,915 commits behind, and `git log -1 -- <path>` at 0.8-10 s instead of ~0.1 s.
+  * A repo-wide maintenance lock (objects\maintenance.lock, gc.pid, objects\info\commit-graph.lock,
+    objects\info\commit-graphs\commit-graph-chain.lock, packed-refs.lock) older than -StaleLockMin (120) is removed
+    (journal `git-stale-lock-removed`; a dry run only reports it) when NO git whose SUBCOMMAND can hold that lock runs
+    anywhere on the machine - read per pass, fail-closed: an unreadable process list removes nothing. gc.pid is also
+    kept while the pid it names is a live git. `git fetch --prune` is a fetch, not a prune: subcommands are parsed.
+  * Loose objects are estimated the way `gc --auto` does (objects\17 x 256); above -LooseAlert (20000) the pass says so,
+    and -Apply journals `git-loose-objects-high` at most once a day per repo.
 Environment overrides (tests): SHARED_CLONE_JANITOR_LOG, SHARED_CLONE_JANITOR_BACKUP,
 SHARED_CLONE_JANITOR_PARK, SHARED_CLONE_JANITOR_COORD (also honours AGENTQ_HOME),
-SHARED_CLONE_JANITOR_AGENTQ, AGENTQ_CONFIG.
+SHARED_CLONE_JANITOR_AGENTQ, AGENTQ_CONFIG, SHARED_CLONE_JANITOR_GIT_CMDLINES (a file of git command lines read
+instead of the live process list, one per line).
 Log: ~/.codai/shared-clone-janitor.log (one line per action); Journal: <coord>\journal.jsonl.
 #>
 param(
@@ -106,6 +120,10 @@ param(
   [int]$MaxFiles = 50,
   # A dirty file written within this many seconds belongs to a live writer.
   [int]$LiveWriterSec = 900,
+  # Git health: a repo-wide maintenance lock older than this many minutes is stale (see GIT HEALTH above).
+  [int]$StaleLockMin = 120,
+  # Git health: the loose-object estimate above which the pass reports that maintenance is not keeping up.
+  [int]$LooseAlert = 20000,
   # Override the published commit subject / purpose (defaults name the repo and the path count).
   [string]$Message, [string]$Purpose
 )
@@ -692,6 +710,105 @@ function Invoke-Prune([string]$top) {
   $r.lines = $L.ToArray(); return $r
 }
 
+# ---------------------------------------------------------------- git health (see GIT HEALTH in the header)
+# Which subcommands can hold each repo-wide lock. A process that cannot take the lock never protects it.
+$GitLocks = [ordered]@{
+  'objects\maintenance.lock'                          = @('maintenance')
+  'gc.pid'                                            = @('gc', 'maintenance')
+  'objects\info\commit-graph.lock'                    = @('commit-graph', 'gc', 'maintenance')
+  'objects\info\commit-graphs\commit-graph-chain.lock' = @('commit-graph', 'gc', 'maintenance')
+  'packed-refs.lock'                                  = @('pack-refs', 'gc', 'maintenance')
+}
+$script:GitCmdlines = $null
+
+# The git subcommand of a command line: the first word after the executable that is not a global option.
+function Get-GitSubcommand([string]$cmdline) {
+  $words = @([regex]::Matches("$cmdline", '"[^"]*"|\S+') | ForEach-Object { $_.Value.Trim('"') })
+  for ($i = 1; $i -lt $words.Count; $i++) {
+    $w = $words[$i]
+    if ($w -in '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env') { $i++; continue }
+    if ($w.StartsWith('-')) { continue }
+    return $w.ToLowerInvariant()
+  }
+  ''
+}
+
+# Command lines of every git on the machine, read once per pass; $null when they cannot be read, and a caller
+# then removes nothing (fail-closed: an empty list must mean "no git runs", never "could not look").
+function Get-GitCmdlines {
+  if ($null -ne $script:GitCmdlines) { return ,$script:GitCmdlines }
+  try {
+    $list = if ($env:SHARED_CLONE_JANITOR_GIT_CMDLINES) {
+      @(Get-Content -LiteralPath $env:SHARED_CLONE_JANITOR_GIT_CMDLINES -ErrorAction Stop | Where-Object { "$_".Trim() })
+    } elseif ($IsWindows) {
+      @(Get-CimInstance Win32_Process -Filter "Name='git.exe'" -ErrorAction Stop | ForEach-Object { "$($_.CommandLine)" })
+    } else {
+      @(Get-Process -Name git -ErrorAction SilentlyContinue | ForEach-Object { "$($_.CommandLine)" })
+    }
+    $script:GitCmdlines = [string[]]@($list)
+  } catch { return $null }
+  ,$script:GitCmdlines
+}
+
+function Invoke-GitHealth([string]$top) {
+  $L = [Collections.Generic.List[string]]::new()
+  $r = @{ code = 0; removed = 0; lines = @() }
+  $name = (Split-Path $top -Leaf).ToLowerInvariant()
+  # The main clone's .git is a directory; a linked worktree's is a file and shares the main clone's locks.
+  $gd = Join-Path $top '.git'
+  if (-not (Test-Path -LiteralPath $gd -PathType Container)) { $r.lines = @(); return $r }
+
+  foreach ($rel in $GitLocks.Keys) {
+    $f = Join-Path $gd $rel
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { continue }
+    $ageMin = [int]([DateTime]::Now - (Get-Item -LiteralPath $f).LastWriteTime).TotalMinutes
+    if ($ageMin -lt $StaleLockMin) { continue }
+    $cmds = Get-GitCmdlines
+    if ($null -eq $cmds) {
+      $L.Add("   git-health: $rel is $ageMin min old - kept, the git process list could not be read"); $r.code = 3; continue
+    }
+    $holders = @($cmds | Where-Object { (Get-GitSubcommand $_) -in $GitLocks[$rel] })
+    if ($rel -eq 'gc.pid') {
+      $gcPid = 0
+      if ("$(Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue)".Trim() -match '^(\d+)') { $gcPid = [int]$Matches[1] }
+      $p = if ($gcPid) { Get-Process -Id $gcPid -ErrorAction SilentlyContinue } else { $null }
+      if ($p -and $p.ProcessName -match '^git') { $holders += "pid $gcPid (live git)" }
+    }
+    if ($holders.Count) {
+      $L.Add("   git-health: $rel is $ageMin min old - kept, a git that can hold it is running ($($holders.Count))"); continue
+    }
+    if ($dry) {
+      $L.Add("   git-health: stale $rel ($ageMin min, no git holds it) - would remove (dry run)"); $r.code = 3; continue
+    }
+    try {
+      Remove-Item -LiteralPath $f -Force -ErrorAction Stop
+      $r.removed++
+      $L.Add("   git-health: removed stale $rel ($ageMin min, no git held it)")
+      Write-Log $top "git-health: removed stale $rel ($ageMin min)"
+      Write-Journal @{ event = 'git-stale-lock-removed'; repo = $name; lock = $rel; ageMin = $ageMin; tool = 'shared-clone-janitor' }
+    } catch {
+      $L.Add("   git-health: could not remove stale ${rel}: $($_.Exception.Message)"); $r.code = 1
+    }
+  }
+
+  $d17 = Join-Path $gd 'objects\17'
+  if (Test-Path -LiteralPath $d17 -PathType Container) {
+    $estimate = 256 * @([IO.Directory]::EnumerateFiles($d17) | Where-Object { [IO.Path]::GetFileName($_) -match '^[0-9a-f]{38}$' }).Count
+    if ($estimate -gt $LooseAlert) {
+      $L.Add("   git-health: ~$estimate loose objects (objects\17 x 256) above $LooseAlert - git maintenance is not keeping up")
+      $mark = Join-Path $CoordRoot "git-health\$name.loose-alert"
+      $recent = (Test-Path -LiteralPath $mark) -and (([DateTime]::Now - (Get-Item -LiteralPath $mark).LastWriteTime).TotalHours -lt 24)
+      if (-not $dry -and -not $recent) {
+        New-Item -ItemType Directory -Force (Split-Path $mark -Parent) | Out-Null
+        [IO.File]::WriteAllText($mark, "$estimate")
+        Write-Log $top "git-health: ~$estimate loose objects (> $LooseAlert)"
+        Write-Journal @{ event = 'git-loose-objects-high'; repo = $name; estimate = $estimate; threshold = $LooseAlert; tool = 'shared-clone-janitor' }
+      }
+    }
+  }
+  $r.lines = $L.ToArray(); return $r
+}
+
 # ---------------------------------------------------------------- config + selection
 $cfg = $null
 if (Test-Path -LiteralPath $CfgPath) { try { $cfg = Get-Content -LiteralPath $CfgPath -Raw | ConvertFrom-Json -AsHashtable } catch { $cfg = $null } }
@@ -724,10 +841,17 @@ $targets = @($selected | Where-Object { $_ } | Select-Object -Unique)
 "shared-clone-janitor: $(if ($dry) { 'DRY RUN (nothing will be touched)' } else { 'APPLY' }) - $($targets.Count) repo(s) selected, config $CfgPath"
 ''
 $rc = 0; $nClean = 0; $nSkip = 0; $nAct = 0; $nErr = 0; $nDedup = 0
-$nPruned = 0
+$nPruned = 0; $nLocks = 0
 foreach ($t in $targets) {
   $res = if ($Prune) { Invoke-Prune $t } else { Invoke-Repo $t }
   $res.lines | ForEach-Object { $_ }
+  if (-not $Prune) {
+    $gh = Invoke-GitHealth $t
+    $gh.lines | ForEach-Object { $_ }
+    $nLocks += $gh.removed
+    if ($gh.code -eq 1) { $rc = 1 }
+    elseif ($gh.code -eq 3 -and $rc -eq 0) { $rc = 3 }
+  }
   ''
   switch ($res.decision) {
     'clean' { $nClean++ }
@@ -743,6 +867,7 @@ foreach ($t in $targets) {
 $parts = if ($Prune) { @("$nPruned stash(es) dropped", "$($nSkip) kept/skipped$(if ($dry) { ' (dry run)' })") }
 else { @("$nClean clean", "$nAct acted", "$($nSkip) skipped$(if ($dry) { ' (or would act)' })") }
 if ($nDedup) { $parts += "$nDedup already salvaged" }
+if ($nLocks) { $parts += "$nLocks stale git lock(s) removed" }
 if ($nErr) { $parts += "$nErr error" }
 "shared-clone-janitor: $($targets.Count) repo(s) - $($parts -join ', ')"
 exit $rc
