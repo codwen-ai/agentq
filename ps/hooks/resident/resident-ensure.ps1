@@ -98,6 +98,18 @@ function Start-ResidentServer([string[]]$ServerArgs) {
 
 $hooksDir = Split-Path -Parent $here
 $active = @($roles | Where-Object { Test-Path -LiteralPath (Join-Path $hooksDir $_.Guard) })
+# verify-resident.ps1 owns the production pipe name while it runs (its installed-form case can only reach
+# codai-hookc) and restores the servers itself when it ends. A server started meanwhile would answer its calls
+# as if it were the copy under test. Its lock holds its pid; a lock whose process is gone, or older than a run
+# can last, is a run that was killed half way and is ignored.
+$verifyLock = Join-Path $here 'verify.lock'
+if (-not $Restart -and [IO.File]::Exists($verifyLock)) {
+    try {
+        $vp = [int]([IO.File]::ReadAllText($verifyLock).Trim())
+        $fresh = ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($verifyLock)).TotalMinutes -lt 15
+        if ($fresh -and $vp -gt 0 -and (Get-Process -Id $vp -ErrorAction SilentlyContinue)) { return }
+    } catch { }
+}
 $running = @()
 if ($Restart) {
     foreach ($p in Get-ResidentServers) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
