@@ -7,8 +7,9 @@
 #     app-blocked.jsonl;
 #   - silent (exit 0, no output) for: no question; a question only inside a fenced block; stop_hook_active (at most
 #     one forced turn per natural stop); a subagent's stop (parentAgentId); a stopReason other than end_turn; the
-#     turn's last ask_user round dismissed with no tool after it; a missing transcript, a missing classifier, a
-#     classifier without Get-ProseUserQuestion (an older codai install); an empty or malformed payload;
+#     turn's last ask_user round dismissed with no tool after it; a session whose tool baseline offers no ask_user; a
+#     missing transcript, a missing classifier, a classifier without Get-ProseUserQuestion (an older codai install);
+#     an empty or malformed payload;
 #   - the turn is the events after the LAST user.message: a dismissed round from an earlier turn exempts nothing, and
 #     a tool run after the dismissal ends the exemption;
 #   - with the REAL installed codai classifier (when it already exports Get-ProseUserQuestion) the verbatim ending of
@@ -60,6 +61,8 @@ function Ev-User([string]$t = 'go on') { [ordered]@{ type = 'user.message'; data
 function Ev-Say([string]$t) { [ordered]@{ type = 'assistant.message'; data = [ordered]@{ messageId = [guid]::NewGuid().ToString(); content = $t } } }
 function Ev-Start([string]$id, [string]$tool) { [ordered]@{ type = 'tool.execution_start'; data = [ordered]@{ toolCallId = $id; toolName = $tool; arguments = @{ question = 'Which one?' } } } }
 function Ev-Done([string]$id, [bool]$ok) { [ordered]@{ type = 'tool.execution_complete'; data = [ordered]@{ toolCallId = $id; success = $ok } } }
+# The runtime's record of the session's tools (the first lines of events.jsonl, measured 2027-01-01).
+function Ev-Baseline([string[]]$tools) { [ordered]@{ type = 'session.tool_baseline'; data = [ordered]@{ model = 'm'; surface = 'code-tab'; tools = @($tools | ForEach-Object { [ordered]@{ name = $_ } }) } } }
 
 # Runs the hook under Windows PowerShell 5.1 (the engine the registrar names) with the payload on stdin; stdout is
 # read as raw UTF-8 bytes, which is what the runtime receives.
@@ -107,6 +110,10 @@ try {
   Ok (Test-Silent (Invoke-AppStop (New-Payload $asks @{ parentAgentId = 'parent-1'; agentType = 'explore' }))) '2d a subagent''s stop: silent'
   Ok (Test-Silent (Invoke-AppStop (New-Payload $asks @{ stopReason = 'user_cancelled' }))) '2e a stopReason other than end_turn: silent'
   Ok (Test-Blocks (Invoke-AppStop (New-Payload $asks @{ stopReason = '' }))) '2f no stopReason at all still applies the rule'
+  $noAsk = New-Events @((Ev-Baseline @('powershell', 'view', 'edit')), (Ev-User), (Ev-Say $ending))
+  Ok (Test-Silent (Invoke-AppStop (New-Payload $noAsk))) '2g a session whose tool baseline offers no ask_user: silent (a forced turn could never ask)'
+  $withAsk = New-Events @((Ev-Baseline @('powershell', 'ask_user', 'view')), (Ev-User), (Ev-Say $ending))
+  Ok (Test-Blocks (Invoke-AppStop (New-Payload $withAsk))) '2h a baseline that offers ask_user: the rule applies'
 
   # ---- 3. the last ask round of the turn -------------------------------------------------------------------------
   $dismissed = New-Events @((Ev-User), (Ev-Start 'q1' 'ask_user'), (Ev-Done 'q1' $false), (Ev-Say $ending))
