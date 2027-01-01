@@ -34,6 +34,10 @@ try {
     if ($age -ge 0 -and $age -lt 300000) { $hookStartMs = $age }
 } catch { }
 $script:stageSid = ''
+# Per-child ms (2027-01-01): the Stop row only had the total (p50 2.2 s, p90 7.4 s, max 21.7 s on 2027-01-01), so
+# which child cost what could not be read back. `parts` names each child that ran; `blockedBy` the one that answered.
+$script:stageParts = [ordered]@{}
+$script:stageBlocked = ''
 function Write-HookStageCost([string]$Kind) {
     if ($env:AGENTQ_NO_HOOK_COST -eq '1') { return }
     try {
@@ -42,7 +46,10 @@ function Write-HookStageCost([string]$Kind) {
         [void][IO.Directory]::CreateDirectory($dir)
         $now = [DateTime]::UtcNow
         $start = if ($null -ne $hookStartMs) { "$hookStartMs" } else { 'null' }
-        $line = '{{"ts":"{0}","kind":"{1}","ms":{2},"startMs":{3},"session":"{4}"}}' -f $now.ToString('o'), $Kind, [long]$hookSw.ElapsedMilliseconds, $start, $script:stageSid
+        $extra = ''
+        if ($script:stageParts.Count) { $extra = ',"parts":{' + ((@($script:stageParts.Keys) | ForEach-Object { '"{0}":{1}' -f $_, $script:stageParts[$_] }) -join ',') + '}' }
+        if ($script:stageBlocked) { $extra += ',"blockedBy":"' + $script:stageBlocked + '"' }
+        $line = '{{"ts":"{0}","kind":"{1}","ms":{2},"startMs":{3},"session":"{4}"{5}}}' -f $now.ToString('o'), $Kind, [long]$hookSw.ElapsedMilliseconds, $start, $script:stageSid, $extra
         $file = Join-Path $dir ("stage-{0}.jsonl" -f $now.ToString('yyyyMMdd'))
         $enc = New-Object Text.UTF8Encoding $false
         for ($try = 0; $try -lt 3; $try++) {
@@ -60,14 +67,18 @@ try {
     foreach ($blocker in 'no-permission-stop.ps1', 'fleet-stop-gate.ps1') {
         $path = Join-Path $PSScriptRoot $blocker
         if (-not (Test-Path $path)) { continue }
+        $partSw = [Diagnostics.Stopwatch]::StartNew()
         $out = & $path 2>$null
-        if ($out) { $out; exit 0 }
+        $script:stageParts[$blocker.Replace('.ps1', '')] = [long]$partSw.ElapsedMilliseconds
+        if ($out) { $script:stageBlocked = $blocker.Replace('.ps1', ''); $out; exit 0 }
     }
 
     foreach ($observer in 'copilot-signal.ps1', 'capture-handoff.ps1', 'nudge-parallel.ps1') {
         $path = Join-Path $PSScriptRoot $observer
         if (-not (Test-Path $path)) { continue }
+        $partSw = [Diagnostics.Stopwatch]::StartNew()
         try { [void](& $path 2>$null) } catch { }
+        $script:stageParts[$observer.Replace('.ps1', '')] = [long]$partSw.ElapsedMilliseconds
     }
 } catch { } finally { Write-HookStageCost -Kind 'stop' }
 exit 0
