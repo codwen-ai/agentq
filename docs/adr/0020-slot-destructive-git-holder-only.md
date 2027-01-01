@@ -270,3 +270,19 @@ What newly applies to app agents: every guard rule, hard blocks included.
 
 Rollback: `install-app-guard.ps1 -Remove`, or delete the file. New sessions start without the guard at once; a running
 session keeps it until it is restarted (P7).
+
+Live verification (2027-01-01 11:08Z). agentq 262816d4 was installed (drift 0, resident hosts restarted 11:03Z) and
+`codai-guard.json` was registered in the app's `COPILOT_HOME` at 11:06Z. A NEW app session (310438ea, cwd
+`E:\gh\codai`) then made eight scripted calls:
+
+| call                                                                 | result                                       |
+| -------------------------------------------------------------------- | -------------------------------------------- |
+| `view`, `grep`, `glob`, `git status` in the shared clone; `Get-Date` | allowed                                      |
+| `create` and `edit` of `AGENTS.md` in the shared clone               | denied (ADR 0004); the model read the reason |
+| `git -C <codai task-1> checkout --`, a slot another session holds    | denied (D2); `slot-git-refused` journaled    |
+
+- Latency, `hook.start` to `hook.end`, CPU at 100 %: p50 506 ms, min 311 ms, max 4.5 s (n = 8).
+- `hook-pre` itself took 24-369 ms. The two slow calls (2.5 s and 4.5 s) spent under 80 ms in it; the rest was
+  process start on the saturated host.
+- Found live: both `shared-write` lines carried an empty `session`, because the guard read `session_id` only. Fixed
+  in the follow-up: `$script:GuardSid` takes `session_id`, else `sessionId`.
