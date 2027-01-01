@@ -25,6 +25,7 @@ Status: accepted 2026-10-19 (owner decision via askQuestions: warn for 7 days, t
    - The 2026-11-22 warning for a `plan\*.csv` written in a refuse clone (the guard's "Rule B") is removed, because that write is now denied.
    - The deny names how to land a doc from the slot (`agentq publish ... -Onto main -Land`). It no longer advertises the owner-only `CODAI_SHARED_CLONE_WRITE_OK` escape.
    - The owner's manual edits never pass through the hook and are unaffected. The escape is unchanged, and an agent still cannot set it from a tool call.
+   - The same day, two edit shapes turned out never to reach the edit rule, for source as much as for docs. `multi_replace_string_in_file` keeps its paths in `tool_input.replacements[].filePath`, which the guard did not read (one of the two stranded docs was edited in place with it). The Copilot CLI runtime's `create` tool was not counted as an edit tool, so it left at the no-command exit. The guard now checks every `replacements[].filePath` (one shared-clone replacement refuses the whole call) and counts `create` as an edit tool (a CLI deny is exit 2).
 
 ## Consequences
 
@@ -44,5 +45,6 @@ Status: accepted 2026-10-19 (owner decision via askQuestions: warn for 7 days, t
 - In refuse mode these are denied: a doc (also journaled as `shared-write` with mode `refuse`, and also under Windows PowerShell 5.1), a root `README.md`, a plan CSV (nested or not), a non-CSV under `plan\`, and a doc in a nested clone with managed slots.
 - These stay silent or allowed: `.copilot-tmp`, a doc or plan CSV in a leased slot, a plan CSV outside a refuse clone, and a doc in a nested clone without slots.
 - Mutation-checked: the same suite run against the previous guard fails exactly the 7 deny cases.
+- Edit shapes: a `multi_replace_string_in_file` of a doc, a call with one shared-clone replacement among slot ones, and a CLI `create` of a doc or of source are denied; a `multi_replace_string_in_file` or CLI `create` inside a slot stays allowed. Mutation-checked: the suite run against dcf46a5f (the guard before the shape fix) fails exactly those 4 deny cases, and its 53 other checks pass.
 
 `test-guard.ps1`: the shared-clone section asserts the plan-CSV deny and the two silent halves, and it journals into a private `AGENTQ_HOME` so the now-journaled denials stay out of the real journal.

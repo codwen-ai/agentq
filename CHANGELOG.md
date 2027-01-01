@@ -20,11 +20,20 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     escape.
   - The 2026-11-22 warning for a `plan\*.csv` in a refuse clone (Rule B) is gone: that write is now denied.
   - The owner's manual edits never reach the hook and are unaffected.
+  - Two edit shapes never reached the rule at all, for source as much as for docs:
+    - `multi_replace_string_in_file` keeps its paths in `tool_input.replacements[].filePath`, which the guard did
+      not read. One of the two stranded docs was edited in place with it. Those paths are now checked, and one
+      shared-clone replacement refuses the whole call.
+    - The Copilot CLI's `create` tool was not an edit tool, so it left at the no-command exit. It is one now; a CLI
+      deny is exit 2.
   - `guard shared` suite:
     - Refuse mode denies a doc (journaled), a root `README.md`, plan CSVs, a non-CSV under `plan\`, and a doc in a
       nested clone with slots.
+    - Refuse mode denies a `multi_replace_string_in_file` of a doc, a call with one shared-clone replacement among
+      slot ones, and a CLI `create` of a doc or of source. The same shapes inside a slot stay allowed.
     - Slots, `.copilot-tmp`, non-refuse repos and repos without slots stay silent.
-    - The previous guard fails exactly the 7 deny cases.
+    - The previous guard fails exactly the 7 deny cases. The guard before the shape fix (dcf46a5f) fails exactly
+      the 4 new deny cases.
   - `guard` suite: the plan-CSV checks follow the new rule, and the fixture journals into a private `AGENTQ_HOME`.
 
 - **The inbox line announces recent threads only, and a process-scoped session gets none (2027-01-01).**
