@@ -1,5 +1,5 @@
 {
-  "exportedAt": "2027-01-01T05:32:22.300Z",
+  "exportedAt": "2027-01-01T05:47:10.228Z",
   "plans": [
     {
       "goal": "kodwen-n-xxx: flux complet de acces restrictionat per-user (KYC Stripe Identity -> formular de asumare EN obligatoriu, versionat -> evaluare AI scor+rezumat -> consola admin cu aprobare/respingere/re-evaluare -> grant per utilizator, inclusiv membri de echipa individuali); research -> decizii ADR -> build complet -> teste + proba live -> text legal aprobat de owner inainte de productie",
@@ -34,6 +34,13 @@
       "next": [],
       "sessionId": "9d78ad86-e823-4e54-b3b3-131bda1bd287",
       "updatedAt": "2026-12-30T16:48:44.111Z",
+      "version": 1
+    },
+    {
+      "goal": "Vendor-free mail: Stalwart ruleaza fara cheia vendorului; serverul nostru de licentiere emite si valideaza cheia 12 luni/nelimitat a platformei de mail; E2E live; apelant Bearer identificat; docs+memory actualizate; totul landat",
+      "next": [],
+      "sessionId": "aq-stalwart-vendorfree-0101",
+      "updatedAt": "2027-01-01T05:46:08.074Z",
       "version": 1
     },
     {
