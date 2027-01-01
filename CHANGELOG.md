@@ -4,6 +4,39 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ## [Unreleased] - ps scheduler v3 (ADR 0002)
 
+### Added
+
+- **The DECISION LOG: the user's answers to askQuestions / ask_user are recorded before the agent sees them, and
+  come back after an interruption (2027-01-01, owner report).**
+  - Why: VS Code's transcript keeps `success:true` for an askQuestions call and never the answers, `hookc-post.exe`
+    dropped the ask tools in C, and the Copilot app never reads `~/.copilot/hooks` (its own `COPILOT_HOME`). A chat cut
+    right after an answer resumed without the decision.
+  - `hooks/capture-decisions.ps1` (postToolUse, a `hook-post.ps1` child; `hookc4.c` forwards the ask tools) writes each
+    answered round to `~/.codai/decisions/<session>.jsonl` (D1, D2, ... per chat, written through, deduplicated by call)
+    and renders `<session>.md`; `hooks/lib/Decisions.ps1` holds the store, the parser (VS Code and Copilot CLI/app
+    payloads) and the renderer. Record and block are agent-core's `decision_log` (codai `agent-core.json`), the block
+    byte for byte: the spec's 9 samples render identically under Windows PowerShell 5.1 and PowerShell 7.
+  - `user-prompt-recover.ps1` shows the answers under each askQuestions step of a lost turn; `user-prompt-resume.ps1`
+    injects this chat's block on a resume word, before its plan and note.
+  - The Copilot app: `bin/install-app-hooks.ps1` registers `<COPILOT_HOME>/hooks/codai-decisions.json` (capture on
+    `ask_user`; `hooks/decisions-hook.mjs` on sessionStart / userPromptTransformed / preCompact, the block ahead of the
+    prompt). `install.ps1` keeps an existing registration current and never creates one.
+  - Found: under PowerShell 7 (the resident host) `JavaScriptSerializer` constructs and then fails every parse; the lib
+    uses it on the Desktop edition only, after a probe parse. And PowerShell 7's `ConvertFrom-Json` turned ISO-looking
+    strings into `[DateTime]` (a 2 h shift in the block, a date-like answer rewritten): the lib parses with
+    `-DateKind String`.
+  - Suite `decision capture` (in `gateSuites.agentq`), plus new cases in `recover hook`, `resume hook` and `hookc infra`.
+- **The Copilot app's agentStop hook: a turn that ends on a question left for the user in prose is sent back to ask it
+  through `ask_user` (2027-01-01, owner decision D3).**
+  - `hooks/app-stop.ps1`, registered by `bin/install-app-hooks.ps1` as the `agentStop` entry of `codai-decisions.json`.
+    The rule is codai's installed `StopClassifier.psm1` (`Get-ProseUserQuestion`, kind `question`), the same one the
+    VS Code Stop chain applies, so both hosts share one rule and one wording.
+  - At most one forced turn per natural stop (`stop_hook_active`); silent for a subagent, a non-`end_turn` stop, a
+    dismissed ask round, a session whose tool baseline offers no `ask_user`, and a missing or older classifier. Each
+    block appends to `~/.codai/stop-state/app-blocked.jsonl`.
+  - Reads the last 4 MB of `events.jsonl` raw: `Get-Content -Tail 4000` took 26.5 s on 15 MB under 5.1.
+  - Suite `app stop`, and case 12g in `decision capture`.
+
 ### Changed
 
 - **The land lock does not run a gate when main moved after the pre-gate: the land re-verifies outside it (2027-01-01).**

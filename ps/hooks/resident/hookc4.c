@@ -32,8 +32,9 @@
   a search, a short terminal). The client now answers those itself, in C, with no output: a post hook
   only reports (additionalContext), it never blocks, so skipping one is never a lost protection. It
   forwards a call ONLY when a script could act on it - an edit tool (the union of the post scripts'
-  name regexes), a terminal-like tool whose payload is big enough to trip the big-output nudge, or a
-  payload whose tool name it cannot read (conservative).
+  name regexes), an ask-the-user tool (capture-decisions.ps1, 2027-01-01), a terminal-like tool whose
+  payload is big enough to trip the big-output nudge, or a payload whose tool name it cannot read
+  (conservative).
 */
 #include <windows.h>
 #include <stdio.h>
@@ -251,15 +252,19 @@ static int read_tool_name(const char* s, char* out, size_t cap) {
 }
 
 /* Would ANY post script act on this payload? Mirrors their own early exits:
+     capture-decisions   an ask-the-user tool (VS Code vscode_askQuestions, Copilot ask_user, AskUserQuestion)
      post-create-format  ^(create_file|createFile|write_file|writeFile|create_new|WriteAllLines)$
      post-edit-verify    ^(create_file|apply_patch|edit_notebook_file)$
      big-output-nudge    terminal|shell|powershell|bash|command|exec (substring) AND output >= limit
    The nudge measures the RESPONSE in characters (possibly re-serialised, which can grow it), so the payload
-   is compared against HALF the limit: a false forward costs one resident round trip, a false skip a nudge. */
+   is compared against HALF the limit: a false forward costs one resident round trip, a false skip a nudge.
+   2027-01-01: the ask tools were dropped here, so the answers the user gave never reached a script; the VS Code
+   transcript does not keep them either, and a chat cut right after his answer resumed without his decisions. */
 static int post_wanted(const unsigned char* buf, size_t len) {
     char tool[128];
     if (!read_tool_name((const char*)buf, tool, sizeof tool)) return 1;
     for (char* c = tool; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
+    if (strstr(tool, "askquestion") || strstr(tool, "ask_question") || strstr(tool, "askuser") || strstr(tool, "ask_user")) return 1;
     static const char* edits[] = { "create_file", "createfile", "write_file", "writefile", "create_new",
                                    "writealllines", "apply_patch", "edit_notebook_file" };
     for (size_t i = 0; i < sizeof edits / sizeof edits[0]; i++) if (strcmp(tool, edits[i]) == 0) return 1;

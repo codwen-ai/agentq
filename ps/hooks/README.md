@@ -286,3 +286,107 @@ turns, size budget, surrogate filter, ASCII output, fleet-stop latch, subagent p
 `resume hook` suite, 8 new checks for the in-process recovery (any prompt, order before the note, intact
 turn, no time left, an ASCII answer with a Romanian note intact) and a mutation that drops the call,
 beside an unmodified control.
+
+## Round 26 — the user's answers are recorded before the agent sees them (owner, 2027-01-01)
+
+**Symptom.** An agent asks a decision (VS Code `askQuestions`, Copilot `ask_user`), starts working at
+once without writing the answer down, and when the chat is cut right after the answer, a "continua"
+resumes WITHOUT it - the last part of the conversation, questions and answers included, is gone. Same
+in the Copilot app (Code tab).
+
+**Cause (measured 2027-01-01).**
+
+1. VS Code's transcript logs the askQuestions call with its arguments and `tool.execution_complete
+   {success:true}` - never the answers - so Round 25's rebuilt turn had the questions and no decisions.
+   The chat store keeps them only in the `questionCarousel` part of its kind:0 snapshot (a 64 MB line),
+   which no hook can parse inside its budget.
+2. `hookc-post.exe` dropped every ask tool in C (`post_wanted`), so no postToolUse script ever saw an
+   answer - although the payload carries them: `tool_response` = `{"answers":{"<header>":{"selected":[..],
+   "freeText":..,"skipped":..}}}` plus appended `<PreToolUse-context>` blocks.
+3. The Copilot app runs the Copilot CLI runtime with its OWN `COPILOT_HOME`
+   (`%LOCALAPPDATA%\Microsoft\Copilot\User Data\CopilotCodingHome\<id>`) and never reads
+   `~/.copilot/hooks` (no app session ever reached hook-pre's cost log). It loads
+   `<COPILOT_HOME>\hooks\*.json` at session start; a probe session showed `sessionStart` additionalContext,
+   `userPromptTransformed` modifiedTransformedPrompt and `postToolUse` additionalContext all reach the
+   model, while `userPromptSubmitted` output is dropped and `preCompact` is notification-only.
+
+**Fix.**
+
+- `capture-decisions.ps1` (postToolUse) writes every answered round to the DECISION LOG before the
+  result goes back to the model: `~\.codai\decisions\<session>.jsonl` (one record per round, `D1`, `D2`, ...
+  per chat, written through to disk, deduplicated by tool call) and the rendered block `<session>.md`.
+  Outside `~\.codai\coord` on purpose (the coord dir is mirrored to the hub). Format, store and renderer:
+  `lib\Decisions.ps1` - the agent-core `decision_log` record (codai `packages/agent-core/spec/agent-core.json`)
+  the Codwen harnesses write too, and its `block`, byte for byte: the renderer is a line-for-line port of the
+  desktop one, and the spec's 9 normative samples render identically under 5.1 and 7 (suite case 13). The log
+  path is named beside the block, never inside it.
+  - VS Code and the standalone Copilot CLI: a child of `hook-post.ps1` (first in `$children`);
+    `hookc4.c` now forwards the ask tools. The answer tells the agent the decision is already saved.
+  - The Copilot app: `bin\install-app-hooks.ps1` writes ONE file, `<COPILOT_HOME>\hooks\codai-decisions.json`
+    (postToolUse matcher `ask_user|...` -> capture, `-Harness copilot-app`). It refuses `~/.copilot`:
+    VS Code and the CLI read every `*.json` there and VS Code already captures through hook-post.
+    `ps/install.ps1` keeps an existing registration current (`-IfRegistered`) and never registers one.
+- The decisions come back:
+  - VS Code, a lost turn (`user-prompt-recover.ps1`): under each askQuestions step, `the user answered
+    (decision Dn): ...`, and the instructions say such a step is done.
+  - VS Code, a resume word (`user-prompt-resume.ps1`): this chat's block, before its plan and note, keyed
+    by `session_id` only (never a sibling's), even where the workspace has no memory root.
+  - The Copilot app (`decisions-hook.mjs`, node - `userPromptTransformed` runs on every prompt and a
+    powershell.exe start cost 0.8-2.2 s under load here, node ~0.1 s): the block on `sessionStart` (a
+    resumed session), on a resume word (inside the app's `<tag>` wrappers), and on the first prompt after
+    a `preCompact` - ahead of the prompt, as agent-core's `reinject` rule says, so the user's own words stay
+    the last thing the model reads.
+
+**Found on the way.**
+
+1. Under **PowerShell 7** - the resident host's engine, where VS Code calls normally land -
+   `Add-Type System.Web.Extensions` and the `JavaScriptSerializer` constructor succeed and EVERY
+   `DeserializeObject` then throws (`System.Web.UI.WebResourceAttribute`). The first version picked it
+   there and captured nothing; every 5.1 check was green. The lib now takes it on the Desktop edition only,
+   after a probe parse, and the suite runs the dispatcher under both engines.
+2. Two PowerShell traps in one smoke run: a local `$question` silently overwrote the `$Question`
+   parameter (names are case-insensitive), and `return ,$list` into a caller's `@()` made the read-back
+   one element - the list itself - so dedupe and numbering saw nothing. List functions now emit plainly.
+3. The app wraps every prompt in `<browser_selection>`-style blocks before hooks see it, so a whole-prompt
+   resume-word match has to strip them first.
+4. PowerShell 7's `ConvertFrom-Json` turns every ISO-looking string into a `[DateTime]`: the block showed
+   `02:45Z` for an answer given at 04:45Z (this machine is +02:00), and a typed answer `2027-01-15T10:00:00`
+   was written back as `01/15/2027 10:00:00`. The lib parses with `-DateKind String` (7.5+; an older 7.x falls
+   back) and the stamp takes a `[DateTime]` as it is (cases 10c, 14; a mutation turns both red).
+
+**What this does not cover.** A compaction in the middle of a VS Code turn: the summary is model-written
+and VS Code ignores a PreCompact hook's output; the capture's note asks the agent to keep the decisions
+verbatim in any summary, and the next resume word brings the block back. Codwen's own harnesses implement
+the same record in the product code (agent-core `decision_log`).
+
+Evidence: `decision capture` suite (VS Code + Copilot shapes under 5.1, the dispatcher under 5.1 and 7,
+the node hook, the registrar, the agent-core samples under both engines, a mutation that drops the write);
+`recover hook` case Q; `resume hook` decision cases; `hookc infra` P1-P3 (post mode forwards the ask tools,
+drops a read in C).
+
+## Round 27 — a question left for the user in prose goes through the ask tool (owner decision D3, 2027-01-01)
+
+**Symptom.** Agents ended turns on questions written in prose ("... sunt ale tale?") followed by
+`Stare: BLOCAT - ...`, so the owner had to type a new prompt to answer, and a cut chat lost the question.
+One VS Code chat ended SIX times in a row on the same prose question.
+
+**Cause.** In VS Code, codai's Stop classifier returned `legit` for any BLOCKED status line with a reason
+before any ask check ran. The Copilot app had no stop rule at all.
+
+**Fix.** The rule lives in codai (`scripts/ops/vscode-hooks/lib/StopClassifier.psm1`: kind `question`,
+`Get-ProseUserQuestion`, checked before the closing contract). Here, `app-stop.ps1` is the Copilot app's
+`agentStop` entry in `codai-decisions.json` (`bin\install-app-hooks.ps1`). It reads the session's
+`events.jsonl`, takes the last assistant message of the turn, asks the INSTALLED codai classifier
+(`~\.copilot\hooks\lib\StopClassifier.psm1`; `CODAI_STOP_CLASSIFIER` overrides) for a question left in
+its prose and, when there is one, answers `{"decision":"block","reason":...}`: ask it through `ask_user`,
+then act on the answer in the same turn. Silent for a subagent's stop, for `stop_hook_active` (one forced
+turn per natural stop), for a stopReason other than `end_turn`, when the turn's last ask round was
+dismissed with nothing run after it, when the session's `session.tool_baseline` offers no `ask_user` (it
+does in interactive and autopilot sessions alike, measured), and whenever the classifier is missing or
+older than the rule.
+
+**Found on the way.** `Get-Content -Tail 4000` under Windows PowerShell 5.1 took 26.5 s on a 15 MB
+`events.jsonl` (the runtime allows 20); a raw read of the last 4 MB takes 129 ms, the whole hook 1.3 s.
+
+Evidence: `app stop` suite (a stub classifier isolates the plumbing; a mutation that drops the classifier
+call turns the block case silent; with the installed codai rule, the verbatim VS Code ending blocks).

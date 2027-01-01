@@ -38,6 +38,9 @@ $null = New-Item -ItemType Directory -Force -Path $transcripts, $chatSessions
 $aqHome = Join-Path $root 'agentq-state'
 $oldAqHome = $env:AGENTQ_HOME
 $env:AGENTQ_HOME = $aqHome
+# The decision log (lib\Decisions.ps1) prefers CODAI_DECISIONS_DIR: pin it inside the throwaway home too.
+$oldDecDir = $env:CODAI_DECISIONS_DIR
+$env:CODAI_DECISIONS_DIR = Join-Path $aqHome 'decisions'
 $oldNoCost = $env:AGENTQ_NO_HOOK_COST
 Remove-Item Env:AGENTQ_NO_HOOK_COST -ErrorAction SilentlyContinue
 $oldMax = $env:AGENTQ_RECOVER_MAX_CHARS
@@ -393,6 +396,36 @@ try {
   Silent 'a subagent prompt whose own user.message is not flushed yet is silent too' (Invoke-Hook (Payload $sidK $subPrompt))
   Write-Case $sidK $linesK $storeK
 
+  # ================= Q: an askQuestions step shows the answers the user gave (2027-01-01) ==================
+  # The transcript logs the call as success:true only; capture-decisions.ps1 wrote the answers to this chat's
+  # decision log (lib\Decisions.ps1) before the model saw them, keyed by the transcript's call id.
+  $askArgs = [ordered]@{ questions = @([ordered]@{ header = 'Scope'; question = 'How do I run it?'; options = @([ordered]@{ label = 'All in parallel' }, [ordered]@{ label = 'One after another' }) }) }
+  $ask = NewCall 'call_q1' 'vscode_askQuestions' $askArgs
+  $readQ = NewCall 'call_q2' 'read_file' ([ordered]@{ filePath = 'E:\x\plan.md' })
+  function LinesQ([string]$sid) {
+    @(
+      EvSession $sid 0
+      EvUser 'ASK-REQUEST-SENTINEL: plan the rollout' 1
+      EvStart 2
+      Round 3 'asking the owner' @($ask) @('ok')
+      Round 60 'ASK-AFTER-SENTINEL acting on the answer' @($readQ) @('cut')
+      EvUser 'continua' 100
+    )
+  }
+  function StoreQ([string]$sid) { @((StoreHead $sid), (StoreRequest 0 'ASK-REQUEST-SENTINEL: plan the rollout' 1), (StoreLost 0), (StoreDone 0 3 70), (StoreRequest 1 'continua' 100)) }
+  $sidQ = New-Sid
+  Write-Case $sidQ (LinesQ $sidQ) (StoreQ $sidQ)
+  $null = New-Item -ItemType Directory -Force -Path $env:CODAI_DECISIONS_DIR
+  $decLine = J ([ordered]@{ v = 1; id = 'D1'; ts = (Ts 5); harness = 'vscode'; session = $sidQ; cwd = $root; tool = 'vscode_askQuestions'; toolCallId = 'call_q1'; source = 'user'
+      items = @([ordered]@{ header = 'Scope'; question = 'How do I run it?'; options = @('All in parallel', 'One after another'); selected = @('All in parallel'); freeText = $ro; skipped = $false }) })
+  [IO.File]::WriteAllText((Join-Path $env:CODAI_DECISIONS_DIR "$sidQ.jsonl"), $decLine + "`n", $utf8)
+  $ctxQ = Get-Ctx (Invoke-Hook (Payload $sidQ 'continua'))
+  Has 'an askQuestions step of the lost turn shows the recorded answers' $ctxQ @('vscode_askQuestions', 'the user answered (decision D1): Scope: All in parallel', $ro, 'A question step that shows')
+  Like 'the answer sits right under its askQuestions step' $ctxQ 'vscode_askQuestions [^\n]*-> ok\n\s+the user answered \(decision D1\)'
+  $sidQ2 = New-Sid
+  Write-Case $sidQ2 (LinesQ $sidQ2) (StoreQ $sidQ2)
+  Has 'with no decision on file the step is listed and no answer is invented' (Get-Ctx (Invoke-Hook (Payload $sidQ2 'continua'))) @('vscode_askQuestions', 'ASK-AFTER-SENTINEL') @('the user answered', 'A question step that shows')
+
   # ================= L: the caller's time budget (the resume hook passes what is left of its timeout) =====
   Silent 'over its -BudgetMs the hook stops and says nothing' (Invoke-HookFile "$Hook -BudgetMs 1" (Payload $sidA))
   Has 'within its -BudgetMs it answers as usual' (Get-Ctx (Invoke-HookFile "$Hook -BudgetMs 120000" (Payload $sidA))) @($intro1, 'R1-SAID-SENTINEL', $outro)
@@ -436,6 +469,7 @@ try {
 }
 finally {
   if ($null -eq $oldAqHome) { Remove-Item Env:AGENTQ_HOME -ErrorAction SilentlyContinue } else { $env:AGENTQ_HOME = $oldAqHome }
+  if ($null -eq $oldDecDir) { Remove-Item Env:CODAI_DECISIONS_DIR -ErrorAction SilentlyContinue } else { $env:CODAI_DECISIONS_DIR = $oldDecDir }
   if ($null -eq $oldNoCost) { Remove-Item Env:AGENTQ_NO_HOOK_COST -ErrorAction SilentlyContinue } else { $env:AGENTQ_NO_HOOK_COST = $oldNoCost }
   if ($null -eq $oldMax) { Remove-Item Env:AGENTQ_RECOVER_MAX_CHARS -ErrorAction SilentlyContinue } else { $env:AGENTQ_RECOVER_MAX_CHARS = $oldMax }
   Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue

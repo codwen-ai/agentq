@@ -214,6 +214,10 @@ $script:AqSuiteInputMap = [ordered]@{
         'hookc infra'             = @('ps/hooks/**', 'ps/tests/test-hookc-infra.ps1')
         'post edit verify'        = @('ps/hooks/**', 'ps/tests/test-post-edit-verify.ps1')
         'guard ask closing'       = @('ps/hooks/**', 'ps/tests/test-guard-ask-closing.ps1')
+        # 2027-01-01 (owner D1-D3): the decision log - the capture hook through the real hook-post.ps1 dispatcher,
+        # the node hook and the Copilot app registrar in ps/bin - and the app's agentStop hook.
+        'decision capture'        = @('ps/hooks/**', 'ps/bin/install-app-hooks.ps1', 'ps/tests/test-capture-decisions.ps1')
+        'app stop'                = @('ps/hooks/**', 'ps/tests/test-app-stop.ps1')
         'research latch'          = @('ps/hooks/**')
         'cloud prewake'           = @('ps/bin/**', 'ps/tests/test-agentq-cloud-prewake.ps1')
         'dead takeover'           = @('ps/bin/**', 'ps/tests/test-agentq-dead-takeover.ps1')
