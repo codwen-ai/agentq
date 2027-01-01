@@ -4,6 +4,7 @@
 # 2026-12-15), and a plan/*.csv written in place got a warning (Rule B).
 # 2027-01-01 (owner): docs, plans, markdown and tracker CSVs are no longer exempt in a refuse clone - they
 # are denied like source, which retired Rule B. They stay silent in warn mode, in slots and without slots.
+# The same day, multi_replace_string_in_file's replacements[].filePath and the CLI's `create` reach the rule too.
 param([string]$Guard = (Join-Path $PSScriptRoot '..\hooks\guard-tooluse.ps1'))
 $ErrorActionPreference = 'Stop'
 $root = Join-Path ([IO.Path]::GetTempPath()) ('gsc-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
@@ -35,6 +36,14 @@ function Call([string]$tool, $ti, [string]$Exe = 'pwsh') {
   $j = @{ hook_event_name = 'PreToolUse'; tool_name = $tool; tool_input = $ti } | ConvertTo-Json -Compress -Depth 5
   $out = $j | & $Exe -NoProfile -ExecutionPolicy Bypass -File $Guard 2>$null
   [pscustomobject]@{ code = $LASTEXITCODE; out = ($out -join "`n") }
+}
+# The Copilot CLI runtime's shape as hook-pre.ps1 hands it on: toolName, the toolArgs string and the parsed toolInput.
+# No hook_event_name, so a deny is exit 2 with its reason on stderr (captured here).
+function CallCli([string]$tool, $ti) {
+  $ErrorActionPreference = 'Continue'
+  $j = @{ toolName = $tool; toolArgs = ($ti | ConvertTo-Json -Compress); toolInput = $ti; sessionId = 'cli-test' } | ConvertTo-Json -Compress -Depth 5
+  $out = $j | & pwsh -NoProfile -ExecutionPolicy Bypass -File $Guard 2>&1
+  [pscustomobject]@{ code = $LASTEXITCODE; out = (@($out | ForEach-Object { "$_" }) -join "`n") }
 }
 $r = Call 'replace_string_in_file' @{ filePath = "$root\repo\src\a.ts"; oldString = 'x'; newString = 'y' }
 Ok ($r.code -eq 0) 'shared source: allowed (exit 0)'; Ok ($r.out -match 'additionalContext' -and $r.out -match 'SHARED clone') 'shared source: advisory'
@@ -83,6 +92,22 @@ $r = Call 'create_file' @{ filePath = "$root\.wt\repo\task-1\docs\x.md"; content
 Ok ($r.out -notmatch 'SHARED clone') 'refuse: a doc in a leased slot stays writable'
 $r = Call 'replace_string_in_file' @{ filePath = "$root\.wt\repo\task-1\src\a.ts"; oldString = 'x'; newString = 'y' }
 Ok ($r.out -notmatch '"deny"') 'refuse: slot writable'
+# 2027-01-01: two edit shapes never reached this rule, for source as much as for docs. multi_replace_string_in_file
+# keeps its paths in replacements[].filePath (one stranded doc was edited in place with it), and the CLI runtime's
+# `create` was not an edit tool at all.
+$rep = { param($p) @{ filePath = $p; oldString = 'x'; newString = 'y'; explanation = 'x' } }
+$r = Call 'multi_replace_string_in_file' @{ explanation = 'x'; replacements = @(& $rep "$root\repo\docs\m.md") }
+Ok ($r.out -match '"permissionDecision":"deny"' -and $r.out -match 'docs\\\\m\.md') 'refuse: multi_replace_string_in_file of a doc is denied (replacements[].filePath)'
+$r = Call 'multi_replace_string_in_file' @{ explanation = 'x'; replacements = @((& $rep "$root\.wt\repo\task-1\src\a.ts"), (& $rep "$root\repo\src\a.ts")) }
+Ok ($r.out -match '"permissionDecision":"deny"' -and $r.out -match 'repo\\\\src\\\\a\.ts') 'refuse: one shared-clone replacement refuses the whole multi_replace call'
+$r = Call 'multi_replace_string_in_file' @{ explanation = 'x'; replacements = @(& $rep "$root\.wt\repo\task-1\docs\m.md") }
+Ok ($r.code -eq 0 -and $r.out -notmatch 'SHARED clone') 'refuse: multi_replace inside a slot stays writable'
+$r = CallCli 'create' @{ path = "$root\repo\docs\c.md"; file_text = 'x' }
+Ok ($r.code -eq 2 -and $r.out -match 'docs\\c\.md' -and $r.out -match 'sharedCloneMode=refuse') 'refuse: a CLI create of a doc is denied (exit 2)'
+$r = CallCli 'create' @{ path = "$root\repo\src\c.ts"; file_text = 'x' }
+Ok ($r.code -eq 2 -and $r.out -match 'src\\c\.ts') 'refuse: a CLI create of source is denied (exit 2)'
+$r = CallCli 'create' @{ path = "$root\.wt\repo\task-1\docs\c.md"; file_text = 'x' }
+Ok ($r.code -eq 0 -and $r.out -notmatch 'SHARED clone') 'refuse: a CLI create in a slot stays writable'
 $env:CODAI_SHARED_CLONE_WRITE_OK = '1'
 $r = Call 'replace_string_in_file' @{ filePath = "$root\repo\src\a.ts"; oldString = 'x'; newString = 'y' }
 if ($scPersisted) { "SKIP refuse + opt-out env: allowed, journaled as override (persisted override present)" } else { Ok ($r.out -notmatch '"deny"' -and (Lines)[-1].override -eq $true) 'refuse + opt-out env: allowed, journaled as override' }

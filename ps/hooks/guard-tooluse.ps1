@@ -234,7 +234,10 @@ $cmd = ''
 # (CI workflow edits, hook tests, docs) and pushed agents to write files through ad-hoc
 # scripts instead -- less safe, not more. Edit payloads skip command rules; the
 # whole-file clobber check at the bottom still applies to create_file.
-$isEditTool = $tool -match '^(apply_patch|applyPatch|replace_string_in_file|multi_replace_string_in_file|insert_edit_into_file|edit_file|editFile|create_file|createFile|write_file|writeFile|edit_notebook_file|str_replace_editor|Edit|MultiEdit|Write)$'
+# `create` (2027-01-01) is the Copilot CLI runtime's file-creation tool; its `edit` already matched `Edit` (-match
+# ignores case). Without it a CLI `create` was no edit tool, left at the no-command exit below, and could put any
+# file - source or doc - into a read-only shared clone unseen.
+$isEditTool = $tool -match '^(apply_patch|applyPatch|replace_string_in_file|multi_replace_string_in_file|insert_edit_into_file|edit_file|editFile|create_file|createFile|create|write_file|writeFile|edit_notebook_file|str_replace_editor|Edit|MultiEdit|Write)$'
 foreach ($p in 'command', 'input', 'args') {
   if ($payload.PSObject.Properties.Name -contains $p -and $payload.$p) {
     $cmd = "$($payload.$p)"; break
@@ -944,6 +947,14 @@ if ($isEditTool) {
     foreach ($k in 'filePath', 'path', 'file') { if ($container.PSObject.Properties.Name -contains $k -and $container.$k) { $wps.Add("$($container.$k)") } }
     if ($container.PSObject.Properties.Name -contains 'input' -and "$($container.input)") {
       foreach ($m in [regex]::Matches("$($container.input)", '\*\*\* (?:Update|Add|Delete) File: ([^\r\n]+)')) { $wps.Add($m.Groups[1].Value.Trim()) }
+    }
+    # multi_replace_string_in_file keeps its paths one level down, in replacements[].filePath. Unread, that tool
+    # edited source or docs in a refuse clone unseen (2027-01-01: one of the two stranded docs was edited in place
+    # with it).
+    if ($container.PSObject.Properties.Name -contains 'replacements') {
+      foreach ($rep in @($container.replacements)) {
+        if ($rep -and $rep -isnot [string] -and $rep.PSObject.Properties.Name -contains 'filePath' -and $rep.filePath) { $wps.Add("$($rep.filePath)") }
+      }
     }
   }
   # $wp stays the FIRST path: the older single-path readers use it.
