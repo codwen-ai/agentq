@@ -390,6 +390,10 @@ $map = [ordered]@{
   'hooks\decisions-hook.mjs' = 'hooks\decisions-hook.mjs'
   'bin\install-app-hooks.ps1' = 'bin\install-app-hooks.ps1'
   'tests\test-capture-decisions.ps1' = 'hooks\test-capture-decisions.ps1'
+  # 2027-01-01 (owner decision D3): the Copilot app's agentStop hook - a turn that ends on a question left for the user
+  # in prose is sent back to ask it through ask_user (the rule is codai's installed StopClassifier.psm1) - and its suite.
+  'hooks\app-stop.ps1' = 'hooks\app-stop.ps1'
+  'tests\test-app-stop.ps1' = 'hooks\test-app-stop.ps1'
   # 2026-11-29: the STOP-hook family was the last unmapped one -- it lived only in
   # ~\.copilot\hooks, so it was not in git and no fresh install could reproduce it.
   # Mirrored whole: the dispatched hook, its classifier module, capture-handoff

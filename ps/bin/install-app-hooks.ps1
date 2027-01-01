@@ -1,5 +1,6 @@
 <#
-  install-app-hooks.ps1 - register the DECISION LOG hooks for the Copilot app (the Code tab). 2027-01-01.
+  install-app-hooks.ps1 - register the DECISION LOG hooks for the Copilot app (the Code tab), and its stop rule: a
+  question left for the user in prose goes through ask_user. 2027-01-01.
 
   Why a separate registration. The Copilot app runs the Copilot CLI runtime with its OWN COPILOT_HOME
   (%LOCALAPPDATA%\Microsoft\Copilot\User Data\CopilotCodingHome\<id>), so it never reads ~/.copilot/hooks: measured
@@ -14,6 +15,9 @@
     sessionStart / userPromptTransformed / preCompact -> node decisions-hook.mjs <event>
         puts this session's decision block back on resume, on a resume word, and on the first prompt after a
         compaction. Node, because userPromptTransformed runs on EVERY prompt (~0.1 s vs 0.8-2.2 s for PowerShell).
+    agentStop -> powershell.exe app-stop.ps1
+        a turn that ends on a question left for the user in prose gets one more turn, told to ask it through ask_user
+        (owner decision D3, 2027-01-01; the rule is codai's installed StopClassifier.psm1). Once per turn end.
   No preToolUse entry: the runtime turns a preToolUse hook ERROR into a deny; every event used here fails open.
 
   usage: pwsh -NoProfile -File install-app-hooks.ps1 [-CopilotHome <dir>[,<dir>]] [-Check] [-Remove] [-IfRegistered]
@@ -23,7 +27,7 @@
     -Remove            delete codai-decisions.json from the targets
     -IfRegistered      rewrite only targets that already have the file: ps/install.ps1 runs this after an install so
                        the paths stay current, and never registers anything the owner did not
-    -HooksDir          where capture-decisions.ps1, decisions-hook.mjs and lib\Decisions.ps1 are (default
+    -HooksDir          where capture-decisions.ps1, decisions-hook.mjs, app-stop.ps1 and lib\Decisions.ps1 are (default
                        ~\.copilot\hooks, the installed copy)
   Refuses ~/.copilot as a target: VS Code AND the standalone Copilot CLI read every *.json in ~/.copilot/hooks, and
   VS Code already captures through hook-post.ps1, so a second registration there would run twice.
@@ -37,8 +41,9 @@ $fileName = 'codai-decisions.json'
 if (-not $HooksDir) { $HooksDir = Join-Path $env:USERPROFILE '.copilot\hooks' }
 $capture = Join-Path $HooksDir 'capture-decisions.ps1'
 $nodeHook = Join-Path $HooksDir 'decisions-hook.mjs'
+$appStop = Join-Path $HooksDir 'app-stop.ps1'
 if (-not $Remove) {
-  foreach ($f in @($capture, $nodeHook, (Join-Path $HooksDir 'lib\Decisions.ps1'))) {
+  foreach ($f in @($capture, $nodeHook, $appStop, (Join-Path $HooksDir 'lib\Decisions.ps1'))) {
     if (-not (Test-Path -LiteralPath $f)) { [Console]::Error.WriteLine("install-app-hooks: missing $f - install agentq first (ps/install.ps1)."); exit 3 }
   }
   if (-not $Node) { $cmd = Get-Command node -ErrorAction SilentlyContinue; if ($cmd) { $Node = $cmd.Source } }
@@ -81,6 +86,7 @@ if (-not $Remove) {
       sessionStart          = @(New-Entry $Node @($nodeHook, 'sessionStart') 10)
       userPromptTransformed = @(New-Entry $Node @($nodeHook, 'userPromptTransformed') 10)
       preCompact            = @(New-Entry $Node @($nodeHook, 'preCompact') 10)
+      agentStop             = @(New-Entry 'powershell.exe' @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $appStop) 20)
     }
   }
   $want = (($config | ConvertTo-Json -Depth 8) -replace "`r`n", "`n").Trim()

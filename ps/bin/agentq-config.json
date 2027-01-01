@@ -269,6 +269,7 @@
       "hook stop",
       "hook post",
       "decision capture",
+      "app stop",
       "post edit verify",
       "guard ask closing",
       "research latch",

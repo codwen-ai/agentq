@@ -363,3 +363,28 @@ Evidence: `decision capture` suite (VS Code + Copilot shapes under 5.1, the disp
 the node hook, the registrar, the agent-core samples under both engines, a mutation that drops the write);
 `recover hook` case Q; `resume hook` decision cases; `hookc infra` P1-P3 (post mode forwards the ask tools,
 drops a read in C).
+
+## Round 27 — a question left for the user in prose goes through the ask tool (owner decision D3, 2027-01-01)
+
+**Symptom.** Agents ended turns on questions written in prose ("... sunt ale tale?") followed by
+`Stare: BLOCAT - ...`, so the owner had to type a new prompt to answer, and a cut chat lost the question.
+One VS Code chat ended SIX times in a row on the same prose question.
+
+**Cause.** In VS Code, codai's Stop classifier returned `legit` for any BLOCKED status line with a reason
+before any ask check ran. The Copilot app had no stop rule at all.
+
+**Fix.** The rule lives in codai (`scripts/ops/vscode-hooks/lib/StopClassifier.psm1`: kind `question`,
+`Get-ProseUserQuestion`, checked before the closing contract). Here, `app-stop.ps1` is the Copilot app's
+`agentStop` entry in `codai-decisions.json` (`bin\install-app-hooks.ps1`). It reads the session's
+`events.jsonl`, takes the last assistant message of the turn, asks the INSTALLED codai classifier
+(`~\.copilot\hooks\lib\StopClassifier.psm1`; `CODAI_STOP_CLASSIFIER` overrides) for a question left in
+its prose and, when there is one, answers `{"decision":"block","reason":...}`: ask it through `ask_user`,
+then act on the answer in the same turn. Silent for a subagent's stop, for `stop_hook_active` (one forced
+turn per natural stop), for a stopReason other than `end_turn`, when the turn's last ask round was
+dismissed with nothing run after it, and whenever the classifier is missing or older than the rule.
+
+**Found on the way.** `Get-Content -Tail 4000` under Windows PowerShell 5.1 took 26.5 s on a 15 MB
+`events.jsonl` (the runtime allows 20); a raw read of the last 4 MB takes 129 ms, the whole hook 1.3 s.
+
+Evidence: `app stop` suite (a stub classifier isolates the plumbing; a mutation that drops the classifier
+call turns the block case silent; with the installed codai rule, the verbatim VS Code ending blocks).
