@@ -6,6 +6,27 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Changed
 
+- **The install rebuilds a stale hook client, the land stops claiming a narrowing it never made, the Stop row says
+  which child cost what, and `verify-resident`'s ask-marker case no longer depends on the last run
+  (2027-01-01, fourth round).**
+  - Hook client: `hookc.exe`/`hookc-post.exe` are build products and not in the install map, so a changed `hookc4.c`
+    arrived as text while the harness kept the old build (12-05 to 01-01 on this machine: 12-25's "an infrastructure
+    error fails open" never ran). `hooks\resident\ensure-client.ps1`, run by every real install, records which source
+    the clients were built from (`hookc.src-sha256`) and rebuilds them with `build-client.ps1`'s reproducible flags
+    when it differs; a running client is moved aside and removed once nothing runs it. Unchanged source: one hash.
+    No gcc: a WARNING, nothing touched. `hookc infra` G0-G5.
+  - Land: from 2026-12-16 the in-queue gate exported `AGENTQ_GATE_BASE_TREE` and printed "gate narrowed to the inputs
+    that moved since the pre-gate", but no gate read the variable (ADR 0019 item 5). Removed, with its journal events
+    and the `narrowed` field of `land-gate-ok`; nothing read them.
+  - Stop: the `stage-*.jsonl` row carries `parts` (ms per child that ran) and `blockedBy`. On 2027-01-01 Stop took
+    p50 2.2 s, p90 7.4 s, max 21.7 s with no way to attribute it; on a 45.6 MB transcript the children measured
+    no-permission-stop 380-779 ms, nudge-parallel 348-444 ms, capture-handoff 113-179 ms, copilot-signal 43-198 ms,
+    fleet-stop-gate 12-21 ms. The `hook stop` suite now runs under its own `AGENTQ_HOME`: it wrote its rows into the
+    machine's record, and a real STOP FLEET in force would have turned its clean case red.
+  - `verify-resident`: the guard sends its askQuestions reminder once per session per 10 minutes, so with one
+    session id the first of the two paths took it and the second came back silent (638 B, then 0 B, same payload).
+    Each path now asks as a new session, and the run removes the two stamps it left.
+
 - **The land lock does not run a gate when main moved after the pre-gate: the land re-verifies outside it (2027-01-01).**
   - ADR 0038 D1, stage 1, as the owner chose it ("main always green; re-verify outside the lock, keeping the place at
     the head"). Over 48 h, 40 of the 88 in-lock land gates (codai 38, agentq 2) ran only because `origin/<onto>` moved
