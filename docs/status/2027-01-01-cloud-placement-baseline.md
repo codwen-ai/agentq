@@ -58,15 +58,15 @@ B portability, C metrics, D fleet, E notification), each with its raw data besid
 
 ### 3.1 The split
 
-| day | cloud share of executions |
-|---|---|
-| 12-26 | 79.0 % |
-| 12-27 | 75.9 % |
-| 12-28 | 73.9 % |
-| 12-29 | 19.4 % |
-| 12-30 | 25.4 % |
-| 12-31 | 42.1 % |
-| 01-01 | 32.7 % |
+| day   | cloud share of executions |
+| ----- | ------------------------- |
+| 12-26 | 79.0 %                    |
+| 12-27 | 75.9 %                    |
+| 12-28 | 73.9 %                    |
+| 12-29 | 19.4 %                    |
+| 12-30 | 25.4 %                    |
+| 12-31 | 42.1 %                    |
+| 01-01 | 32.7 %                    |
 
 agentq's OWN work is the worst case: 0-5 cloud placements/day vs 9-40 local rows; on 01-01:
 `placement cloud=215 (agentq 5) / local=271 (agentq 29)`.
@@ -90,13 +90,13 @@ agentq's OWN work is the worst case: 0-5 cloud placements/day vs 9-40 local rows
 
 ## 4. Steer metrics (the five) and how to re-measure
 
-| metric | definition | source |
-|---|---|---|
-| `heavy_cloud_share` | cloud-done / (cloud-done + local done) for build:/verify: kinds, per day | journal `cloud-done` / `perf` `done` rows |
-| `queue_wait_p90` | per resource family (build:*, verify:*, gate:machine, land:*) | journal `queued`->`acquired` deltas; LAND ETA lines |
-| `local_cpu_hours_day` | local suite+gate CPU hours per day | `suite-seconds.json` + `perf` rows |
-| `lane_utilization` | busy minutes / running minutes per lane | `autoscale/_map/loadmap.json` + heartbeats |
-| `fallback_to_local` | count + reasons (cloud-refused, cloud-down, strict fail-closed) | `cloud-refused/`, `cloud-down/`, journal `cloud-failclosed` |
+| metric                | definition                                                               | source                                                      |
+| --------------------- | ------------------------------------------------------------------------ | ----------------------------------------------------------- |
+| `heavy_cloud_share`   | cloud-done / (cloud-done + local done) for build:/verify: kinds, per day | journal `cloud-done` / `perf` `done` rows                   |
+| `queue_wait_p90`      | per resource family (build:_, verify:_, gate:machine, land:*)            | journal `queued`->`acquired` deltas; LAND ETA lines         |
+| `local_cpu_hours_day` | local suite+gate CPU hours per day                                       | `suite-seconds.json` + `perf` rows                          |
+| `lane_utilization`    | busy minutes / running minutes per lane                                  | `autoscale/_map/loadmap.json` + heartbeats                  |
+| `fallback_to_local`   | count + reasons (cloud-refused, cloud-down, strict fail-closed)          | `cloud-refused/`, `cloud-down/`, journal `cloud-failclosed` |
 
 Instrumentation gaps to close (audit C): persist LAND depth samples; sample peak process concurrency;
 record `cpuSec` on cloud jobs; write a daily rollup file; keep a dated history of `suite-seconds`.
@@ -106,10 +106,10 @@ Re-measure with: `agentq-profile.ps1` (workspace sharing + land p50/p90), `sat-r
 ## 5. Remaining work, ranked (owners/anchors in the reports)
 
 1. **Runner busy-heartbeat** (successor ticket `c0351f39`): closes the cost-watch mid-job suspend class
-  (audit B §5, D §2). Then: record pooled gate verdicts in the gate cache (the pool half always runs
-  `-Only` -> "no verdict recorded"), one auto-retry on infra death. `ws-agentq-lx` validation: DONE
-  2027-01-01 with a NEGATIVE verdict (Windows-bound suites, see §2) - a portability pass over the ~30
-  failing suites is the prerequisite for ever using the Linux lane as a fallback.
+   (audit B §5, D §2). Then: record pooled gate verdicts in the gate cache (the pool half always runs
+   `-Only` -> "no verdict recorded"), one auto-retry on infra death. `ws-agentq-lx` validation: DONE
+   2027-01-01 with a NEGATIVE verdict (Windows-bound suites, see §2) - a portability pass over the ~30
+   failing suites is the prerequisite for ever using the Linux lane as a fallback.
 2. **Autoscaler pass lock** (audit D R1/R3/R4): scope the lock so the demand tick is not dead; write the
    loadmap on every pass and prune ghost entries; delete the stale top-level `autoscale/loadmap.json`
    (12-17) the hub still reads as a lane row.
@@ -131,5 +131,23 @@ Re-measure with: `agentq-profile.ps1` (workspace sharing + land p50/p90), `sat-r
 - `gate.ps1` without `-LocalOnly` still falls back to a LOCAL run when no lane can be woken: "cloud gate"
   in the config is not by itself a guarantee the gate left the machine - read the run's own log.
 
+## 7. Evening update (2027-01-01, owner-ticked round closed)
+
+- **Full gate on the pool, after today's lands**: job `20270101-183837-e20ddf` on ws-agentq-win -
+  `TOTAL sec=1415 suites=112 failed=0 skipped=0` / ALL SUITES PASS (exit 0, ~24 min). The land gate
+  path (pool, narrowed by input change) is the state of record as of this run.
+- **ws-agentq-lx portability slice 1**: 5 Windows-only gate suites now SKIP cleanly on Linux
+  (console flash catcher, hook post, agentq v3, agentq approve, lease spawns) using the
+  `run-all.ps1:657` `$isWinHost` idiom; Linux re-run job `20270101-174617-289546` = 5/5 PASS (was
+  exit 1); Windows full suite unchanged-green. The lx verdict itself is unchanged: NOT a gate
+  fallback until the remaining 69 suites are ported (top cause: `cmd /c rmdir` cleanup tails, 21
+  suites; the platform-aware cleanup idiom at `run-all.ps1:1061` is the cheap next slice).
+- **Hub placement section**: landed (`e2dc4c49df25`) and DEPLOYED live (revision
+  `codai-hub-00006-628`, `/api/health` version = the sha); the deploy needed the Cloud Build clamp
+  escape (local build + `CODAI_DEPLOY_USE_EXISTING_IMAGE=1`) - see docs/runbooks/platform-cutover.md 4a.
+- **Visual QA**: the post-deploy run 53156994188 failed on its 15-min cap; re-dispatched as
+  53182186899 for hub (546b73c30 -> e2dc4c49d).
+
 ---
+
 State of record for the 2027-01-01 placement round. Companion audits: `E:\gh\.scratch\clip-audit\{A,B,C,D,E}`.
