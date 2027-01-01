@@ -43,7 +43,9 @@ $realErr = [Console]::Error
 if (-not $raw) { exit 0 }
 
 # The children named literally, in order: the integrity and reachability suites read them from here.
-$children = @('big-output-nudge.ps1', 'post-create-format.ps1', 'post-edit-verify.ps1')
+# capture-decisions.ps1 (2027-01-01) goes first: it records the user's answers to an ask-the-user tool before the
+# model sees them, and it is the one child whose work must not wait behind a slow verifier.
+$children = @('capture-decisions.ps1', 'big-output-nudge.ps1', 'post-create-format.ps1', 'post-edit-verify.ps1')
 
 function Invoke-PostChild([string]$Name) {
   $path = Join-Path $PSScriptRoot $Name

@@ -118,6 +118,24 @@ try {
   try { if (-not $srvProc.HasExited) { Stop-Process -Id $srvProc.Id -Force -ErrorAction SilentlyContinue } } catch { }
   # The resident writes its log beside itself; a unique pipe name keeps it apart, and it is removed here.
   Get-ChildItem -LiteralPath (Split-Path (Resolve-Path $Server).Path) -Filter "server-$pipe-*.log*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
+  # G. post mode (2027-01-01): the ask-the-user tools now reach the post dispatcher (capture-decisions.ps1 records
+  #    the answers there); a read is still answered in C without starting anything. hookc picks post mode from an
+  #    explicit guard whose name contains "post"; no server on $noPipe, so a forwarded call runs the classic guard.
+  $postGuard = Join-Path $fx 'fake-post-guard.ps1'
+  [IO.File]::WriteAllText($postGuard, "`$null = [Console]::In.ReadToEnd(); '{""forwarded"":1}'")
+  $savedPayload = $payload
+  try {
+    $payload = '{"hook_event_name":"PostToolUse","tool_name":"vscode_askQuestions","tool_input":{"questions":[]},"tool_response":"{}"}'
+    $r = Invoke-Hookc @($postGuard, $noPipe)
+    Check 'G1 post mode forwards vscode_askQuestions to the dispatcher' ($r.out -match 'forwarded') "exit=$($r.code) out=$($r.out) err=$($r.err)"
+    $payload = '{"sessionId":"s","toolName":"ask_user","toolArgs":{"question":"q"},"toolResult":{"textResultForLlm":"User selected: a"}}'
+    $r = Invoke-Hookc @($postGuard, $noPipe)
+    Check 'G2 ... and the Copilot CLI ask_user' ($r.out -match 'forwarded') "exit=$($r.code) out=$($r.out) err=$($r.err)"
+    $payload = '{"hook_event_name":"PostToolUse","tool_name":"read_file","tool_input":{"filePath":"x"},"tool_response":"y"}'
+    $r = Invoke-Hookc @($postGuard, $noPipe)
+    Check 'G3 ... while a read is still dropped in C (the guard never runs)' ($r.code -eq 0 -and $r.out -notmatch 'forwarded' -and $r.err -notmatch 'falling back') "exit=$($r.code) out=$($r.out) err=$($r.err)"
+  } finally { $payload = $savedPayload }
 } finally {
   Remove-Item -LiteralPath $fx -Recurse -Force -ErrorAction SilentlyContinue
 }

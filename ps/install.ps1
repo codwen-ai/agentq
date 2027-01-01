@@ -379,6 +379,15 @@ $map = [ordered]@{
   'hooks\user-prompt-resume.ps1' = 'hooks\user-prompt-resume.ps1'
   # 2026-12-31: the crash-recovery UserPromptSubmit hook and (below, beside the resume suite) its suite.
   'hooks\user-prompt-recover.ps1' = 'hooks\user-prompt-recover.ps1'
+  # 2027-01-01: the DECISION LOG - the answers the user gives to askQuestions / ask_user, recorded before the model
+  # sees them (capture-decisions.ps1, a hook-post.ps1 child and the Copilot app's own postToolUse entry), the shared
+  # store + renderer the resume and recover hooks load, the app's node hook for sessionStart /
+  # userPromptTransformed / preCompact, and the registrar that writes the app's hooks file.
+  'hooks\capture-decisions.ps1' = 'hooks\capture-decisions.ps1'
+  'hooks\lib\Decisions.ps1' = 'hooks\lib\Decisions.ps1'
+  'hooks\decisions-hook.mjs' = 'hooks\decisions-hook.mjs'
+  'bin\install-app-hooks.ps1' = 'bin\install-app-hooks.ps1'
+  'tests\test-capture-decisions.ps1' = 'hooks\test-capture-decisions.ps1'
   # 2026-11-29: the STOP-hook family was the last unmapped one -- it lived only in
   # ~\.copilot\hooks, so it was not in git and no fresh install could reproduce it.
   # Mirrored whole: the dispatched hook, its classifier module, capture-handoff
@@ -1063,6 +1072,12 @@ if ($drift | Where-Object { $_ -in 'bin\agentq-sync.ps1', 'bin\agentq-probe.ps1'
 # running host still held the old text. resident-ensure.ps1 -Restart fixes that as part of the install.
 if ($drift | Where-Object { $_ -eq 'hooks\hook-pre.ps1' -or $_ -eq 'hooks\hook-post.ps1' -or $_ -like 'hooks\resident\*' }) {
   try { & (Join-Path $dst 'hooks\resident\resident-ensure.ps1') -Restart } catch { "WARNING: could not restart the resident hook server: $($_.Exception.Message)" }
+}
+# 2027-01-01: the Copilot app's decision-log registration (its own COPILOT_HOME\hooks\codai-decisions.json) names the
+# installed hook paths and node. Keep an EXISTING one current; never register anything new (-IfRegistered).
+$appHooks = Join-Path $dst 'bin\install-app-hooks.ps1'
+if (Test-Path -LiteralPath $appHooks) {
+  try { @(& $appHooks -IfRegistered -HooksDir (Join-Path $dst 'hooks')) | Where-Object { "$_" -match '^written' } } catch { "WARNING: install-app-hooks -IfRegistered: $($_.Exception.Message)" }
 }
 # legacy test that encoded the retired ad-hoc naming
 $old = Join-Path $dst 'hooks\test-worktree-tools.ps1'

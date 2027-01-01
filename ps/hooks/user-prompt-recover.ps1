@@ -43,6 +43,10 @@
        compacted) with their outcome -- ok / FAILED / INTERRUPTED (running when the turn died) / NOT RUN
        (requested, never started) --, the subagents launched, the output tail of the last terminal
        commands, the last reasoning, and what to do next.
+    5. (2027-01-01, owner report) Under each askQuestions step, the answers the user gave: the transcript
+       logs that call as `success:true` and nothing else, so a crash right after his answer rebuilt the
+       questions without the decisions. capture-decisions.ps1 wrote them to this chat's decision log
+       (lib\Decisions.ps1) before the model saw them; they are matched here by toolCallId.
 
   Silent (exit 0, no output) in every other case and on every error: empty or malformed stdin, another
   event, no transcript, an intact previous turn, a subagent's prompt, a run over -BudgetMs. A recovery hook
@@ -557,6 +561,17 @@ function Format-Segment($seg, [string]$request, $store, [int]$budget) {
       if ($state -eq 'NOT RUN') { $state = 'NOT RUN (requested, never started)' }
       if (Test-SubagentCall $c) { $what = "subagent $what" }
       [void]$lines.Add("   $what -> $state")
+      # 2027-01-01: the answers to an askQuestions round are NOT in the transcript (it logs success:true only);
+      # capture-decisions.ps1 wrote them to this chat's decision log when the user answered.
+      if ($script:decByCall.Count -gt 0 -and $script:decByCall.ContainsKey("$($c.id)")) {
+        $dec = $script:decByCall["$($c.id)"]
+        $answerParts = New-Object System.Collections.ArrayList
+        foreach ($it in @(Get-DecF $dec 'items')) {
+          $hd = "$(Get-DecF $it 'header')"
+          if ($hd) { [void]$answerParts.Add("${hd}: $(Format-DecAnswer $it)") } else { [void]$answerParts.Add((Format-DecAnswer $it)) }
+        }
+        [void]$lines.Add("      the user answered (decision $(Get-DecF $dec 'id')): $(Get-Clipped ($answerParts -join ' | ') 1500)")
+      }
       if ($termShown -lt 3 -and $c.state -ne 'NOT RUN' -and "$($c.name)" -match '(?i)terminal') {
         $t = Find-TerminalOutput $store $c.id
         if ($t -and $t.text) {
@@ -712,6 +727,26 @@ try {
   }
   if ($segments.Count -eq 0) { exit 0 }
 
+  # This chat's DECISION LOG (lib\Decisions.ps1), keyed by the transcript's toolCallId: Format-Segment shows the
+  # user's answers under each askQuestions step of the lost turn. No lib (a temp copy, an old install) = no answers.
+  $script:decByCall = @{}
+  try {
+    $decLib = Join-Path $PSScriptRoot 'lib\Decisions.ps1'
+    if ($PSScriptRoot -and [IO.File]::Exists($decLib)) {
+      . $decLib
+      foreach ($r in @(Read-DecisionRecords $sid)) {
+        $cid = "$(Get-DecF $r 'toolCallId')"
+        if ($cid) { $script:decByCall[$cid] = $r }
+      }
+    }
+  } catch { $script:decByCall = @{} }
+  $answeredAsk = $false
+  foreach ($entry in $segments) {
+    foreach ($round in @($entry.Seg.Rounds)) {
+      foreach ($c in @($round.calls)) { if ($script:decByCall.ContainsKey("$($c.id)")) { $answeredAsk = $true } }
+    }
+  }
+
   $max = 24000
   if ($env:AGENTQ_RECOVER_MAX_CHARS -match '^\d+$') { $max = [Math]::Max(4000, [int]$env:AGENTQ_RECOVER_MAX_CHARS) }
   $lastTs = Get-LocalClock $segments[0].Seg.LastTs
@@ -723,6 +758,9 @@ try {
   $outro = 'Continue that request from where it stopped. Steps marked ok happened: do not redo them unless you need their output again. A step marked INTERRUPTED or NOT RUN may have run partly or not at all, and a subagent marked INTERRUPTED may have left partial work: check the effect before relying on it. Background terminals or jobs started in that turn may still be running - check them before starting the same work again.'
   if (Test-FleetStopArmed) {
     $outro = 'A FLEET STOP IS IN FORCE (the owner armed fleet-stop.json): do NOT resume this work now - follow the fleet-stop instructions given with this prompt. Use this record for the handoff note: the steps marked ok are done; the ones marked INTERRUPTED or NOT RUN are what is left, and may have run partly.'
+  }
+  if ($answeredAsk) {
+    $outro += ' A question step that shows "the user answered (decision Dn)" is DONE: those answers are the user''s decisions, recorded when given - act on them and do not ask them again.'
   }
   # The intro and the instructions always survive; only the rebuilt rounds share what is left.
   $bodyMax = $max - $intro.Length - $outro.Length - 16

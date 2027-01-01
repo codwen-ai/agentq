@@ -416,6 +416,9 @@ $suites = [ordered]@{
   # 2026-12-31: the crash-recovery hook - when the extension host died mid-turn, VS Code keeps none of that
   # turn's tool calls; the hook rebuilds them from the chat's transcript on the next prompt.
   'recover hook'    = @('-File', (Join-Path $PSScriptRoot 'test-user-prompt-recover.ps1'))
+  # 2027-01-01: the decision log - capture of the user's askQuestions / ask_user answers before the model sees them,
+  # its store and renderer, the Copilot app's node hook and the app registrar.
+  'decision capture' = @('-File', (Join-Path $PSScriptRoot 'test-capture-decisions.ps1'), '-HookRoot', $hooks)
   'commit fast'     = @('-File', (Join-Path $PSScriptRoot 'test-agentq-commit-fast.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-12-30: `agentq merge` - a real two-parent merge in a slot (clean, or reconciled and verified path by path).
   'merge'           = @('-File', (Join-Path $PSScriptRoot 'test-agentq-merge.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))

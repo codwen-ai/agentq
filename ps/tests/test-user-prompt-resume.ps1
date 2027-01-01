@@ -65,6 +65,9 @@ $oldStopDir = $env:CODAI_STOP_STATE_DIR
 $env:CODAI_STOP_STATE_DIR = Join-Path $store 'stop-state'
 $oldNoCost = $env:AGENTQ_NO_HOOK_COST
 $env:AGENTQ_NO_HOOK_COST = '1'
+# The decision log (lib\Decisions.ps1) prefers CODAI_DECISIONS_DIR: pin it inside the throwaway store.
+$oldDecDir = $env:CODAI_DECISIONS_DIR
+$env:CODAI_DECISIONS_DIR = Join-Path $store 'decisions'
 
 # MY chat id and the id of a SIBLING chat of the same workspace (both uuid-shaped, like the payload).
 $MY = 'aaaa1111-2222-4333-8444-555566667777'
@@ -312,6 +315,21 @@ try {
   if ($mut3) { Silent 'MUTATION 3 (no recovery call) loses the rebuilt turn' $mut3 }
   Remove-Item Env:AGENTQ_RESUME_HOOK_TIMEOUT_MS -ErrorAction SilentlyContinue
 
+  # --- 2027-01-01: THIS chat's DECISION LOG (capture-decisions.ps1 writes <decisions dir>\<session>.md the moment
+  # the user answers) rides with a resume word, BEFORE its note; a sibling chat's decisions never do; a plain
+  # prompt adds none; and it needs no workspace memory root (it is keyed by the chat id alone).
+  $decDir = $env:CODAI_DECISIONS_DIR
+  $null = New-Item -ItemType Directory -Force -Path $decDir
+  [IO.File]::WriteAllText((Join-Path $decDir "$MY.md"), "Decisions the user made in this chat (binding):`nD1 2027-01-01 05:00Z - Scope: MY-DECISION-SENTINEL`n   -> all in parallel`n", [Text.UTF8Encoding]::new($false))
+  [IO.File]::WriteAllText((Join-Path $decDir 'bbbb2222-2222-4333-8444-555566667777.md'), "SIBLING-DECISION-SENTINEL`n", [Text.UTF8Encoding]::new($false))
+  $decCtx = Get-Context (Invoke-Hook (Payload 'continue'))
+  Ok ($decCtx.Contains('MY-DECISION-SENTINEL') -and $decCtx.Contains('MY-AUTO-SENTINEL') -and $decCtx.IndexOf('MY-DECISION-SENTINEL') -lt $decCtx.IndexOf('MY-AUTO-SENTINEL')) 'a resume word injects THIS chat decisions, before its note' $decCtx
+  Ok (-not $decCtx.Contains('SIBLING-DECISION-SENTINEL')) 'a sibling chat decisions are never injected' $decCtx
+  Silent 'a plain prompt adds no decisions' (Invoke-Hook (Payload 'add a disk metric'))
+  $noRoot = @{ hook_event_name = 'UserPromptSubmit'; session_id = $MY; cwd = (Join-Path $env:TEMP 'upr-no-memory-root'); prompt = 'continua' } | ConvertTo-Json -Compress
+  Ok ((Get-Context (Invoke-Hook $noRoot)).Contains('MY-DECISION-SENTINEL')) 'the decisions come back even where the workspace has no memory root' ''
+  Remove-Item (Join-Path $decDir "$MY.md"), (Join-Path $decDir 'bbbb2222-2222-4333-8444-555566667777.md') -Force -ErrorAction SilentlyContinue
+
   # The answer is pure ASCII (\u escapes): Windows PowerShell writes stdout in the console's OEM code page,
   # which turned the s-comma and t-comma of a Romanian note into '?'. Built by CODE POINT: this file is ASCII.
   $roNote = 'NOTA-RO: ' + [char]0x0219 + 'i ' + [char]0x021B + 'esut ' + [char]0x0103 + [char]0x00EE + [char]0x00E2
@@ -324,6 +342,7 @@ finally {
   if ($null -eq $oldAqHome) { Remove-Item Env:AGENTQ_HOME -ErrorAction SilentlyContinue } else { $env:AGENTQ_HOME = $oldAqHome }
   if ($null -eq $oldStopDir) { Remove-Item Env:CODAI_STOP_STATE_DIR -ErrorAction SilentlyContinue } else { $env:CODAI_STOP_STATE_DIR = $oldStopDir }
   if ($null -eq $oldNoCost) { Remove-Item Env:AGENTQ_NO_HOOK_COST -ErrorAction SilentlyContinue } else { $env:AGENTQ_NO_HOOK_COST = $oldNoCost }
+  if ($null -eq $oldDecDir) { Remove-Item Env:CODAI_DECISIONS_DIR -ErrorAction SilentlyContinue } else { $env:CODAI_DECISIONS_DIR = $oldDecDir }
   Remove-Item Env:AGENTQ_RESUME_HOOK_TIMEOUT_MS -ErrorAction SilentlyContinue
   Remove-Item $store -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item $ws -Recurse -Force -ErrorAction SilentlyContinue

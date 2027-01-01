@@ -75,6 +75,11 @@
   one answer this hook gives, then this chat's plan and note. The answer is pure-ASCII JSON: Windows
   PowerShell writes stdout in the console's OEM code page, which turned the s-comma and t-comma of every
   Romanian note into '?' (measured 2026-12-31).
+
+  2027-01-01 (owner report): on a resume word it ALSO injects this chat's DECISION LOG, before the plan and the
+  note - the answers the user gave to askQuestions, written by capture-decisions.ps1 (postToolUse) the moment he
+  answered (lib\Decisions.ps1, ~\.codai\decisions\<session>.md). A chat interrupted right after his answer used
+  to resume without it. Keyed by session_id like everything here, so never a sibling chat's decisions.
 #>
 $ErrorActionPreference = 'SilentlyContinue'
 
@@ -289,6 +294,19 @@ function Get-RecoveredTurn {
   return ''
 }
 
+# THIS chat's DECISION LOG as the block to inject, or ''. capture-decisions.ps1 wrote it (lib\Decisions.ps1) the
+# moment the user answered an askQuestions round, BEFORE the model saw the answer - so it survives the turn being
+# lost, summarised or abandoned. Keyed by this chat's session_id only: a sibling chat's file is never read.
+function Get-ChatDecisions([string]$sessionId) {
+  if (-not $sessionId -or -not $PSScriptRoot) { return '' }
+  $lib = Join-Path $PSScriptRoot 'lib\Decisions.ps1'
+  if (-not [IO.File]::Exists($lib)) { return '' }
+  try {
+    . $lib
+    return "$(Get-DecisionsBlockText $sessionId)"
+  } catch { return '' }
+}
+
 # Answer and end: the recovered turn first, then $own (this chat's plan and note); nothing at all when both are
 # empty. A clip can split a surrogate pair, which the model API rejects, so a lone half is dropped.
 function Complete-Hook([string]$own) {
@@ -370,6 +388,14 @@ try {
   $resumeWords = @('continua', 'continue', 'try again', 'gata', 'da', 'go', 'done')
   if ($resumeWords -notcontains $norm) { Complete-Hook '' }
 
+  # THIS chat's decisions (2027-01-01), FIRST in what a resume reads: the plan and the note were written by the
+  # agent and can predate or omit them, while the decision log was written by capture-decisions.ps1 the moment
+  # the user answered. Keyed by the chat id alone, so it needs no workspace memory root and is given even when
+  # this workspace resolves none.
+  $decSection = ''
+  $decBlock = Get-ChatDecisions "$($script:stageSid)"
+  if ($decBlock) { $decSection = "Resumed effort. $decBlock`n`n" }
+
   # --- which workspace ---
   $cwd = ''
   foreach ($k in 'cwd', 'cwdPath', 'workingDirectory', 'workspace', 'workspaceFolder') {
@@ -378,8 +404,8 @@ try {
   if (-not $cwd) { $cwd = $PWD.Path }
 
   $handoffDir = Resolve-HandoffDir $cwd
-  if (-not $handoffDir) { Complete-Hook '' }
-  if (-not [IO.Directory]::Exists($handoffDir)) { Complete-Hook '' }
+  if (-not $handoffDir) { Complete-Hook $decSection }
+  if (-not [IO.Directory]::Exists($handoffDir)) { Complete-Hook $decSection }
 
   # Ownership is the CHAT from here on (2026-12-17, owner report). The payload's session_id IS the
   # VS Code chat id: capture-handoff.ps1 names its per-chat auto-handoff after the same value, and
@@ -433,8 +459,8 @@ try {
     }
   }
 
-  if (-not $planSection -and -not $noteSection) { Complete-Hook '' }
-  Complete-Hook ($planSection + $noteSection)
+  if (-not $planSection -and -not $noteSection -and -not $decSection) { Complete-Hook '' }
+  Complete-Hook ($decSection + $planSection + $noteSection)
 } catch {
   # A failure in this chat's own part still answers with the recovered turn when there is one.
   Complete-Hook ''
