@@ -14,11 +14,13 @@
   <dir> = $env:CODAI_DECISIONS_DIR, else <AGENTQ_HOME>\decisions when AGENTQ_HOME is set (the test rigs), else
   ~\.codai\decisions. Outside ~\.codai\coord on purpose: the coord dir is mirrored to the hub, the answers stay local.
 
-  Record (the agent-core decision_log shape, plus where it came from):
+  Record (agent-core `decision_log.record`, codai packages/agent-core/spec/agent-core.json, plus where it came from):
     {"v":1,"id":"D3","ts":"<ISO-8601 UTC>","harness":"vscode|copilot-cli|copilot-app","session":"<id>","cwd":"..",
      "tool":"vscode_askQuestions","toolCallId":"call_..","source":"user",
-     "items":[{"header":"..","question":"..","options":[".."],"selected":[".."],"freeText":null,"skipped":false}]}
+     "items":[{"header":"..","question":"..","options":[".."],"selected":[".."],"freeText":"..","skipped":false}]}
+  `options` is left out when none were offered and `freeText` when nothing was typed, as in the spec.
   toolCallId is the id the transcript uses: VS Code's hook id `call_x__vscode-<n>` loses its `__vscode-<n>` suffix.
+  The block (<session>.md) is agent-core `decision_log.block`, byte for byte: see Format-DecisionsBlock.
 
   Dot-sourced by hooks that run under Windows PowerShell 5.1: no ternary, no ??, no -AsHashtable there, ASCII only.
   Every function fails SOFT ($null / @() / ''): a decision hook must never break the turn it serves.
@@ -59,8 +61,12 @@ function Get-DecisionsPath([string]$SessionId, [string]$Extension) {
 # Measured 2027-01-01: under pwsh 7 `Add-Type System.Web.Extensions` and the constructor SUCCEED and every
 # DeserializeObject then throws (System.Web.UI.WebResourceAttribute cannot load) - so the serializer is taken only on
 # the Desktop edition, and only after a probe parse worked. Picking it on Core silently captured nothing.
+# Under PowerShell 7 ConvertFrom-Json also turns every ISO-looking string into a [DateTime] (measured 2027-01-01 on
+# 7.6: "...04:45:12Z" rendered as 02:45Z in a +02:00 zone, and a free-text answer "2027-01-15T10:00:00" was read back
+# as "01/15/2027 10:00:00"). -DateKind String (7.5+) keeps strings as strings; an older 7.x falls back without it.
 $script:decJsTried = $false
 $script:decJs = $null
+$script:decDateKind = $true
 function ConvertFrom-DecJson([string]$Text) {
   if (-not $Text) { return $null }
   if (-not $script:decJsTried) {
@@ -78,6 +84,10 @@ function ConvertFrom-DecJson([string]$Text) {
   }
   try {
     if ($script:decJs) { return $script:decJs.DeserializeObject($Text) }
+    if ($script:decDateKind) {
+      try { return (ConvertFrom-Json -InputObject $Text -AsHashtable -DateKind String -ErrorAction Stop) }
+      catch [System.Management.Automation.ParameterBindingException] { $script:decDateKind = $false }
+    }
     return (ConvertFrom-Json -InputObject $Text -AsHashtable -ErrorAction Stop)
   } catch { return $null }
 }
@@ -302,8 +312,21 @@ function ConvertTo-DecisionRecord($Payload, [string]$Harness) {
   $rec.tool = $tool
   $rec.toolCallId = Get-DecCallId "$(Get-DecAny $p @('tool_use_id', 'toolCallId', 'tool_call_id', 'toolUseId'))"
   $rec.source = 'user'
-  $rec.items = @($items)
+  $rec.items = @($items | ForEach-Object { ConvertTo-DecSpecItem $_ })
   return $rec
+}
+
+# An item in the agent-core shape: `options` only when some were offered, `freeText` only when text was typed.
+function ConvertTo-DecSpecItem($Item) {
+  $o = [ordered]@{}
+  $o.header = "$($Item.header)"
+  $o.question = "$($Item.question)"
+  $opts = @(Get-DecStrings $Item.options)
+  if ($opts.Count -gt 0) { $o.options = $opts }
+  $o.selected = @(Get-DecStrings $Item.selected)
+  if ($Item.freeText -is [string] -and $Item.freeText) { $o.freeText = $Item.freeText }
+  $o.skipped = [bool]$Item.skipped
+  return $o
 }
 
 # Every record of a session, oldest first (malformed lines skipped), emitted plainly: call it as
@@ -325,93 +348,158 @@ function Read-DecisionRecords([string]$SessionId) {
   foreach ($o in $list) { $o }
 }
 
-function Get-DecClip([string]$s, [int]$Max) {
-  if ($null -eq $s) { return '' }
-  $t = ($s -replace '\s+', ' ').Trim()
-  if ($t.Length -le $Max) { return $t }
-  return $t.Substring(0, $Max) + '...'
+# --- The decision block: agent-core `decision_log.block` (codai packages/agent-core/spec/agent-core.json, version 1),
+# ported line for line from the desktop renderer (apps/desktop/src/executor/harness-v2/decision-log.ts,
+# renderDecisionBlock), so the desktop, headless, phone, iOS, mobile-agent and these hooks render the same bytes.
+# The spec's normative samples are checked in test-capture-decisions.ps1 (case 13), under both engines.
+# ASCII source (this file is dot-sourced by Windows PowerShell 5.1): the em dash and the ellipsis are code points.
+$script:DecSpec = @{
+  Header        = 'Decisions the user made in this session (binding; recorded when answered):'
+  OlderSuffix   = ': older decisions, see the session decision log'
+  SelectedSep   = '; '
+  PartSep       = ' | '
+  Skipped       = '(skipped)'
+  NoAnswer      = '(no answer)'
+  ClipHeader    = 80
+  ClipQuestion  = 300
+  ClipSelected  = 400
+  ClipFreeText  = 600
+  ClosingHeader = 'Anything else'
+  NoopLabel     = 'Nothing to add ' + [string][char]0x2014 + ' continue'
+  Ellipsis      = [string][char]0x2026
 }
 
+# Rule 6, first half: whitespace runs collapsed to one space, trimmed.
+function Get-DecSquash([string]$s) {
+  if ($null -eq $s) { return '' }
+  return ($s -replace '\s+', ' ').Trim()
+}
+
+# Rule 6: squashed, then clipped to $Max UTF-16 code units: $Max-1 units plus an ellipsis, one unit fewer when the
+# cut would split a surrogate pair.
+function Get-DecClip([string]$s, [int]$Max) {
+  $t = Get-DecSquash $s
+  if ($t.Length -le $Max) { return $t }
+  $end = $Max - 1
+  if ($end -gt 0 -and [char]::IsHighSurrogate($t[$end - 1])) { $end-- }
+  if ($end -lt 0) { $end = 0 }
+  return $t.Substring(0, $end) + $script:DecSpec.Ellipsis
+}
+
+# `D12` -> 12; 0 when it is not a decision id.
+function Get-DecIdNumber([string]$Id) {
+  $m = [regex]::Match("$Id", '^D(\d+)$')
+  if (-not $m.Success) { return 0 }
+  $n = 0
+  if ([int]::TryParse($m.Groups[1].Value, [ref]$n)) { return $n }
+  return 0
+}
+
+# Rule 4: the UTC date (YYYY-MM-DD) and hour:minute (HH:MM) of a record's ts; the raw ts and '' when it does not
+# parse. A [DateTime] (a reader that converted it) is taken as it is, in UTC.
+function Get-DecStamp($Ts) {
+  $inv = [Globalization.CultureInfo]::InvariantCulture
+  try {
+    if ($Ts -is [DateTimeOffset]) { $u = $Ts.UtcDateTime }
+    elseif ($Ts -is [DateTime]) { if ($Ts.Kind -eq [DateTimeKind]::Local) { $u = $Ts.ToUniversalTime() } else { $u = $Ts } }
+    else { $u = [DateTimeOffset]::Parse("$Ts", $inv).UtcDateTime }
+    return @{ Date = $u.ToString('yyyy-MM-dd', $inv); Time = $u.ToString('HH:mm', $inv) }
+  } catch { return @{ Date = "$Ts"; Time = '' } }
+}
+
+# Rule 7: an item that carries no decision is not rendered - without typed text it picked nothing but the no-op
+# label, or it is the closing step left skipped.
+function Test-DecItemHidden($Item) {
+  $free = Get-DecF $Item 'freeText'
+  if ($free -is [string] -and (Get-DecSquash $free)) { return $false }
+  $picked = @(@(Get-DecStrings (Get-DecF $Item 'selected')) | ForEach-Object { Get-DecSquash $_ } | Where-Object { $_ })
+  if ($picked.Count -eq 1 -and $picked[0] -ceq $script:DecSpec.NoopLabel) { return $true }
+  return ((Get-DecF $Item 'skipped') -eq $true -and (Get-DecSquash "$(Get-DecF $Item 'header')") -ceq $script:DecSpec.ClosingHeader)
+}
+
+# Rule 5: {answer} of one item - the picks, then the typed text, then (skipped); (no answer) when none applies.
 function Format-DecAnswer($Item) {
   $parts = New-Object System.Collections.ArrayList
-  $sel = @(Get-DecStrings (Get-DecF $Item 'selected'))
-  if ($sel.Count -gt 0) { [void]$parts.Add((@($sel | ForEach-Object { Get-DecClip $_ 300 }) -join '; ')) }
-  $free = Get-DecF $Item 'freeText'
-  if ($null -ne $free -and "$free".Trim()) { [void]$parts.Add('free text: "' + (Get-DecClip "$free" 1500) + '"') }
-  $text = $parts -join ' | '
-  if ([bool](Get-DecF $Item 'skipped') -or -not $text) { $text = (($text + ' (skipped)').Trim()) }
-  return $text
+  $picked = @(@(Get-DecStrings (Get-DecF $Item 'selected')) | ForEach-Object { Get-DecSquash $_ } | Where-Object { $_ }) -join $script:DecSpec.SelectedSep
+  if ($picked) { [void]$parts.Add((Get-DecClip $picked $script:DecSpec.ClipSelected)) }
+  $f = Get-DecF $Item 'freeText'
+  $free = ''
+  if ($f -is [string] -and $f) { $free = Get-DecClip $f $script:DecSpec.ClipFreeText }
+  if ($free) { [void]$parts.Add('free text: "' + $free + '"') }
+  if ((Get-DecF $Item 'skipped') -eq $true) { [void]$parts.Add($script:DecSpec.Skipped) }
+  if ($parts.Count -gt 0) { return ($parts -join $script:DecSpec.PartSep) }
+  return $script:DecSpec.NoAnswer
 }
 
-# One record as block lines: "D3 2027-01-01 04:45Z - <header>: <question>" then "   -> <answer>" per item.
+# `{id} {date} {time}Z - {header}: {question}`, without `{header}: ` when the header is empty or the question
+# already starts with it.
+function Format-DecItemHead($Record, $Item) {
+  $st = Get-DecStamp (Get-DecF $Record 'ts')
+  $header = Get-DecClip "$(Get-DecF $Item 'header')" $script:DecSpec.ClipHeader
+  $question = Get-DecClip "$(Get-DecF $Item 'question')" $script:DecSpec.ClipQuestion
+  $lead = "$(Get-DecF $Record 'id') $($st.Date) $($st.Time)Z - "
+  if (-not $header -or $question.StartsWith($header, [StringComparison]::Ordinal)) { return $lead + $question }
+  return $lead + $header + ': ' + $question
+}
+
+# One record as block lines (emitted plainly: call it as @(Format-DecisionRecord ..)): item_head, then
+# "   -> {answer}", for every item that is not hidden. An item with neither header nor question is no item (the
+# desktop reader drops it).
 function Format-DecisionRecord($Record) {
-  $id = "$(Get-DecF $Record 'id')"
-  $when = ''
-  try {
-    $dto = [DateTimeOffset]::Parse("$(Get-DecF $Record 'ts')", [Globalization.CultureInfo]::InvariantCulture)
-    $when = $dto.UtcDateTime.ToString('yyyy-MM-dd HH:mm') + 'Z'
-  } catch { $when = '' }
-  $lines = New-Object System.Collections.ArrayList
   foreach ($it in @(Get-DecF $Record 'items')) {
     if (-not ($it -is [System.Collections.IDictionary])) { continue }
-    $hd = Get-DecClip "$(Get-DecF $it 'header')" 120
-    $qs = Get-DecClip "$(Get-DecF $it 'question')" 300
-    $what = $hd
-    if ($hd -and $qs) { $what = "${hd}: $qs" } elseif ($qs) { $what = $qs }
-    $head = ("$id $when".Trim() + ' - ' + $what).TrimEnd(' ', '-')
-    [void]$lines.Add($head)
-    [void]$lines.Add('   -> ' + (Format-DecAnswer $it))
+    if (-not "$(Get-DecF $it 'header')" -and -not "$(Get-DecF $it 'question')") { continue }
+    if (Test-DecItemHidden $it) { continue }
+    Format-DecItemHead $Record $it
+    '   -> ' + (Format-DecAnswer $it)
   }
+}
+
+function Format-DecBlockOf($Candidates) {
+  $lines = New-Object System.Collections.ArrayList
+  [void]$lines.Add($script:DecSpec.Header)
+  $k = Get-DecIdNumber "$(Get-DecF $Candidates[0] 'id')"
+  if ($k -gt 1) {
+    $span = 'D1'
+    if ($k -gt 2) { $span = 'D1-D' + ($k - 1) }
+    [void]$lines.Add($span + $script:DecSpec.OlderSuffix)
+  }
+  foreach ($r in $Candidates) { foreach ($l in @(Format-DecisionRecord $r)) { [void]$lines.Add($l) } }
   return ($lines -join "`n")
 }
 
-# The block the resume paths inject: newest last, at most $MaxRecords records and $MaxChars characters; older
-# records collapse into one line that points at the log. '' when there is nothing.
-function Format-DecisionsBlock($Records, [int]$MaxRecords = 20, [int]$MaxChars = 6000, [string]$LogPath = '') {
+# THE block (rules 1-3, 8): '' for no record; the newest $MaxRecords records in id order; while more than one
+# candidate remains and the block is longer than $MaxChars characters, the oldest candidate is dropped; older ids
+# are named on one line.
+function Format-DecisionsBlock($Records, [int]$MaxRecords = 20, [int]$MaxChars = 6000) {
   $recs = @($Records | Where-Object { $_ -is [System.Collections.IDictionary] })
   if ($recs.Count -eq 0) { return '' }
-  $where = ''
-  if ($LogPath) { $where = "; log: $LogPath" }
-  $header = "Decisions the user made in this chat (binding; recorded the moment each was answered$where):"
-  $kept = New-Object System.Collections.ArrayList
-  $used = $header.Length
-  for ($i = $recs.Count - 1; $i -ge 0; $i--) {
-    if ($kept.Count -ge $MaxRecords) { break }
-    $txt = Format-DecisionRecord $recs[$i]
-    if (-not $txt) { continue }
-    if ($kept.Count -gt 0 -and ($used + $txt.Length + 1) -gt $MaxChars) { break }
-    if ($kept.Count -eq 0 -and $txt.Length -gt $MaxChars) { $txt = $txt.Substring(0, [Math]::Max(0, $MaxChars - $header.Length - 20)) + '...' }
-    [void]$kept.Add(@{ Index = $i; Text = $txt })
-    $used += $txt.Length + 1
+  # A stable sort by id number (Sort-Object alone is not stable under Windows PowerShell 5.1).
+  $keyed = New-Object System.Collections.ArrayList
+  for ($i = 0; $i -lt $recs.Count; $i++) {
+    [void]$keyed.Add([pscustomobject]@{ N = (Get-DecIdNumber "$(Get-DecF $recs[$i] 'id')"); I = $i })
   }
-  $kept.Reverse()
-  $out = New-Object System.Collections.ArrayList
-  [void]$out.Add($header)
-  $oldest = $recs.Count
-  if ($kept.Count -gt 0) { $oldest = $kept[0].Index }
-  if ($oldest -gt 0) {
-    $first = "$(Get-DecF $recs[0] 'id')"
-    $last = "$(Get-DecF $recs[$oldest - 1] 'id')"
-    $span = $first
-    if ($last -and $last -ne $first) { $span = "$first-$last" }
-    [void]$out.Add("$span`: older decisions of this chat, see the log")
+  $sorted = @($keyed | Sort-Object N, I | ForEach-Object { $recs[$_.I] })
+  if ($MaxRecords -lt 1) { $MaxRecords = 1 }
+  $cand = @($sorted | Select-Object -Last $MaxRecords)
+  $text = Format-DecBlockOf $cand
+  while ($cand.Count -gt 1 -and $text.Length -gt $MaxChars) {
+    $cand = @($cand | Select-Object -Skip 1)
+    $text = Format-DecBlockOf $cand
   }
-  foreach ($k in $kept) { [void]$out.Add($k.Text) }
-  return ($out -join "`n")
+  return $text
 }
 
-# This session's block: the rendered .md when present, else rendered from the records. '' when none.
+# This session's block, rendered from its records (the source of truth); the .md only when they cannot be read.
+# '' when there is none.
 function Get-DecisionsBlockText([string]$SessionId) {
+  $recs = @(Read-DecisionRecords $SessionId)
+  if ($recs.Count -gt 0) { return (Format-DecisionsBlock $recs) }
   $md = Get-DecisionsPath $SessionId '.md'
   if ($md -and [IO.File]::Exists($md)) {
-    try {
-      $t = [IO.File]::ReadAllText($md, (New-Object Text.UTF8Encoding $false)).Trim()
-      if ($t) { return $t }
-    } catch { }
+    try { return [IO.File]::ReadAllText($md, (New-Object Text.UTF8Encoding $false)).Trim() } catch { }
   }
-  $recs = @(Read-DecisionRecords $SessionId)
-  if ($recs.Count -eq 0) { return '' }
-  return (Format-DecisionsBlock $recs 20 6000 (Get-DecisionsPath $SessionId '.jsonl'))
+  return ''
 }
 
 # Append one record under a per-session mutex: the next D<n> (one more than the highest id on file), skipped
@@ -449,7 +537,7 @@ function Add-DecisionRecord($Record) {
     try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
     try {
       $all = @(Read-DecisionRecords $sid)
-      $block = Format-DecisionsBlock $all 20 6000 $jsonl
+      $block = Format-DecisionsBlock $all
       if ($block) { [IO.File]::WriteAllText($md, $block + "`n", (New-Object Text.UTF8Encoding $false)) }
     } catch { }
     return @{ Id = "$($Record.id)"; Path = $jsonl; Md = $md; Duplicate = $false }

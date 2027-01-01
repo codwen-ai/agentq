@@ -10,10 +10,16 @@
 #     shape each harness reads (hookSpecificOutput vs top-level additionalContext), pure ASCII;
 #   - a non-ask tool, a cancelled round, a malformed or empty payload: silent, nothing written;
 #   - the rendered block keeps the newest 20 records within 6000 characters and names the older ones;
+#   - the record has the agent-core shape (no `options` when none were offered, no `freeText` when none was typed)
+#     and the block is agent-core's `decision_log.block` byte for byte: the spec's 9 normative samples render the
+#     same under Windows PowerShell 5.1 and PowerShell 7 (case 13);
+#   - under PowerShell 7 (the resident host) an ISO ts and a date-like answer stay strings: no local-time shift, no
+#     "01/15/2027" rewrite (cases 10c, 14);
 #   - through the REAL dispatcher (hook-post.ps1 under Windows PowerShell 5.1, the client's fallback engine) the
 #     child records and its context reaches the one JSON answer;
 #   - decisions-hook.mjs gives the block back on sessionStart, on a resume word (inside the app's <tag> wrappers,
-#     diacritics folded) and on the first prompt after a preCompact, is silent otherwise and for a VS Code payload;
+#     diacritics folded; the block AHEAD of the prompt) and on the first prompt after a preCompact, is silent
+#     otherwise and for a VS Code payload;
 #   - install-app-hooks.ps1 writes exactly codai-decisions.json with the capture + node entries, -Check sees drift,
 #     -IfRegistered never registers, -Remove deletes, and ~/.copilot is refused.
 # Non-vacuous: a MUTATION drops the write (`$res = Add-DecisionRecord $rec`) and the first capture assertion must
@@ -104,6 +110,10 @@ try {
   $md = Join-Path $store "$sidA.md"
   $mdText = if (Test-Path -LiteralPath $md) { [IO.File]::ReadAllText($md, $utf8) } else { '' }
   Ok ($mdText -match 'D1 \d{4}-\d\d-\d\d \d\d:\d\dZ - Scope: How do I run it\?' -and $mdText.Contains('-> All in parallel') -and $mdText.Contains($ro)) '1g the rendered block names D1, the question and both answers' $mdText
+  if ($recs.Count -ge 1) {
+    $n0 = @($recs[0].items[0].PSObject.Properties.Name); $n1 = @($recs[0].items[1].PSObject.Properties.Name)
+    Ok (($n0 -contains 'options') -and -not ($n0 -contains 'freeText') -and -not ($n1 -contains 'options') -and ($n1 -contains 'freeText') -and $mdText.StartsWith('Decisions the user made in this session (binding; recorded when answered):')) '1h agent-core shape: options / freeText only when present, the spec block header' "item0=$($n0 -join ',') item1=$($n1 -join ',')"
+  }
 
   # ---- 2. the same tool call reported again: no second decision ---------------------------------------------------
   $r = Invoke-Ps51 $capture (VsPayload $sidA 'call_a1' $answers)
@@ -157,8 +167,8 @@ try {
   $block = Get-DecisionsBlockText $sidE
   Ok ($block.Contains('D25 ') -and $block.Contains('D6 ') -and -not $block.Contains("`nD5 ") -and $block.Contains('D1-D5: older decisions')) '9a the block keeps the newest 20 and names D1-D5' $block.Substring(0, [Math]::Min(300, $block.Length))
   $big = @(1..40 | ForEach-Object { [ordered]@{ id = "D$_"; ts = '2027-01-01T05:00:00.000Z'; items = @([ordered]@{ header = "H$_"; question = ('q' * 250); selected = @(('a' * 280)); freeText = $null; skipped = $false }) } })
-  $capped = Format-DecisionsBlock $big 20 6000 ''
-  Ok ($capped.Length -le 6200 -and $capped.Contains('D40 ') -and $capped -match 'D1-D\d+: older decisions') '9b the block stays inside 6000 characters, newest kept' "len=$($capped.Length)"
+  $capped = Format-DecisionsBlock $big 20 6000
+  Ok ($capped.Length -le 6000 -and $capped.Contains('D40 ') -and $capped -match 'D1-D\d+: older decisions, see the session decision log') '9b the block stays inside 6000 characters, newest kept' "len=$($capped.Length)"
 
   # ---- 10. through the REAL dispatcher under Windows PowerShell 5.1 ----------------------------------------------
   if (Test-Path -LiteralPath $dispatcher) {
@@ -178,6 +188,15 @@ try {
     $o7 = cmd /d /c "pwsh -NoProfile -NoLogo -ExecutionPolicy Bypass -File `"$(Join-Path $rig 'hook-post.ps1')`" < `"$in7`" 2>NUL"
     $r7 = [pscustomobject]@{ Out = (@($o7) -join "`n").Trim(); Rc = $LASTEXITCODE }
     Ok ($r7.Rc -eq 0 -and (Get-Context $r7) -match 'decision D1' -and @(Read-Records $sidG).Count -eq 1) '10b the same under PowerShell 7 (the resident host engine)' "rc=$($r7.Rc) out=$($r7.Out)"
+
+    # 10c. a date-like answer through the PowerShell 7 dispatcher is written as typed (ConvertFrom-Json there turns
+    # ISO-looking strings into [DateTime] unless -DateKind String). The raw line is read: a reader could convert it.
+    $sidH = '88881111-2222-4333-8444-555566667777'
+    $in7d = Join-Path $root 'in7d.json'
+    [IO.File]::WriteAllText($in7d, (VsPayload $sidH 'call_h1' '{"answers":{"Scope":{"selected":["All in parallel"],"freeText":null,"skipped":false},"Details":{"selected":[],"freeText":"2027-01-15T10:00:00","skipped":false}}}'), $utf8)
+    $null = cmd /d /c "pwsh -NoProfile -NoLogo -ExecutionPolicy Bypass -File `"$(Join-Path $rig 'hook-post.ps1')`" < `"$in7d`" 2>NUL"
+    $lineH = ''; $fH = Join-Path $store "$sidH.jsonl"; if (Test-Path -LiteralPath $fH) { $lineH = [IO.File]::ReadAllText($fH, $utf8) }
+    Ok ($lineH.Contains('"freeText":"2027-01-15T10:00:00"')) '10c under PowerShell 7 a date-like answer is recorded as typed' $lineH
 
     # MUTATION: no write -> the capture assertion must turn red (the suite is not vacuous).
     $src = [IO.File]::ReadAllText($capture)
@@ -212,7 +231,8 @@ try {
     $continua = '<browser_selection>' + "`nkeep the canvas`n" + '</browser_selection>' + "`n`n" + 'Continu' + [char]0x0103
     $r = Invoke-Node 'userPromptTransformed' @{ sessionId = $sidA; prompt = $continua; transformedPrompt = 'TRANSFORMED-BASE' }
     $j = $null; try { $j = $r.Out | ConvertFrom-Json } catch { }
-    Ok ($j -and "$($j.modifiedTransformedPrompt)".StartsWith('TRANSFORMED-BASE') -and "$($j.modifiedTransformedPrompt)".Contains('D2 ')) '11c a resume word (in the app''s tag wrappers, diacritic) appends the block' "out=$($r.Out)"
+    $mtp = "$($j.modifiedTransformedPrompt)"
+    Ok ($j -and $mtp.EndsWith('TRANSFORMED-BASE') -and $mtp.Contains('D2 ') -and $mtp.IndexOf('<recorded_decisions>') -ge 0 -and $mtp.IndexOf('<recorded_decisions>') -lt $mtp.IndexOf('TRANSFORMED-BASE')) '11c a resume word (in the app''s tag wrappers, diacritic) puts the block ahead of the prompt' "out=$($r.Out)"
     $r = Invoke-Node 'userPromptTransformed' @{ sessionId = $sidA; prompt = 'fix the parser'; transformedPrompt = 'X' }
     Ok ($r.Rc -eq 0 -and -not $r.Out) '11d any other prompt is left alone' "out=$($r.Out)"
     $null = Invoke-Node 'preCompact' @{ sessionId = $sidA; trigger = 'auto' }
@@ -258,6 +278,70 @@ try {
     } finally { $env:USERPROFILE = $oldProfile }
     Ok ($rcRefuse -eq 2 -and -not (Test-Path -LiteralPath (Join-Path $fakeProfile '.copilot\hooks\codai-decisions.json'))) '12f ~/.copilot is refused (VS Code and the CLI would run it twice)' "rc=$rcRefuse"
   }
+
+  # ---- 13. agent-core parity: the spec's normative block samples, byte for byte, under both engines -------------
+  # Copied verbatim (non-ASCII as \u escapes) from codai packages/agent-core/spec/agent-core.json
+  # decision_log.samples.cases, spec version 1, codai 9477832032. A text field given as an array is the concatenation
+  # of its parts, a part being a string or {"repeat": s, "times": n}. When the spec's version moves, copy them again.
+  $samplesText = @'
+{"name":"one pick","records":[{"v":1,"id":"D1","ts":"2027-01-01T04:45:12.345Z","toolCallId":"call_1","source":"user","items":[{"header":"Database","question":"Which database should the service use?","options":["PostgreSQL","SQLite"],"selected":["PostgreSQL"],"skipped":false}]}],"block":"Decisions the user made in this session (binding; recorded when answered):\nD1 2027-01-01 04:45Z - Database: Which database should the service use?\n   -> PostgreSQL"}
+{"name":"two rounds: several picks with free text, a skipped question, the closing step hidden","records":[{"v":1,"id":"D1","ts":"2027-01-01T04:45:12.345Z","toolCallId":"call_1","source":"user","items":[{"header":"Database","question":"Which database should the service use?","options":["PostgreSQL","SQLite"],"selected":["PostgreSQL"],"skipped":false}]},{"v":1,"id":"D2","ts":"2027-01-01T05:00:59Z","toolCallId":"call_7","source":"remote","items":[{"header":"Scope","question":"What is in scope?","options":["web","mobile","desktop"],"selected":["web","desktop"],"freeText":"no  payments\nyet","skipped":false},{"header":"Tests","question":"Which tests?","options":["unit","e2e"],"selected":[],"skipped":true},{"header":"Anything else","question":"Anything to add or correct, or anything I have misunderstood?","options":["Nothing to add \u2014 continue","Finish everything and stop after this turn"],"selected":["Nothing to add \u2014 continue"],"skipped":false}]}],"block":"Decisions the user made in this session (binding; recorded when answered):\nD1 2027-01-01 04:45Z - Database: Which database should the service use?\n   -> PostgreSQL\nD2 2027-01-01 05:00Z - Scope: What is in scope?\n   -> web; desktop | free text: \"no payments yet\"\nD2 2027-01-01 05:00Z - Tests: Which tests?\n   -> (skipped)","checkpoint":["D1 2027-01-01 04:45Z - Database: PostgreSQL","D2 2027-01-01 05:00Z - Scope: web; desktop | free text: \"no payments yet\" / Tests: (skipped) / Anything else: Nothing to add \u2014 continue"]}
+{"name":"header left out, free text only, no answer, a UTC offset, the closing step skipped","records":[{"v":1,"id":"D1","ts":"2027-01-01T06:30:00+02:00","toolCallId":"call_2","source":"timeout","items":[{"header":"Which DB?","question":"Which DB?","selected":[],"freeText":"whatever is cheapest","skipped":false},{"header":"","question":"Deadline?","selected":[],"skipped":false},{"header":"Anything else","question":"Anything to add or correct, or anything I have misunderstood?","selected":[],"skipped":true}]}],"block":"Decisions the user made in this session (binding; recorded when answered):\nD1 2027-01-01 04:30Z - Which DB?\n   -> free text: \"whatever is cheapest\"\nD1 2027-01-01 04:30Z - Deadline?\n   -> (no answer)"}
+{"name":"clipping: a long question, a long free text cut before a surrogate pair","records":[{"v":1,"id":"D1","ts":"2027-01-01T07:00:00.000Z","toolCallId":"call_3","source":"user","items":[{"header":"Plan","question":[{"repeat":"q","times":320}],"selected":[],"freeText":[{"repeat":"x","times":598},"\ud83d\ude00",{"repeat":"y","times":100}],"skipped":false}]}],"block":"Decisions the user made in this session (binding; recorded when answered):\nD1 2027-01-01 07:00Z - Plan: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\u2026\n   -> free text: \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\u2026\""}
+{"name":"window by count: the older ids on one line","limits":{"max_records":2},"records":[{"v":1,"id":"D1","ts":"2027-01-01T08:00:00Z","toolCallId":"c1","source":"user","items":[{"header":"Step 1","question":"Go on?","options":["yes","no"],"selected":["yes"],"skipped":false}]},{"v":1,"id":"D2","ts":"2027-01-01T08:01:00Z","toolCallId":"c2","source":"user","items":[{"header":"Step 2","question":"Go on?","options":["yes","no"],"selected":["yes"],"skipped":false}]},{"v":1,"id":"D3","ts":"2027-01-01T08:02:00Z","toolCallId":"c3","source":"user","items":[{"header":"Step 3","question":"Go on?","options":["yes","no"],"selected":["no"],"skipped":false}]},{"v":1,"id":"D4","ts":"2027-01-01T08:03:00Z","toolCallId":"c4","source":"user","items":[{"header":"Step 4","question":"Go on?","options":["yes","no"],"selected":["yes"],"skipped":false}]}],"block":"Decisions the user made in this session (binding; recorded when answered):\nD1-D2: older decisions, see the session decision log\nD3 2027-01-01 08:02Z - Step 3: Go on?\n   -> no\nD4 2027-01-01 08:03Z - Step 4: Go on?\n   -> yes"}
+{"name":"window by count: one older id","limits":{"max_records":2},"records":[{"v":1,"id":"D1","ts":"2027-01-01T08:00:00Z","toolCallId":"c1","source":"user","items":[{"header":"Step 1","question":"Go on?","options":["yes","no"],"selected":["yes"],"skipped":false}]},{"v":1,"id":"D2","ts":"2027-01-01T08:01:00Z","toolCallId":"c2","source":"user","items":[{"header":"Step 2","question":"Go on?","options":["yes","no"],"selected":["yes"],"skipped":false}]},{"v":1,"id":"D3","ts":"2027-01-01T08:02:00Z","toolCallId":"c3","source":"user","items":[{"header":"Step 3","question":"Go on?","options":["yes","no"],"selected":["no"],"skipped":false}]}],"block":"Decisions the user made in this session (binding; recorded when answered):\nD1: older decisions, see the session decision log\nD2 2027-01-01 08:01Z - Step 2: Go on?\n   -> yes\nD3 2027-01-01 08:02Z - Step 3: Go on?\n   -> no"}
+{"name":"window by size: exactly at the limit nothing is dropped","limits":{"max_chars":293},"records":[{"v":1,"id":"D1","ts":"2027-01-01T08:00:00Z","toolCallId":"c1","source":"user","items":[{"header":"Step 1","question":"Go on?","options":["yes","no"],"selected":["yes"],"freeText":"but only after the migration has run on the staging database","skipped":false}]},{"v":1,"id":"D2","ts":"2027-01-01T08:01:00Z","toolCallId":"c2","source":"user","items":[{"header":"Step 2","question":"Go on?","options":["yes","no"],"selected":["yes"],"skipped":false}]},{"v":1,"id":"D3","ts":"2027-01-01T08:02:00Z","toolCallId":"c3","source":"user","items":[{"header":"Step 3","question":"Go on?","options":["yes","no"],"selected":["no"],"skipped":false}]}],"block":"Decisions the user made in this session (binding; recorded when answered):\nD1 2027-01-01 08:00Z - Step 1: Go on?\n   -> yes | free text: \"but only after the migration has run on the staging database\"\nD2 2027-01-01 08:01Z - Step 2: Go on?\n   -> yes\nD3 2027-01-01 08:02Z - Step 3: Go on?\n   -> no"}
+{"name":"window by size: the oldest dropped until it fits","limits":{"max_chars":292},"records":[{"v":1,"id":"D1","ts":"2027-01-01T08:00:00Z","toolCallId":"c1","source":"user","items":[{"header":"Step 1","question":"Go on?","options":["yes","no"],"selected":["yes"],"freeText":"but only after the migration has run on the staging database","skipped":false}]},{"v":1,"id":"D2","ts":"2027-01-01T08:01:00Z","toolCallId":"c2","source":"user","items":[{"header":"Step 2","question":"Go on?","options":["yes","no"],"selected":["yes"],"skipped":false}]},{"v":1,"id":"D3","ts":"2027-01-01T08:02:00Z","toolCallId":"c3","source":"user","items":[{"header":"Step 3","question":"Go on?","options":["yes","no"],"selected":["no"],"skipped":false}]}],"block":"Decisions the user made in this session (binding; recorded when answered):\nD1: older decisions, see the session decision log\nD2 2027-01-01 08:01Z - Step 2: Go on?\n   -> yes\nD3 2027-01-01 08:02Z - Step 3: Go on?\n   -> no"}
+{"name":"window by size: the oldest candidates dropped, the newest always kept","limits":{"max_chars":200},"records":[{"v":1,"id":"D1","ts":"2027-01-01T08:00:00Z","toolCallId":"c1","source":"user","items":[{"header":"Step 1","question":"Go on?","options":["yes","no"],"selected":["yes"],"skipped":false}]},{"v":1,"id":"D2","ts":"2027-01-01T08:01:00Z","toolCallId":"c2","source":"user","items":[{"header":"Step 2","question":"Go on?","options":["yes","no"],"selected":["yes"],"skipped":false}]},{"v":1,"id":"D3","ts":"2027-01-01T08:02:00Z","toolCallId":"c3","source":"user","items":[{"header":"Step 3","question":"Which of the long options?","options":["the first long option","the second long option"],"selected":["the first long option","the second long option"],"freeText":"both, in this order","skipped":false}]}],"block":"Decisions the user made in this session (binding; recorded when answered):\nD1-D2: older decisions, see the session decision log\nD3 2027-01-01 08:02Z - Step 3: Which of the long options?\n   -> the first long option; the second long option | free text: \"both, in this order\""}
+'@
+  $samplesFile = Join-Path $root 'decision-samples.jsonl'
+  [IO.File]::WriteAllText($samplesFile, $samplesText, $utf8)
+  $render = Join-Path $root 'render-samples.ps1'
+  [IO.File]::WriteAllText($render, @'
+param([string]$Lib, [string]$Samples)
+. $Lib
+function Expand-SampleText($v) {
+  if ($null -eq $v -or $v -is [string]) { return $v }
+  $sb = New-Object System.Text.StringBuilder
+  foreach ($part in @($v)) {
+    if ($part -is [string]) { [void]$sb.Append($part) }
+    elseif ($part -is [System.Collections.IDictionary]) { [void]$sb.Append(([string]$part['repeat']) * [int]$part['times']) }
+  }
+  return $sb.ToString()
+}
+$blocks = New-Object System.Collections.ArrayList
+foreach ($line in [IO.File]::ReadAllLines($Samples)) {
+  if (-not $line.Trim()) { continue }
+  $c = ConvertFrom-DecJson $line
+  $recs = New-Object System.Collections.ArrayList
+  foreach ($r in @(Get-DecF $c 'records')) {
+    foreach ($it in @(Get-DecF $r 'items')) {
+      foreach ($k in @('header', 'question', 'freeText')) { if ($null -ne (Get-DecF $it $k)) { $it[$k] = Expand-SampleText $it[$k] } }
+    }
+    [void]$recs.Add($r)
+  }
+  $maxR = 20; $maxC = 6000
+  $lim = Get-DecF $c 'limits'
+  if ($null -ne (Get-DecF $lim 'max_records')) { $maxR = [int](Get-DecF $lim 'max_records') }
+  if ($null -ne (Get-DecF $lim 'max_chars')) { $maxC = [int](Get-DecF $lim 'max_chars') }
+  [void]$blocks.Add((Format-DecisionsBlock @($recs) $maxR $maxC))
+}
+[Console]::Out.Write((ConvertTo-DecAsciiJson (ConvertTo-Json -InputObject @($blocks) -Compress)))
+'@, $utf8)
+  $expected = @($samplesText -split "`n" | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+  foreach ($eng in @(@('Windows PowerShell 5.1', 'powershell.exe'), @('PowerShell 7', 'pwsh'))) {
+    $o = & $eng[1] -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $render -Lib $lib -Samples $samplesFile 2>&1
+    $got = @(); try { $got = @((@($o) -join '') | ConvertFrom-Json) } catch { }
+    $bad = @(for ($i = 0; $i -lt $expected.Count; $i++) { if ($i -ge $got.Count -or -not ("$($got[$i])" -ceq "$($expected[$i].block)")) { $i } })
+    $first = ''
+    if ($bad.Count -and $bad[0] -lt $got.Count) { $first = " | want: $($expected[$bad[0]].block) | got: $($got[$bad[0]])" }
+    Ok ($expected.Count -eq 9 -and $got.Count -eq $expected.Count -and $bad.Count -eq 0) "13 $($eng[0]) renders the 9 agent-core samples byte for byte" "cases=$($got.Count)/$($expected.Count) differ: $(@($bad | ForEach-Object { $expected[$_].name }) -join '; ')$first"
+  }
+
+  # ---- 14. PowerShell 7 reads an ISO ts and a date-like answer as strings (no local-time shift) ----------------
+  $r14 = ConvertFrom-DecJson '{"v":1,"id":"D1","ts":"2027-01-01T04:45:12.345Z","toolCallId":"c","source":"user","items":[{"header":"When","question":"Deadline?","selected":[],"freeText":"2027-01-15T10:00:00","skipped":false}]}'
+  $b14 = Format-DecisionsBlock @($r14)
+  Ok ($b14.Contains("D1 2027-01-01 04:45Z - When: Deadline?`n   -> free text: `"2027-01-15T10:00:00`"")) "14 $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion): the time is the record's UTC time and the answer is kept as typed" $b14
 } finally {
   foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
   Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

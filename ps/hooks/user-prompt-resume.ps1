@@ -303,7 +303,10 @@ function Get-ChatDecisions([string]$sessionId) {
   if (-not [IO.File]::Exists($lib)) { return '' }
   try {
     . $lib
-    return "$(Get-DecisionsBlockText $sessionId)"
+    $block = "$(Get-DecisionsBlockText $sessionId)"
+    if (-not $block) { return '' }
+    # The block is agent-core's, byte for byte; where the whole log lives is said beside it.
+    return "$block`n(session decision log: $(Get-DecisionsPath $sessionId '.jsonl'))"
   } catch { return '' }
 }
 
