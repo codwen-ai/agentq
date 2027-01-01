@@ -39,6 +39,21 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Changed
 
+- **shared-clone-janitor removes stale repo-wide git maintenance locks and reports a loose-object backlog (2027-01-01).**
+  - E:\gh\codai carried `objects\maintenance.lock` from 2026-12-19 18:53: the maintenance run that took it was killed
+    with its agent's job tree, and a killed process never removes its lock. `git maintenance run --auto` skips SILENTLY
+    while that file exists, so for 12 days nothing packed the repository - 274k loose objects (2.7 GB), 10k loose refs,
+    a commit-graph 1,915 commits behind, `git log -1 -- <path>` at 0.8-10 s instead of ~0.1 s.
+  - Every pass (`Invoke-GitHealth`, not under `-Prune`) removes `objects\maintenance.lock`, `gc.pid`, the commit-graph
+    locks and `packed-refs.lock` once older than `-StaleLockMin` (120) and no git whose SUBCOMMAND can hold that lock
+    runs on the machine (`git fetch --prune` is a fetch); gc.pid is kept while its pid is a live git. Fail-closed: an
+    unreadable process list removes nothing. A dry run only reports (exit 3). Journal `git-stale-lock-removed`.
+  - The loose-object estimate `gc --auto` uses (`objects\17` x 256) above `-LooseAlert` (20000) is reported every pass
+    and journaled `git-loose-objects-high` at most once a day per repo.
+  - `shared-clone-janitor` suite, scenario M (the process list comes from `SHARED_CLONE_JANITOR_GIT_CMDLINES`, so the
+    verdict does not depend on peer agents' git): kept while `git maintenance` runs, removed while only a fetch --prune
+    runs, a fresh lock untouched, dry run, fail-closed, the once-a-day alert.
+
 - **The land lock does not run a gate when main moved after the pre-gate: the land re-verifies outside it (2027-01-01).**
   - ADR 0038 D1, stage 1, as the owner chose it ("main always green; re-verify outside the lock, keeping the place at
     the head"). Over 48 h, 40 of the 88 in-lock land gates (codai 38, agentq 2) ran only because `origin/<onto>` moved

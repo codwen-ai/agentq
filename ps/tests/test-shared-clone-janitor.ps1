@@ -369,6 +369,55 @@ Ok ((JEvents 'scj-l') -contains 'janitor-prune') 'L journaled janitor-prune'
 # the backup (the proof) is NOT deleted by the prune
 Ok (Test-Path (Join-Path (Join-Path $env:SHARED_CLONE_JANITOR_BACKUP 'scj-l') '20260101-000000\manifest.json')) 'L the backup that proved durability is kept'
 
+# ---- M: git health (2027-01-01). A stale repo-wide maintenance lock goes ONLY when no git whose SUBCOMMAND can hold
+# it runs. The process list comes from SHARED_CLONE_JANITOR_GIT_CMDLINES (a file), so the verdict does not depend on
+# the peer agents' git running on this machine.
+$m = New-Repo 'scj-m'
+Write-Cfg @{ 'scj-m' = 'refuse' } @($m.a)
+$mgd = Join-Path $m.a '.git'
+$mlock = Join-Path $mgd 'objects\maintenance.lock'
+$mpid = Join-Path $mgd 'gc.pid'
+$mpacked = Join-Path $mgd 'packed-refs.lock'
+W $mlock ''; Age $mlock 3
+W $mpid "999999 $([Environment]::MachineName)"; Age $mpid 3
+W $mpacked ''
+$cmdf = Join-Path $root 'git-cmdlines.txt'
+$env:SHARED_CLONE_JANITOR_GIT_CMDLINES = $cmdf
+W $cmdf "`"C:\Program Files\Git\cmd\git.exe`" -C $($m.a) maintenance run --auto --quiet`n"
+$r = RunJ @('-Repo', $m.a, '-Apply')
+Ok ((Test-Path -LiteralPath $mlock) -and (Test-Path -LiteralPath $mpid)) 'M a running git maintenance keeps maintenance.lock and gc.pid'
+OkText $r.text 'maintenance\.lock is \d+ min old - kept' 'M the kept lock is reported'
+# `git fetch --prune` is a fetch: it can hold none of these locks.
+W $cmdf "git -c http.lowSpeedLimit=1000 -C $($m.a) fetch -q --prune origin`n"
+$r = RunJ @('-Repo', $m.a)
+Ok ($r.code -eq 3) "M a dry run that would remove a stale lock exits 3 (got $($r.code))"
+OkText $r.text 'stale objects\\maintenance\.lock \(\d+ min, no git holds it\) - would remove' 'M the dry run names the lock it would remove'
+Ok ((Test-Path -LiteralPath $mlock) -and (Test-Path -LiteralPath $mpid)) 'M the dry run removed nothing'
+$r = RunJ @('-Repo', $m.a, '-Apply')
+Ok ($r.code -eq 0) "M apply exit 0 (got $($r.code))"
+Ok (-not (Test-Path -LiteralPath $mlock)) 'M the stale maintenance.lock is removed while only a fetch --prune runs'
+Ok (-not (Test-Path -LiteralPath $mpid)) 'M a stale gc.pid naming a dead pid is removed'
+Ok (Test-Path -LiteralPath $mpacked) 'M a fresh packed-refs.lock is never touched'
+$mev = JEvents 'scj-m'
+Ok (@($mev | Where-Object { $_ -eq 'git-stale-lock-removed' }).Count -eq 2) 'M each removal is journaled git-stale-lock-removed'
+# Fail-closed: a process list that cannot be read removes nothing.
+W $mlock ''; Age $mlock 3
+$env:SHARED_CLONE_JANITOR_GIT_CMDLINES = Join-Path $root 'no-such-cmdlines.txt'
+$r = RunJ @('-Repo', $m.a, '-Apply')
+Ok (Test-Path -LiteralPath $mlock) 'M an unreadable git process list removes nothing (fail-closed)'
+Remove-Item -LiteralPath $mlock -Force
+# Loose objects: the gc --auto estimate (objects\17 x 256) above -LooseAlert is reported, and journaled once a day.
+$env:SHARED_CLONE_JANITOR_GIT_CMDLINES = $cmdf
+$d17 = Join-Path $mgd 'objects\17'
+New-Item -ItemType Directory -Force $d17 | Out-Null
+1..5 | ForEach-Object { W (Join-Path $d17 ('{0:x38}' -f $_)) '' }
+$r = RunJ @('-Repo', $m.a, '-Apply', '-LooseAlert', '1000')
+OkText $r.text '~1280 loose objects' 'M the loose-object estimate above -LooseAlert is reported'
+$r = RunJ @('-Repo', $m.a, '-Apply', '-LooseAlert', '1000')
+$mev = JEvents 'scj-m'
+Ok (@($mev | Where-Object { $_ -eq 'git-loose-objects-high' }).Count -eq 1) 'M git-loose-objects-high is journaled once a day, not every pass'
+Remove-Item Env:\SHARED_CLONE_JANITOR_GIT_CMDLINES -ErrorAction SilentlyContinue
+
 # The verdict is $fail. A handle still open on the fixture at cleanup is the box, not the code (2026-12-26: exit 1
 # with 103/103 PASS under load, the scj-* root left with 96 files), so the removal must not throw under 'Stop'.
 Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
