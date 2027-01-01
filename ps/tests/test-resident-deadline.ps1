@@ -120,10 +120,21 @@ try {
             $so = Join-Path $root 'client.out'
             $se = Join-Path $root 'client.err'
             $env:HOOKC_TIMEOUT_MS = '3000'
+            # The client and its classic fallback are guard hooks, and guard hooks run at Normal (ADR 0038 D5). The gate
+            # runs this suite BelowNormal and a child inherits that class, so on a saturated host the call took 134-152 s
+            # (2027-01-01; hook-pre alone 50-100 s in the cost log, the same deny call at Normal 2.3 s): case 10 measured
+            # the host. This process runs Normal for the call alone, so the client starts at its production class.
+            $self = [Diagnostics.Process]::GetCurrentProcess()
+            $prevClass = $self.PriorityClass
+            try { if ($prevClass -in @([Diagnostics.ProcessPriorityClass]::Idle, [Diagnostics.ProcessPriorityClass]::BelowNormal)) { $self.PriorityClass = [Diagnostics.ProcessPriorityClass]::Normal } } catch { }
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            $payload | & $client $guard $pipe 1> $so 2> $se
-            $rc = $LASTEXITCODE
-            $sw.Stop()
+            try {
+                $payload | & $client $guard $pipe 1> $so 2> $se
+                $rc = $LASTEXITCODE
+            } finally {
+                $sw.Stop()
+                try { $self.PriorityClass = $prevClass } catch { }
+            }
             Remove-Item Env:HOOKC_TIMEOUT_MS -EA SilentlyContinue
             $ms = [int]$sw.Elapsed.TotalMilliseconds
             $err = (Get-Content -LiteralPath $se -Raw -Encoding utf8 -EA SilentlyContinue)
