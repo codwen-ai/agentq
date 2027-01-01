@@ -1,5 +1,9 @@
 # fleet-stop-notice.ps1 - UserPromptSubmit hook: hand a LATCHED fleet stop to every chat on every prompt.
 #
+# NOT REGISTERED since 2027-01-01: user-prompt-resume.ps1 runs the same Get-FleetStop -> Format-FleetStopNotice
+# -> ack clear on every prompt, so with both registered a stop in force reached the chat twice, and every prompt
+# paid ~0.8 s for this second process while none was. Kept for a client that registers only this hook.
+#
 # Part of the "stop the fleet" delivery (2026-11-30). The signal is a LATCH (lib/FleetStop.ps1), not a
 # time-windowed message: it stays in force until the owner clears it. This hook fires on EVERY submitted
 # prompt, in every chat and subagent, so (a) a chat that never calls agentq still hears it and (b) a chat

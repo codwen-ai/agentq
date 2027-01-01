@@ -608,8 +608,8 @@ function Get-SegmentVerdict($store, [long]$fromMs, [long]$toMs) {
 }
 
 # The owner's fleet-stop latch (lib\FleetStop.ps1: <agentq home>\fleet-stop.json, armed unless `armed` is
-# false). While it is in force, fleet-stop-notice.ps1 tells this same chat to stop on this very prompt, so
-# the rebuilt turn must not say "continue". Read here directly: that module parses with -AsHashtable, which
+# false). While it is in force, the resume hook's fleet notice tells this same chat to stop on this very prompt, so
+# the rebuilt turn must not say "continue". Read here directly: that module parsed with -AsHashtable, which
 # Windows PowerShell 5.1 - the engine VS Code runs hooks with - does not have. Unreadable = armed.
 function Test-FleetStopArmed {
   try {

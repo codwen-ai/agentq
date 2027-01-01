@@ -263,12 +263,14 @@ loaded machine.
    code page: a-breve came out as `a`, i-circumflex as byte 0x8C (U+FFFD after UTF-8 decoding), s- and
    t-comma as `?` - in every Romanian handoff note the resume hook injected, too. Its one answer is now
    pure-ASCII JSON (`\uXXXX`), with lone surrogates (a clip at N characters can leave one; the model API
-   rejects them) dropped. `fleet-stop-notice.ps1` still answers through the raw path; not changed here.
+   rejects them) dropped. `fleet-stop-notice.ps1` still answers through the raw path; it is not
+   registered since 2027-01-01 (the resume hook carries the same notice).
 3. `lib\FleetStop.ps1` reads the latch with `ConvertFrom-Json -AsHashtable`, which 5.1 does not have:
    under VS Code's engine an armed latch reads as **not armed** (`Get-FleetStop` returns `$null`; pwsh 7
    sees it), so neither the fleet-stop notice nor the resume hook's fleet branch reaches a VS Code chat
    from the latch alone. The recovery reads the latch itself (unreadable = armed) and, while it is armed,
-   keeps the record but tells the agent not to resume. The module is not changed here.
+   keeps the record but tells the agent not to resume. The module was fixed on 2027-01-01
+   (`ConvertFrom-FleetJson`, `hook stop` case 6).
 
 Evidence: `recover hook` suite, 49 checks green under pwsh 7 and powershell.exe 5.1, spawned exactly
 as VS Code does, nine mutations caught (metadata verdict, subagent exclusion, chat-store gate on earlier

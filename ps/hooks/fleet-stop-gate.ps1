@@ -2,7 +2,8 @@
 #
 # Part of the "stop the fleet" delivery (2026-11-30). Fires once per session while the latch is armed (the
 # per-session 'stop' ack), then lets the chat end - the finishing turn has been forced. A NEW prompt clears
-# that ack (fleet-stop-notice.ps1), so a chat that resumes is gated again. One JSON object on stdout at
+# that ack (the fleet notice in user-prompt-resume.ps1), so a chat that resumes is gated again. One JSON
+# object on stdout at
 # exit 0 forces the turn (GitHub hooks reference). Subagents are skipped (the parent's own Stop is gated).
 # ASCII only; PowerShell 5.1 compatible.
 $ErrorActionPreference = 'SilentlyContinue'
