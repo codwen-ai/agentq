@@ -345,4 +345,4 @@ the same record in the product code (agent-core `decision_log`).
 
 Evidence: `decision capture` suite (VS Code + Copilot shapes under 5.1, the dispatcher under 5.1 and 7,
 the node hook, the registrar, a mutation that drops the write); `recover hook` case Q; `resume hook`
-decision cases; `hookc infra` G1-G3 (post mode forwards the ask tools, drops a read in C).
+decision cases; `hookc infra` P1-P3 (post mode forwards the ask tools, drops a read in C).
