@@ -26,6 +26,27 @@ if ($env:FAKE_GATE_WHERE_LOG) { Add-Content -LiteralPath $env:FAKE_GATE_WHERE_LO
 if ($env:FAKE_GATE_ENV_LOG) { Add-Content -LiteralPath $env:FAKE_GATE_ENV_LOG -Value ("{0}|{1}|{2}" -f $Purpose, "$env:AGENTQ_GATE_FOR", "$env:AGENTQ_GATE_CLASS") }
 $i = 0
 while ($Purpose -match 'blocker' -and $env:FAKE_GATE_HOLD -and (Test-Path -LiteralPath $env:FAKE_GATE_HOLD) -and $i -lt 240) { Start-Sleep -Milliseconds 500; $i++ }
+# ADR 0038 D1 stage 1 (test-land-pregate.ps1 case 10, 2027-01-01): ANOTHER land moves origin/<onto> while this gate runs,
+# so the verdict this gate writes is stale by the time the land takes its lock. FAKE_GATE_ADVANCE_FOR is a regex on the
+# purpose; FAKE_GATE_ADVANCE_CLONE a clone of the fixture origin whose FAKE_GATE_ADVANCE_ONTO (default dev) gets one new
+# commit per matching call, at most FAKE_GATE_ADVANCE_TIMES (default 1) times (counted in <clone>.count).
+if ($env:FAKE_GATE_ADVANCE_FOR -and $env:FAKE_GATE_ADVANCE_CLONE -and $Purpose -match $env:FAKE_GATE_ADVANCE_FOR) {
+  $advClone = $env:FAKE_GATE_ADVANCE_CLONE
+  $advCount = "$advClone.count"
+  $advN = if (Test-Path -LiteralPath $advCount) { [int]("$(Get-Content -LiteralPath $advCount -Raw)".Trim()) } else { 0 }
+  $advMax = if ("$env:FAKE_GATE_ADVANCE_TIMES" -match '^\d+$') { [int]$env:FAKE_GATE_ADVANCE_TIMES } else { 1 }
+  if ($advN -lt $advMax) {
+    $advOnto = if ($env:FAKE_GATE_ADVANCE_ONTO) { $env:FAKE_GATE_ADVANCE_ONTO } else { 'dev' }
+    $advN++
+    & git -C $advClone fetch -q origin 2>$null
+    & git -C $advClone checkout -q -B $advOnto "origin/$advOnto" 2>$null
+    Set-Content -LiteralPath (Join-Path $advClone "advance-$advN.txt") -Value "another land $advN $([guid]::NewGuid().ToString('N'))"
+    & git -C $advClone add "advance-$advN.txt" 2>$null
+    & git -C $advClone -c user.name=t -c user.email=t@t commit -qm "another land $advN" 2>$null
+    & git -C $advClone push -q origin $advOnto 2>$null
+    Set-Content -LiteralPath $advCount -Value "$advN"
+  }
+}
 # 72 (test-land-gate-attest G12): a gc `reflog expire` rewrites the gated slot's HEAD reflog while the gate runs - the OLDEST
 # entry is dropped, HEAD does not move. FAKE_GATE_REFLOG_DROP_FOR is a regex on the purpose.
 if ($env:FAKE_GATE_REFLOG_DROP_FOR -and $Purpose -match $env:FAKE_GATE_REFLOG_DROP_FOR) {
