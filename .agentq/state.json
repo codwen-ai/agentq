@@ -1,5 +1,5 @@
 {
-  "exportedAt": "2027-01-01T08:32:10.913Z",
+  "exportedAt": "2027-01-01T08:47:21.418Z",
   "plans": [
     {
       "goal": "kodwen-n-xxx: flux complet de acces restrictionat per-user (KYC Stripe Identity -> formular de asumare EN obligatoriu, versionat -> evaluare AI scor+rezumat -> consola admin cu aprobare/respingere/re-evaluare -> grant per utilizator, inclusiv membri de echipa individuali); research -> decizii ADR -> build complet -> teste + proba live -> text legal aprobat de owner inainte de productie",
@@ -55,6 +55,13 @@
       "next": [],
       "sessionId": "f52549bc-4643-4110-a554-bbd416882ecb",
       "updatedAt": "2026-12-30T03:25:35.572Z",
+      "version": 1
+    },
+    {
+      "goal": "uvocash wave 18: the sealed mint link on the uniffi binding, Android and the Apple apps with no fallback; F1 web-layout on macOS; F2 the Apple lanes generated folders out of the hygiene walk; F3 a ticket-gated forgejo deletion tool; the four ticked idea extras; one default gate + the mutation leg + Android cache-off + nine Mac lanes; landed on the project main",
+      "next": [],
+      "sessionId": "term-15288",
+      "updatedAt": "2027-01-01T08:47:05.236Z",
       "version": 1
     }
   ],
