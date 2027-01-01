@@ -339,7 +339,11 @@ function Write-JournalLine([hashtable]$e) {
   $e.ts = Iso ([DateTime]::UtcNow)
   $line = ($e | ConvertTo-Json -Compress -Depth 6)
   $m = [Threading.Mutex]::new($false, "Global\agentq-journal$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })")
-  try { [void]$m.WaitOne(5000); [IO.File]::AppendAllText($Journal, $line + "`n", $Utf8) }
+  try {
+    try { [void]$m.WaitOne(5000) } catch [Threading.AbandonedMutexException] {}
+    # A held journal must not fail the sync: retry ~4.3 s, then lose the line (agentq-cloud.ps1 Write-Journal, 2027-01-01).
+    for ($i = 1; $i -le 25; $i++) { try { [IO.File]::AppendAllText($Journal, $line + "`n", $Utf8); break } catch { Start-Sleep -Milliseconds ([Math]::Min(25 * $i, 200)) } }
+  }
   finally { try { $m.ReleaseMutex() } catch {}; $m.Dispose() }
 }
 

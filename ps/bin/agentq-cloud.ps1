@@ -418,7 +418,13 @@ function Write-Journal([hashtable]$e) {
   $e.ts = [DateTime]::UtcNow.ToString('o'); $e.session = $Session
   $line = $e | ConvertTo-Json -Compress -Depth 6
   $m = [Threading.Mutex]::new($false, "Global\agentq-journal$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })")
-  try { try { [void]$m.WaitOne(5000) } catch [Threading.AbandonedMutexException] {}; [IO.File]::AppendAllText($Journal, $line + "`n", [Text.UTF8Encoding]::new($false)) }
+  try {
+    try { [void]$m.WaitOne(5000) } catch [Threading.AbandonedMutexException] {}
+    # The mutex orders the writers only; a reader can hold the file too. A sharing violation thrown here stopped a codai
+    # cloud pre-gate before it was submitted, and its land gated inside land:codai (2027-01-01 10:33Z). Retry ~4.3 s as
+    # agentq.ps1's Append-JournalLine does; then the LINE is lost and the run goes on - the journal is evidence, not the run.
+    for ($i = 1; $i -le 25; $i++) { try { [IO.File]::AppendAllText($Journal, $line + "`n", [Text.UTF8Encoding]::new($false)); break } catch { Start-Sleep -Milliseconds ([Math]::Min(25 * $i, 200)) } }
+  }
   finally { try { $m.ReleaseMutex() } catch {}; $m.Dispose() }
 }
 # ---- evidence in the target repo (the run's own log, in the repo, forever) ----------------------

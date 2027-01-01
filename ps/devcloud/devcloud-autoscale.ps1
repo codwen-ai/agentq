@@ -113,7 +113,11 @@ $script:JournalMutex = [Threading.Mutex]::new($false, "Global\agentq-journal$(if
 function Write-Journal([hashtable]$e) {
   $e.ts = [DateTime]::UtcNow.ToString('o'); $e.session = $Session
   $line = $e | ConvertTo-Json -Compress -Depth 6
-  try { try { [void]$script:JournalMutex.WaitOne(5000) } catch [Threading.AbandonedMutexException] {}; [IO.File]::AppendAllText($Journal, $line + "`n", [Text.UTF8Encoding]::new($false)) }
+  try {
+    try { [void]$script:JournalMutex.WaitOne(5000) } catch [Threading.AbandonedMutexException] {}
+    # A held journal must not end the tick: retry ~4.3 s, then lose the line (agentq-cloud.ps1 Write-Journal, 2027-01-01).
+    for ($i = 1; $i -le 25; $i++) { try { [IO.File]::AppendAllText($Journal, $line + "`n", [Text.UTF8Encoding]::new($false)); break } catch { Start-Sleep -Milliseconds ([Math]::Min(25 * $i, 200)) } }
+  }
   finally { try { $script:JournalMutex.ReleaseMutex() } catch {} }
 }
 # The fleet's notification channel, verbatim from agentq.ps1's Send-Signal (2026-12-17): a one-line POST

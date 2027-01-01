@@ -191,7 +191,11 @@ function Write-Journal([hashtable]$e) {
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
     $line = ($e | ConvertTo-Json -Compress -Depth 6)
     $m = [Threading.Mutex]::new($false, "Global\agentq-journal$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })")
-    try { [void]$m.WaitOne(5000); [IO.File]::AppendAllText($jf, $line + "`n", [Text.UTF8Encoding]::new($false)) }
+    try {
+      [void]$m.WaitOne(5000)
+      # A held journal used to cost the line outright (the catch below): retry ~4.3 s first (agentq-cloud.ps1, 2027-01-01).
+      for ($i = 1; $i -le 25; $i++) { try { [IO.File]::AppendAllText($jf, $line + "`n", [Text.UTF8Encoding]::new($false)); break } catch { Start-Sleep -Milliseconds ([Math]::Min(25 * $i, 200)) } }
+    }
     finally { try { $m.ReleaseMutex() } catch { }; $m.Dispose() }
   } catch { }
 }

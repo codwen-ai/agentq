@@ -297,6 +297,18 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     `hook_event_name`, not on the session key.
   - `guard shared` suite: a CLI `create` line carries `cli-test`, and a VS Code line still carries its
     `session_id`. Against the previous guard, only the CLI case fails.
+- **A journal line that cannot be written no longer ends the run that writes it (2027-01-01).**
+  - 10:33Z: `agentq-cloud.ps1`'s `Write-Journal` threw a sharing violation on `journal.jsonl`, so a codai cloud
+    pre-gate was never submitted (`exit 1`, no `[devcloud] exit` line) and its land ran the gate inside `land:codai`,
+    holding the lock for the whole gate. The mutex orders the writers only; a reader holds the file too. `agentq.ps1`
+    fixed the same fault on 2026-11-25 (`Append-JournalLine`), but five other tools kept their own copy of the old
+    writer, and all of them run with `ErrorActionPreference Stop`: `devcloud-autoscale.ps1` (a tick), `agentq-sync.ps1`
+    (a hub mark), `git-autosync.ps1` (a pass, despite its "best effort" note), `reap-terminals.ps1` (a reap), and
+    `shared-clone-janitor.ps1`, which did not throw but lost the line.
+  - Each writer now retries like `Append-JournalLine` (25 tries, 25 ms growing to a 200 ms cap, about 4.3 s), then
+    loses the line and goes on; an abandoned journal mutex no longer throws either. `journal ts` case 4 drives every
+    writer by AST against a journal held exclusively: 1.2 s -> the line lands as one JSON line; 6 s -> it returns.
+    Before the fix: 11 FAIL (five writers threw both times, the janitor dropped the line).
 
 - **A land from a host-less process keeps its pre-gate slot (2027-01-01).**
   - A job-start job or a scheduled task has no session in its environment and no agent host among its ancestors, so
