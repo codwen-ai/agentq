@@ -20,7 +20,8 @@
 #   - decisions-hook.mjs gives the block back on sessionStart, on a resume word (inside the app's <tag> wrappers,
 #     diacritics folded; the block AHEAD of the prompt) and on the first prompt after a preCompact, is silent
 #     otherwise and for a VS Code payload;
-#   - install-app-hooks.ps1 writes exactly codai-decisions.json with the capture + node entries, -Check sees drift,
+#   - install-app-hooks.ps1 writes exactly codai-decisions.json with the capture + node entries and the agentStop entry
+#     (app-stop.ps1, its own suite test-app-stop.ps1), -Check sees drift,
 #     -IfRegistered never registers, -Remove deletes, and ~/.copilot is refused.
 # Non-vacuous: a MUTATION drops the write (`$res = Add-DecisionRecord $rec`) and the first capture assertion must
 # then turn red. Hermetic: CODAI_DECISIONS_DIR points into a throwaway %TEMP% directory.
@@ -257,6 +258,8 @@ try {
     Ok ($rc -eq 0 -and $cfg -and "$($post.matcher)" -match 'ask_user' -and "$($post.exec)" -eq 'powershell.exe' -and (@($post.args) -contains $capture) -and (@($post.args) -join ' ') -match '-Harness copilot-app') '12a registers the capture hook for ask_user' "rc=$rc out=$out"
     $ss = @($cfg.hooks.sessionStart)[0]; $upt = @($cfg.hooks.userPromptTransformed)[0]; $pc = @($cfg.hooks.preCompact)[0]
     Ok ("$($ss.exec)" -eq $fakeNode -and @($ss.args)[0] -eq $mjs -and @($upt.args)[1] -eq 'userPromptTransformed' -and @($pc.args)[1] -eq 'preCompact' -and -not $cfg.hooks.preToolUse) '12b node entries for sessionStart / userPromptTransformed / preCompact, no preToolUse' (Get-Content -LiteralPath $file -Raw)
+    $as = @($cfg.hooks.agentStop)[0]
+    Ok ("$($as.exec)" -eq 'powershell.exe' -and (@($as.args) -contains (Join-Path $HookRoot 'app-stop.ps1'))) '12g agentStop runs app-stop.ps1 (a question left in prose goes through ask_user)' (Get-Content -LiteralPath $file -Raw)
     $null = & pwsh @reg -Check 2>&1; $rcCheck = $LASTEXITCODE
     Add-Content -LiteralPath $file -Value ' '
     [IO.File]::WriteAllText($file, ([IO.File]::ReadAllText($file)).Replace('"timeoutSec": 10', '"timeoutSec": 11'))

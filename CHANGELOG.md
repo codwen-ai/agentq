@@ -26,6 +26,15 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     strings into `[DateTime]` (a 2 h shift in the block, a date-like answer rewritten): the lib parses with
     `-DateKind String`.
   - Suite `decision capture` (in `gateSuites.agentq`), plus new cases in `recover hook`, `resume hook` and `hookc infra`.
+- **The Copilot app's agentStop hook: a turn that ends on a question left for the user in prose is sent back to ask it
+  through `ask_user` (2027-01-01, owner decision D3).**
+  - `hooks/app-stop.ps1`, registered by `bin/install-app-hooks.ps1` as the `agentStop` entry of `codai-decisions.json`.
+    The rule is codai's installed `StopClassifier.psm1` (`Get-ProseUserQuestion`, kind `question`), the same one the
+    VS Code Stop chain applies, so both hosts share one rule and one wording.
+  - At most one forced turn per natural stop (`stop_hook_active`); silent for a subagent, a non-`end_turn` stop, a
+    dismissed ask round and a missing or older classifier. Each block appends to `~/.codai/stop-state/app-blocked.jsonl`.
+  - Reads the last 4 MB of `events.jsonl` raw: `Get-Content -Tail 4000` took 26.5 s on 15 MB under 5.1.
+  - Suite `app stop`, and case 12g in `decision capture`.
 
 ### Changed
 
