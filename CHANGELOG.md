@@ -53,6 +53,15 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - `shared-clone-janitor` suite, scenario M (the process list comes from `SHARED_CLONE_JANITOR_GIT_CMDLINES`, so the
     verdict does not depend on peer agents' git): kept while `git maintenance` runs, removed while only a fetch --prune
     runs, a fresh lock untouched, dry run, fail-closed, the once-a-day alert.
+- **A CHANGELOG conflict no longer skips an agentq land's pre-gate (`.gitattributes`: `CHANGELOG.md merge=union`, 2027-01-01).**
+  - Every topic adds its entry at the top of "### Changed", so any two topics in flight conflict there. The pre-gate
+    predicts the land's tree with `git merge-tree`, which stopped on that conflict ("the merge onto the tip needs the
+    land resolver"), so the pre-gate was skipped and the gate ran INSIDE `land:agentq` (`land-gate-fallback`): both
+    lands one session queued at 2027-01-01 10:32:53Z, right after another topic's entry landed. The land's own picks
+    already resolved the same conflict as a union (`Merge-UnionBytes`, ours then theirs); git's built-in `union`
+    driver now does it for merge-tree, the picks and every rebase alike. merge-tree reads the attribute from the
+    clone's checkout (measured: a rule only in the topic has no effect), so it works for the lands after this one.
+
 - **A land waiting at rank 1 can predict the tree it will be granted, in shadow (ADR 0038 D2 stage L2-P, 2027-01-01).**
   - The prediction half of the land train, built before any predicted gate runs: with `landPredictGate.<repo>` =
     `shadow` (on for codai and agentq, the two repos whose lands queue; absent = off; `AGENTQ_LAND_PREDICT=off|shadow`
