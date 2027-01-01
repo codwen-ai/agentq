@@ -1473,7 +1473,14 @@ async function main() {
             inJob = true;
             // The marker's TTL is short (BUSY_TTL_SEC) so a killed agent cannot wedge a peer's heal;
             // refresh it while the job really runs, or a long job would look like a dead one.
-            const busyTimer = setInterval(() => void markBusy(spec), 60_000);
+            // The heartbeat is refreshed with it (2027-01-01): it used to say `busy` only at claim time, and its readers
+            // judge a stale one - codai's devcloud-cost-watch counts a runner as busy only while its heartbeat is a
+            // `busy` one younger than 3 min, and ps/devcloud/gate.ps1 reads one older than 240 s as a dead runner.
+            // ws-agentq-win was suspended 6.8 min into an agentq gate (08:58:20Z, GCP audit log: codai-scheduler).
+            const busyTimer = setInterval(() => {
+                void markBusy(spec);
+                void hb("busy");
+            }, 60_000);
             busyTimer.unref();
             return busyTimer;
         },
