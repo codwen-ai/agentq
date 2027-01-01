@@ -118,6 +118,40 @@ try {
   try { if (-not $srvProc.HasExited) { Stop-Process -Id $srvProc.Id -Force -ErrorAction SilentlyContinue } } catch { }
   # The resident writes its log beside itself; a unique pipe name keeps it apart, and it is removed here.
   Get-ChildItem -LiteralPath (Split-Path (Resolve-Path $Server).Path) -Filter "server-$pipe-*.log*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
+  # G (2027-01-01). install.ps1 copied hookc4.c but never rebuilt the clients, so the live client ran a 12-05 build
+  # until 01-01. ensure-client.ps1 (run by install.ps1) rebuilds the clients that exist when their recorded source
+  # differs; $exe above is the reference build of the same source with the same flags.
+  $ensure = Join-Path (Split-Path (Resolve-Path $Source).Path) 'ensure-client.ps1'
+  $installText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\install.ps1'))
+  Check 'G0 install.ps1 installs ensure-client.ps1 and runs it' ($installText -match "'hooks\\resident\\ensure-client\.ps1'\s*=" -and $installText -match "hooks\\resident\\ensure-client\.ps1'\)\s*\}") ''
+  $ec = Join-Path $fx 'ec'; New-Item -ItemType Directory -Force $ec | Out-Null
+  Copy-Item -LiteralPath (Resolve-Path $Source).Path -Destination (Join-Path $ec 'hookc4.c')
+  $ref = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+  $srcHash = (Get-FileHash -LiteralPath (Join-Path $ec 'hookc4.c') -Algorithm SHA256).Hash
+  $cl = Join-Path $ec 'hookc.exe'; $clPost = Join-Path $ec 'hookc-post.exe'; $stampG = Join-Path $ec 'hookc.src-sha256'
+  [IO.File]::WriteAllText($cl, 'a stale client'); [IO.File]::WriteAllText($clPost, 'a stale client')
+  $g1 = "$(& $Pwsh -NoProfile -File $ensure -Dir $ec 2>&1)"
+  Check 'G1 stale clients are rebuilt from hookc4.c, both names' ((Get-FileHash $cl -Algorithm SHA256).Hash -eq $ref -and (Get-FileHash $clPost -Algorithm SHA256).Hash -eq $ref -and $g1 -match 'replaced hookc\.exe, hookc-post\.exe') $g1
+  Check 'G1 ... the source they were built from is recorded, and nothing is left aside' ((Test-Path -LiteralPath $stampG) -and ([IO.File]::ReadAllText($stampG).Trim() -eq $srcHash) -and -not @(Get-ChildItem -LiteralPath $ec -Filter '*.old-*').Count) "stamp=$(Get-Content -Raw -LiteralPath $stampG -ErrorAction SilentlyContinue)"
+  $t1 = (Get-Item -LiteralPath $cl).LastWriteTimeUtc
+  $g2 = "$(& $Pwsh -NoProfile -File $ensure -Dir $ec 2>&1)"
+  Check 'G2 an unchanged source costs nothing: no output, the client untouched' (-not $g2.Trim() -and (Get-Item -LiteralPath $cl).LastWriteTimeUtc -eq $t1) $g2
+  # A client that is RUNNING cannot be overwritten, only renamed: a long ping stands in for it.
+  Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\PING.EXE') -Destination $cl -Force
+  [IO.File]::WriteAllText($stampG, 'an older source')
+  $busy = Start-Process -FilePath $cl -ArgumentList @('-n', '120', '127.0.0.1') -WindowStyle Hidden -PassThru
+  try {
+    Start-Sleep -Milliseconds 500
+    $g3 = "$(& $Pwsh -NoProfile -File $ensure -Dir $ec 2>&1)"
+    Check 'G3 a running client is replaced all the same (moved aside while it runs)' (-not $busy.HasExited -and (Get-FileHash $cl -Algorithm SHA256).Hash -eq $ref -and @(Get-ChildItem -LiteralPath $ec -Filter 'hookc.old-*.exe').Count -eq 1) "$g3 | aside=$(@(Get-ChildItem -LiteralPath $ec -Filter '*.old-*' | ForEach-Object Name) -join ',')"
+  } finally { try { Stop-Process -Id $busy.Id -Force -ErrorAction SilentlyContinue; $busy.WaitForExit(10000) | Out-Null } catch { } }
+  $null = & $Pwsh -NoProfile -File $ensure -Dir $ec 2>&1
+  Check 'G4 ... and the file moved aside is removed once nothing runs it' (-not @(Get-ChildItem -LiteralPath $ec -Filter '*.old-*').Count) "$(@(Get-ChildItem -LiteralPath $ec -Filter '*.old-*' | ForEach-Object Name) -join ',')"
+  # Without gcc nothing is touched, and the stale state is said out loud.
+  [IO.File]::WriteAllText($stampG, 'an older source')
+  $g5 = "$(& $Pwsh -NoProfile -File $ensure -Dir $ec -Gcc (Join-Path $ec 'no-such-gcc.exe') 2>&1)"
+  Check 'G5 no gcc: a WARNING names the stale clients and the builder, exit 0, nothing replaced' ($LASTEXITCODE -eq 0 -and $g5 -match 'WARNING' -and $g5 -match 'STALE' -and $g5 -match 'build-client\.ps1' -and (Get-FileHash $cl -Algorithm SHA256).Hash -eq $ref) $g5
 } finally {
   Remove-Item -LiteralPath $fx -Recurse -Force -ErrorAction SilentlyContinue
 }
