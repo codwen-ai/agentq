@@ -29,6 +29,11 @@ evidence and what is still open for each row.
   the queue-side gate is never silently replaced by nothing. Config: `landPregate`, `landPregateRounds`,
   `landPregateFromMain`, `landPregateScratchWaitMin`. `AGENTQ_LAND_NO_PREGATE=1` turns it off. Journal: `land-pregate-ok`,
   `land-pregate-failed`, `land-pregate-skipped`, `land-pregate-slot-released`.
+- **The lock does not gate when main moved (ADR 0038 D1 stage 1, 2027-01-01).** When origin moved after the topic's
+  pre-gate passed, the land journals `land-reverify-outside`, hands the lock on with nothing pushed, re-runs its
+  pre-gate on the new tip OUTSIDE the lock and re-queues at the head (ranked from its first queue time). A batch, a
+  bisect, a skipped pre-gate or `landReverifyMax` rounds (default 2; 0 = off) gate in the lock as before, journaled
+  `land-gate-fallback` with the reason.
 - **The gate command.** `landGate.<repo>` (config) is what the land runs; `gateSuites.<repo>` names the suites and
   `run-all.ps1 -RepoSuites` resolves them, so the list has one home and cannot drift from what an
   `install.ps1 -RepoSuites` gate runs. A missing key or a name that is no suite here exits 2, never a silent

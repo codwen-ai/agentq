@@ -91,6 +91,22 @@ less safe than today; at worst it is today's land.
 
 E: hold p50 337 s -> < 10 s, p90 < 30 s; at today's 183 lands/day the lock is busy ~0.5 h/day (2 %).
 
+Stage 1 (owner 2027-01-01: "no agent waits in a queue for more than a few seconds"; he chose "main always green,
+re-verify outside the lock, keep the place at the head, then D2"). Built before D2, so the fallback above has an
+alternative when the miss is only "main moved": the holder hands the lock on with nothing pushed (`land-reverify-outside`,
+exit 75), the same land process re-runs its pre-gate on the new tip outside the lock, and its next ticket keeps its place
+at the head through the ADR 0029 marker. It applies to one topic, the holder's own, whose pre-gate passed and whose base
+really moved, with no ledger entry for the tree; a batch, a bisect, a skipped pre-gate and more than `landReverifyMax`
+rounds (default 2) take the fallback, journaled `land-gate-fallback` with the reason.
+
+- V (journal, 48 h to 2027-01-01 07:00Z): 88 in-lock gates in codai, brivio and agentq. 40 were this case (the pre-gate
+  passed, main moved before the grant), 34 a pre-gate that never ran because its rented slot read as foreign (a
+  host-less lander's child lease minted another session key - fixed in the same change), 10 a lockfile that differed
+  between the caller's slot and the rebased result, 4 other. codai: those tickets had waited p50 197 s before the
+  grant, the green-skip ones p50 1 s.
+- E: with land gaps >= 5 min 91 % of the time and a codai pre-gate p50 341 s, one round usually finds main unchanged;
+  what it does not buy is throughput under a deep queue - every land after the first is stale again. That is D2.
+
 ### D2. Gate the predicted tree before the lock (the land train)
 
 The tickets of `land:<repo>` form a train in rank order. For the ticket at rank k, the predicted base is the candidate

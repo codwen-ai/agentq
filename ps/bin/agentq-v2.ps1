@@ -31,6 +31,10 @@ $script:GateLog = $null
 $script:GateAttest = @()
 $script:GateReuse = ''
 $script:PregateResult = $null
+# Stage 1 (ADR 0038 D1, 2027-01-01): origin/<onto> as the last passing pre-gate of this land saw it, and the tree it
+# judged (Invoke-LandPregate) - read in the lock without scanning the journal.
+$script:PregateTip = $null
+$script:PregateTree = $null
 # ADR 0038 L3b: the repo's merge drivers as `git -c` arguments for this land (Get-LandMergeDriverArgs), whether the
 # land journaled them, and the once-per-process notes of a driver left out.
 $script:LandMergeArgs = @()
@@ -48,6 +52,8 @@ $script:LandSlotGateSaid = $false
 # B6 (2026-12-24): branch -> revert offences of the last Test-LandRevert (Invoke-LandSet refuses only those).
 $script:LandRevertBy = @{}
 $script:LandRevertUnattributed = @()
+# ADR 0038 D1 stage 1 (2027-01-01): how many times this land process left the lock to re-verify (Invoke-Land).
+$script:LandReverifyRound = 0
 # B1 (2026-12-24): session -> @{ at; read } - the holder session's last working agentq call (Get-SessionBeatAt).
 $script:SessionBeatCache = @{}
 # P1 (2026-12-25): session -> @{ exists; at; read } from the Copilot app's own session store (Get-SessionStateAt),
@@ -5581,11 +5587,15 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
   for ($round = 1; $round -le $rounds; $round++) {
     Invoke-GitNet @('-C', $main, 'fetch', '-q', 'origin', $Onto) | Out-Null
     $tip = "$(& git -C $main rev-parse "origin/$Onto" 2>$null)".Trim()
+    # Stage 1 (ADR 0038 D1): the tip a passing pre-gate judged - the land re-verifies outside the lock only when its
+    # base moved past it (Test-LandReverifyOutside).
+    $script:PregateTip = $tip
     $md = @(Get-LandMergeDriverArgs $repo.Name $main $Onto)   # ADR 0038 L3b: predict the tree the land's picks build
     if ($md.Count) { $md = @(Get-LandAttrSourceArgs $Onto) + $md }
     $mt = @(& git -C $main @md merge-tree --write-tree --no-messages "origin/$Onto" $topicSha 2>$null | ForEach-Object { "$_" })
     if ($LASTEXITCODE -or -not $mt.Count) { & $skip 'the merge onto the tip needs the land resolver'; return }
     $tree = $mt[0].Trim()
+    $script:PregateTree = $tree
     if ($tree -eq "$(& git -C $main rev-parse "$tip^{tree}" 2>$null)".Trim()) { $script:PregateResult = 'ok'; return }   # nothing to land
     $green = Test-GreenTree $repo.Name $tree $Gate
     if ($green) {
@@ -5967,6 +5977,43 @@ function Start-PostLand([string]$repoName, [string]$main, [string]$branch, [stri
     } catch {}
   }
 }
+# ADR 0038 D1, stage 1 (owner 2027-01-01: "no agent waits in a queue for more than a few seconds"). Over 48 h, 40 of 88
+# in-lock land gates (codai 38, agentq 2) ran because origin/<onto> moved after the topic's pre-gate had passed: each held
+# land:<repo> for the whole gate (codai p50 473 s) while every other land of the repo waited behind it. Such a land now
+# leaves the lock at once and re-verifies OUTSIDE it (exit 75 from Invoke-LandSet, looped by Invoke-Land): its pre-gate
+# judges the new tip, and its next ticket keeps its place at the head (Set-LandRequeueHeadMarker). Only where a pre-gate
+# can judge the same content again: one topic, this process's own, whose pre-gate passed in this attempt, with no ledger
+# entry for the tree (a verdict this process cannot use would only be found again), outside a batch or a bisect.
+# landReverifyMax bounds the rounds per land (default 2; 0 = the gate runs in the lock as before); past it the gate runs
+# in the lock, so a land is never less safe than before and never loops.
+function Get-LandReverifyMax([string]$repoName) {
+  if ("$env:AGENTQ_LAND_REVERIFY_MAX" -match '^\d+$') { return [int]$env:AGENTQ_LAND_REVERIFY_MAX }
+  $c = Get-Config
+  if (-not $c.ContainsKey('landReverifyMax') -or $null -eq $c['landReverifyMax']) { return 2 }
+  $v = $c['landReverifyMax']
+  if ($v -is [Collections.IDictionary]) {
+    if ($repoName -and $v.ContainsKey($repoName)) { return [math]::Max(0, [int]$v[$repoName]) }
+    if ($v.ContainsKey('*')) { return [math]::Max(0, [int]$v['*']) }
+    return 2
+  }
+  [math]::Max(0, [int]$v)
+}
+function Test-LandReverifyOutside([object[]]$set, [object[]]$picked, [bool]$ledgerHit, [string]$repoName, [string]$baseRev) {
+  $max = Get-LandReverifyMax $repoName
+  $round = [int]$script:LandReverifyRound + 1
+  $v = @{ ok = $false; why = ''; round = $round; max = $max }
+  if ($max -le 0) { $v.why = 'landReverifyMax is 0'; return $v }
+  if (@($set).Count -ne 1 -or @($picked).Count -ne 1 -or -not $picked[0].own) { $v.why = 'a batch has no pre-gate of its own'; return $v }
+  if ($script:LandAcc -and ([int]$script:LandAcc.gateRuns -gt 0 -or $script:LandAcc.bisected)) { $v.why = 'the land is bisecting a batch'; return $v }
+  if ($ledgerHit) { $v.why = 'the ledger has a verdict for this tree that this land cannot use, and a re-verify would only find it again'; return $v }
+  if ("$($script:PregateResult)" -ne 'ok') { $v.why = "this land's pre-gate did not pass in this attempt ($(if ($script:PregateResult) { $script:PregateResult } else { 'not run' })), so a re-verify could not judge the tree either"; return $v }
+  # The tree differs from the pre-gate's while origin/<onto> did NOT move (the land's replay builds another tree than the
+  # pre-gate's merge-tree): a re-verify would predict the same tree again, so it cannot help.
+  if ($script:PregateTip -and $baseRev -and "$($script:PregateTip)" -eq "$baseRev") { $v.why = "origin/$Onto did not move since the pre-gate ($(Short $baseRev 12)), yet the land built another tree than the pre-gate judged"; return $v }
+  if ($round -gt $max) { $v.why = "it re-verified outside the lock $($round - 1) time(s) already and origin moved again each time (landReverifyMax $max)"; return $v }
+  $v.ok = $true
+  $v
+}
 # One attempt to land a set of topics as ONE push (up to 3 rounds when origin moves). Uses $repo,
 # $main, $wt, $res from Invoke-Land. Result in $script:LandSetOut:
 #   results[branch] = @{ exit; sha; nothing }, failExit (whole-set failure), failSet, dropped, sha.
@@ -6330,6 +6377,9 @@ function Invoke-LandSet([object[]]$set) {
           Write-Output "land: $eqWhy - its verdict holds"
         }
       }
+      # Stage 1 (ADR 0038 D1): whether the ledger knows this exact tree at all, before the two checks below may set
+      # aside a verdict this process cannot use. A re-verify outside the lock would only find that same entry again.
+      $ledgerHit = [bool]$green
       # B5': a restricted push of a toolchain tree goes only on the verdict recorded for that exact tree. A ledger
       # hit alone (e.g. a gate an unrestricted process passed, or a reused verdict) leaves none, so gate it again:
       # a passing gate records one. Skipping here would only move the failure to the push, inside the land lock.
@@ -6358,6 +6408,14 @@ function Invoke-LandSet([object[]]$set) {
       if ($ownLane -and -not $ownLane.ok -and $ownLane.docs) {
         Write-Journal @{ event = 'land-gate-owntree-miss'; resource = $res; branch = $names; tree = $gateTree; ownTree = $ownLane.own; why = $ownLane.why; files = $ownLane.files; paths = @($picked | ForEach-Object { $_.branch }); ticket = "$($script:LandTicketId)"; reason = "every path is creditable on an own-tree verdict, but $($ownLane.why) - running the gate"; repo = $repo.Name }
       }
+      # Stage 1 (ADR 0038 D1, owner 2027-01-01): no verdict for this tree. Either the land leaves the lock and re-verifies
+      # outside it (Test-LandReverifyOutside), or the gate runs inside it as before - and then the reason is journaled
+      # (`land-gate-fallback`), so every in-lock gate says why it happened.
+      $rv = $null
+      if (-not $green -and -not ($ownLane -and $ownLane.ok)) {
+        $rv = Test-LandReverifyOutside $set $picked $ledgerHit $repo.Name $baseRev
+        if (-not $rv.ok) { Write-Journal @{ event = 'land-gate-fallback'; resource = $res; branch = $names; tree = $gateTree; round = $rv.round; max = $rv.max; why = $rv.why; ticket = "$($script:LandTicketId)"; reason = "the gate runs inside land:$($repo.Name): $($rv.why)"; repo = $repo.Name } }
+      }
       if ($green) {
         Write-Journal @{ event = 'land-gate-skipped-green'; resource = $res; branch = $Onto; tree = $gateTree; paths = @($picked | ForEach-Object { $_.branch }); reason = "tree $(Short $gateTree 12) passed '$Gate' at $($green['at']) ($($green['where']))"; repo = $repo.Name }
         Write-Output "land: gate skipped for $names - tree $(Short $gateTree 12) already passed '$Gate' ($($green['where']), $($green['at']))"
@@ -6366,6 +6424,17 @@ function Invoke-LandSet([object[]]$set) {
         Write-Journal @{ event = 'land-gate-owntree-credit'; resource = $res; branch = $names; sha = $ownSha; tree = $gateTree; ownTree = $ownLane.own; verdictKey = $ownLane.key; at = $ownLane.at; where = $ownLane.where; verified = $ownLane.verified; base = $ownLane.base; files = $ownLane.files; paths = @($picked | ForEach-Object { $_.branch }); ticket = "$($script:LandTicketId)"; reason = "every path is creditable on an own-tree verdict (landExactTree) and its own tree $(Short $ownLane.own 12) passed '$Gate' in a cloud run ($($ownLane.where), $($ownLane.at)): credited in the holder, no gate run (ADR 0038 L3a)"; repo = $repo.Name }
         Write-Output "land: gate credited for $names without a run - its own tree $(Short $ownLane.own 12) passed '$Gate' in a cloud run ($($ownLane.where), $($ownLane.at)) and it touches only landExactTree paths (ADR 0038 L3a)"
         Set-GreenTree $repo.Name $gateTree $Gate 0 'land' 'owntree'
+      } elseif ($rv -and $rv.ok) {
+        # The lock never gates (stage 1): nothing is pushed, the lock goes to the next waiter now, and Invoke-Land runs
+        # this topic again from the top - its pre-gate judges the new tip outside the lock, and the head marker below
+        # ranks its next ticket from its FIRST queue time, so it keeps its place.
+        $tp0 = $picked[0]
+        $pgTree = "$($script:PregateTree)"
+        $rvWhy = "origin/$Onto moved after the pre-gate of $($tp0.branch)$(if ($pgTree) { " passed tree $(Short $pgTree 12)" }), and tree $(Short $gateTree 12) has no verdict"
+        $mk = Set-LandRequeueHeadMarker $repo.Name "$($tp0.branch)" $Onto $script:LandTicket "it left the lock to re-verify outside it (round $($rv.round) of $($rv.max)): $rvWhy"
+        Write-Journal @{ event = 'land-reverify-outside'; resource = $res; branch = "$($tp0.branch)"; onto = $Onto; tree = $gateTree; pregateTree = $pgTree; round = $rv.round; max = $rv.max; marker = [bool]$mk; ticket = "$($script:LandTicketId)"; reason = "$rvWhy - no gate runs inside the lock: it is handed on now and the topic re-verifies outside it, keeping its place at the head"; repo = $repo.Name }
+        Write-Output "land: $rvWhy - no gate runs inside land:$($repo.Name): the lock is handed on now and $($tp0.branch) re-verifies OUTSIDE it (round $($rv.round) of $($rv.max)), then re-queues at the HEAD$(if (-not $mk) { ' (its head marker could not be written: it re-queues at the tail)' })"
+        $o.failExit = 75; return
       } else {
         $script:GateExit = 1; $script:GateSec = 0
         # NARROW THE IN-QUEUE GATE against the tree the PRE-GATE gated (2026-12-16). `Test-GreenTree` keys
@@ -6942,7 +7011,28 @@ function Clear-LandHookBypass([string]$repoName) {
   }
   $gone
 }
+# ADR 0038 D1 stage 1 (2027-01-01): a land that left the lock to re-verify (exit 75 from Invoke-LandSet, see
+# Test-LandReverifyOutside) runs again from the top: every check before the queue runs on the new tip, its pre-gate
+# judges the new tip OUTSIDE the lock, and its new ticket re-queues at the head. Test-LandReverifyOutside bounds the
+# rounds (landReverifyMax); the cap here only guards against a path that returns 75 without that bound.
 function Invoke-Land {
+  $script:LandReverifyRound = 0
+  while ($true) {
+    $script:PregateResult = $null
+    $script:PregateTip = $null
+    $script:PregateTree = $null
+    $script:LandExit = $null
+    Invoke-LandOnce
+    if ($script:LandExit -ne 75) { return }
+    $script:LandReverifyRound++
+    if ($script:LandReverifyRound -gt 10) {
+      [Console]::Error.WriteLine("land: $Branch left the land lock to re-verify $($script:LandReverifyRound) times - stopping here with nothing pushed; land it again.")
+      $script:LandExit = 3; return
+    }
+    Write-Output "land: re-verifying $Branch against the new origin/$Onto outside the land lock (round $($script:LandReverifyRound)); its next ticket keeps its place at the head"
+  }
+}
+function Invoke-LandOnce {
   $repo = Get-RepoInfo $RepoArg
   Assert-ExpectedRepo $repo
   if (-not $repo -or -not $Branch -or -not $Onto) { throw 'agentq land -Branch <topic> -Onto <dev|main> [-Gate "<cmd>"] -Purpose "why"' }
@@ -7517,7 +7607,7 @@ function Invoke-Land {
     # agentq.ps1, so this read is StrictMode-safe even when the land threw before reaching its own
     # result - and $null means "no exit code", which `[int]$null` would have reported as 0 (a success).
     $pfExit = if ($null -ne $script:LandExit) { [int]$script:LandExit } else { $script:PerfNoExit }
-    Complete-TicketRun $t $(if ($pfExit -eq 0) { 'done' } elseif ($pfExit -eq $script:PerfNoExit) { 'ended' } else { 'fail' }) $pfExit
+    Complete-TicketRun $t $(if ($pfExit -eq 0) { 'done' } elseif ($pfExit -eq $script:PerfNoExit) { 'ended' } elseif ($pfExit -eq 75) { 'reverify' } else { 'fail' }) $pfExit
     Remove-Item -LiteralPath $t.file, "$($t.file).hb" -Force -ErrorAction SilentlyContinue
     $script:LandTicketId = $null; $script:LandTicket = $null
   }
