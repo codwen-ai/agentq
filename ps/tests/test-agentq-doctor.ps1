@@ -676,6 +676,34 @@ try {
   $mrep = if ($mline) { $mline | ConvertFrom-Json } else { $null }
   Check '18k MUTATION without the refusal an unknown check reads as a green report (exit 0, 0 problems)' ($mcode -eq 0 -and $mrep -and [int]$mrep.problems -eq 0 -and @($mrep.rows).Count -le 2) "exit=$mcode out=$($mo -join ' | ')"
 
+  # ---- 19 cloud-placement: local heavy rows are named when a lane sat live (2027-01-01) --------------
+  # The check reads the journal's placement rows + lane heartbeats. Arm 1: 3 cloud-eligible local rows
+  # for a repo mapped to a LIVE ws -> ONE warn naming repo + lane. Arm 2: the same rows with no live lane
+  # -> no warn (an asleep lane is not an invitation). A Windows-path row and a repo without lanes must
+  # never be counted towards a warn.
+  Reset-State
+  [IO.File]::WriteAllText($cfg, '{"taskSlotsPerRepo":3,"taskSlotsMachine":5,"minFreeCommitGB":0,"cloudWorkspaces":{"alpha":["w1"]},"cloudEligibleResources":["build","verify"]}')
+  $hbLive = Join-Path $tmp 'hb-live.txt'
+  $freshHb = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+  [IO.File]::WriteAllText($hbLive, "    1234  $freshHb  gs://dragos-devcloud-devcloud-jobs/ws/w1/heartbeat`n")
+  $env:AGENTQ_DOCTOR_HEARTBEAT_LIST = $hbLive
+  $ts19 = (Ago 30).ToString('o')
+  $jl19 = @()
+  foreach ($n in 1..3) { $jl19 += '{"event":"placement","where":"local","repo":"alpha","resource":"build:alpha","reason":"-Where local","purpose":"fixture","ts":"' + $ts19 + '"}' }
+  $jl19 += '{"event":"placement","where":"cloud","repo":"alpha","resource":"build:alpha","reason":"-Where cloud","ts":"' + $ts19 + '"}'
+  $jl19 += '{"event":"placement","where":"local","repo":"alpha","resource":"verify:alpha","reason":"command names a Windows path/executable, stays local (the pool is Linux)","ts":"' + $ts19 + '"}'
+  $jl19 += '{"event":"placement","where":"local","repo":"zeta","resource":"build:zeta","reason":"-Where local","purpose":"no lane mapped","ts":"' + $ts19 + '"}'
+  Put (Join-Path $coord 'journal.jsonl') (($jl19 -join "`n") + "`n")
+  $r = DJ -All
+  $cp19 = Rows $r 'cloud-placement' 'warn'
+  Check '19 local rows + live lane: ONE warn naming the repo and the lane' ($cp19.Count -eq 1 -and $cp19[0].subject -eq 'alpha' -and $cp19[0].detail -match 'while lane\(s\) w1') $raw
+  $sum19 = @($r.rows | Where-Object { $_.check -eq 'cloud-placement' -and $_.kind -eq 'summary' })
+  Check '19 summary counts 4 local (Windows-path excluded) + 1 cloud, 1 repo over the floor' ($sum19.Count -eq 1 -and $sum19[0].detail -match '4 local \+ 1 cloud' -and $sum19[0].detail -match '1 repo\(s\) over the floor') $sum19[0].detail
+  [IO.File]::WriteAllText($hbLive, '')
+  $r = DJ -All
+  Check '19 no live lane: no warn row (the asleep lane is not an invitation)' (@(Rows $r 'cloud-placement' 'warn').Count -eq 0) $raw
+  $env:AGENTQ_DOCTOR_HEARTBEAT_LIST = $hbEmpty
+
   # restore the global switches and the shared install dir for the cleanup path
   $env:AGENTQ_INSTALL_DIR = $inst
   $env:AGENTQ_DOCTOR_NO_STALE = '1'

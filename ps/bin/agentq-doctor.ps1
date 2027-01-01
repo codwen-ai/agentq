@@ -996,7 +996,8 @@ function Test-DoctorDaemons {
     $stale = @(); $dark = @()
     if ($env:AGENTQ_DOCTOR_NO_QUEUE -ne '1') {
       $liveWs = @{}
-      $hbAt = if ($seen.Count) { Get-DoctorHeartbeatTimes $bucket } else { @{} }
+      if ($seen.Count -and $null -eq $script:DoctorHbTimes) { $script:DoctorHbTimes = Get-DoctorHeartbeatTimes $bucket }
+      $hbAt = if ($seen.Count) { $script:DoctorHbTimes } else { @{} }
       foreach ($w in @($seen.Keys)) {
         $age = $null
         if ($hbAt.ContainsKey($w)) { $age = [int]((Now) - $hbAt[$w]).TotalSeconds }
@@ -1029,6 +1030,90 @@ function Test-DoctorDaemons {
       }
     }
     Add-DoctorSummary 'cloud-live' "$($seen.Count) workspace(s) referenced by cloudWorkspaces: $($parked.Count) parked, $($stale.Count) with no live runner ($(if ($dark.Count) { "$($dark.Count) repo(s) with no live or wakeable lane" } else { 'every repo has a live or wakeable lane' }))"
+  }
+
+  # ---- 4d2. cloud-placement: heavy work ran LOCAL while an eligible lane was live ---------------------
+  # Placement is decided ONCE (Resolve-Placement): an explicit `-Where local` / AGENTQ_WHERE=local wins,
+  # the machine default is cloud with `cloudStrict` failing closed - so the remaining leak is not a silent
+  # fallback but HABIT. Measured 2026-12-30 -> 2027-01-01: 622 `-Where local` + 34 `AGENTQ_WHERE=local`
+  # rows against 0 auto-decided local ones, and one such pin (build:agentq, "the whole suite before
+  # commit") held a ticket 284 min at 100 % CPU while lanes sat idle. This check reads the journal's
+  # `placement` rows (a bounded tail - the live file is tens of MB), counts cloud-ELIGIBLE local ones per
+  # repo, and warns when a repo is at/over `doctorPlacementWarnMin` (default 3) in the last
+  # `doctorPlacementWindowHours` (default 24) AND at least one of its lanes is live right now. Rows that
+  # stayed local by construction (Windows-only command / Windows path - the pool is Linux) are excluded.
+  # Warn, never fail; `AGENTQ_DOCTOR_NO_QUEUE=1` skips it like the other queue checks.
+  function Test-DoctorCloudPlacement {
+    $cfg = Get-Config
+    if ($env:AGENTQ_DOCTOR_NO_QUEUE -eq '1') { Add-DoctorSummary 'cloud-placement' 'skipped (AGENTQ_DOCTOR_NO_QUEUE=1)'; return }
+    $map = if ($cfg.ContainsKey('cloudWorkspaces') -and $cfg['cloudWorkspaces']) { $cfg['cloudWorkspaces'] } else { @{} }
+    $winH = if ($cfg.ContainsKey('doctorPlacementWindowHours')) { [double]$cfg['doctorPlacementWindowHours'] } else { 24.0 }
+    $floor = if ($cfg.ContainsKey('doctorPlacementWarnMin')) { [int]$cfg['doctorPlacementWarnMin'] } else { 3 }
+    $kinds = if ($cfg.ContainsKey('cloudEligibleResources') -and $cfg['cloudEligibleResources']) { @($cfg['cloudEligibleResources']) } else { @('build', 'verify') }
+    $cut = (Now).AddHours(-$winH)
+    # One bounded tail read of the journal (12 MB ~ more than a day at the current rate; the file is tens
+    # of MB, and Read-Journal's own contract stays untouched). A tail slice usually starts mid-line: drop it.
+    $lines = @()
+    try {
+      $jf = Join-Path $Root 'journal.jsonl'
+      if ([IO.File]::Exists($jf)) {
+        $fs = [IO.File]::Open($jf, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+          $start = [math]::Max(0, $fs.Length - 12582912)
+          $null = $fs.Seek($start, [IO.SeekOrigin]::Begin)
+          $buf = New-Object byte[] ([int]($fs.Length - $start))
+          $read = $fs.Read($buf, 0, $buf.Length)
+          $lines = @(([Text.Encoding]::UTF8.GetString($buf, 0, $read)) -split "`n")
+          if ($start -gt 0 -and $lines.Count -gt 1) { $lines = @($lines[1..($lines.Count - 1)]) }
+        } finally { $fs.Dispose() }
+      }
+    } catch { $lines = @() }
+    $cloudR = 0; $localR = 0; $byRepo = @{}
+    foreach ($ln in $lines) {
+      if ("$ln" -notmatch '"event":"placement"') { continue }
+      $d = $null
+      try { $d = "$ln" | ConvertFrom-Json -DateKind String } catch { continue }
+      $where = "$(P $d 'where' '')"
+      if ($where -eq 'cloud') { $cloudR++; continue }
+      if ($where -ne 'local') { continue }
+      $ts = $null
+      try { $ts = ParseUtcOrNull "$(P $d 'ts' '')" } catch { $ts = $null }
+      if (-not $ts -or $ts -lt $cut) { continue }
+      $kind = ("$(P $d 'resource' '')" -split ':')[0]
+      if ($kind -notin $kinds) { continue }
+      $reason = "$(P $d 'reason' '')"
+      # properly local by construction: the command named Windows material the Linux pool cannot run
+      if ($reason -match 'windows-only|Windows path') { continue }
+      $localR++
+      $r = "$(P $d 'repo' '')"; if (-not $r) { $r = '(no repo)' }
+      if (-not $byRepo.ContainsKey($r)) { $byRepo[$r] = @{ n = 0; reasons = @{} } }
+      $byRepo[$r].n = [int]$byRepo[$r].n + 1
+      $rk = if ($reason) { $reason } else { '(unstated)' }
+      $byRepo[$r].reasons[$rk] = [int]$byRepo[$r].reasons[$rk] + 1
+    }
+    $warned = 0
+    if ($byRepo.Count) {
+      # a lane is LIVE when its heartbeat is younger than the 240 s cloud-live uses; the listing is
+      # memoised per doctor run ($script:DoctorHbTimes), so this costs nothing after cloud-live ran.
+      $bucket = 'dragos-devcloud-devcloud-jobs'
+      if ($null -eq $script:DoctorHbTimes) { $script:DoctorHbTimes = Get-DoctorHeartbeatTimes $bucket }
+      $hbAt = $script:DoctorHbTimes
+      $liveWs = @{}
+      foreach ($w in @($map.GetEnumerator() | ForEach-Object { Get-CloudWorkspaceMembers $_.Value } | Where-Object { $_ } | Sort-Object -Unique)) {
+        if ($hbAt.ContainsKey("$w") -and ((Now) - $hbAt["$w"]).TotalSeconds -lt 240) { $liveWs["$w"] = $true }
+      }
+      foreach ($r in @($byRepo.Keys | Sort-Object)) {
+        $info = $byRepo[$r]
+        if ([int]$info.n -lt $floor) { continue }
+        $lanes = @(); if ($map.ContainsKey($r)) { $lanes = @(Get-CloudWorkspaceMembers $map[$r] | Where-Object { $_ }) }
+        $live = @($lanes | Where-Object { $liveWs.ContainsKey("$_") })
+        if (-not $live.Count) { continue }
+        $warned++
+        $rtxt = @($info.reasons.Keys | Sort-Object { -[int]$info.reasons[$_] } | ForEach-Object { "$([int]$info.reasons[$_])x $_" }) -join '; '
+        Add-DoctorRow 'cloud-placement' 'warn' $r "$($info.n) cloud-eligible run(s) stayed LOCAL in the last $([int]$winH) h ($rtxt) while lane(s) $($live -join '+') are live NOW - the cloud lane could have taken them" "drop -Where local for heavy work (machine default is cloud, cloudStrict on; '$r' has lanes $($lanes -join '+')); keep the pin only for runs that truly need this box (device / USB / keychain / prod-only steps)"
+      }
+    }
+    Add-DoctorSummary 'cloud-placement' "$localR local + $cloudR cloud explicit placement row(s) in the journal tail (window $([int]$winH) h, kinds $($kinds -join '/')); $warned repo(s) over the floor ($floor) with a live lane"
   }
 
   # ---- 4e. land-wait: a shared workspace is only a COST when a second job actually waits ------------
@@ -1166,6 +1251,7 @@ function Invoke-Doctor {
   $script:DoctorExit = 0
   $script:DoctorRows = [System.Collections.Generic.List[object]]::new()
   $script:DoctorGitCmds = $null; $script:DoctorLeases = $null; $script:DoctorInstall = $null
+  $script:DoctorHbTimes = $null   # memoized heartbeat listing shared by cloud-live and cloud-placement
   $sw = [Diagnostics.Stopwatch]::StartNew()
   $scope = $null
   try { $scope = Get-DoctorScope }
@@ -1191,6 +1277,7 @@ function Invoke-Doctor {
     'daemons'             = { Test-DoctorDaemons }
     'cloud-lanes'         = { Test-DoctorCloudLanes $scope }
     'cloud-live'          = { Test-DoctorCloudLive }
+    'cloud-placement'     = { Test-DoctorCloudPlacement }
     'land-wait'           = { Test-DoctorLandWait }
     'prewarm'             = { Test-DoctorPrewarm }
     'chat-hint'           = { Test-DoctorChatHint }

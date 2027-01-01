@@ -54,6 +54,22 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     verdict does not depend on peer agents' git): kept while `git maintenance` runs, removed while only a fetch --prune
     runs, a fresh lock untouched, dry run, fail-closed, the once-a-day alert.
 
+- **`agentq doctor` gains a `cloud-placement` check: heavy work that stayed LOCAL while an eligible lane
+  sat live is now visible (2027-01-01).**
+  - Reads the last ~12 MB of the journal (bounded tail; `Read-Journal`'s contract untouched), counts the
+    `placement` rows with `where=local` for cloud-eligible kinds (`cloudEligibleResources`) per repo in the
+    window `doctorPlacementWindowHours` (default 24 h), and warns per repo at/over `doctorPlacementWarnMin`
+    (default 3) while at least one of the repo's lanes has a live heartbeat (< 240 s; the listing is
+    memoised per run as `$script:DoctorHbTimes`, shared with `cloud-live`). Rows that stay local by
+    construction (Windows-only / Windows-path commands - the pool is Linux) are excluded; never `fail`;
+    `AGENTQ_DOCTOR_NO_QUEUE=1` skips it like the other queue checks.
+  - Measured motivation (fleet audit 2027-01-01, `docs/status/2027-01-01-cloud-placement-baseline.md`):
+    622 explicit `-Where local` + 34 `AGENTQ_WHERE=local` placements against 0 auto-decided local ones, and
+    one such pin held `build:agentq` 284 min at 100 % CPU while lanes sat idle. The leak is habit, and this
+    row names it.
+  - Suite `test-agentq-doctor.ps1` case 19 pins both directions (local rows + a live lane -> one warn
+    naming repo and lane; the same rows with no live lane -> silence) and the Windows-path exclusion.
+
 - **The land lock does not run a gate when main moved after the pre-gate: the land re-verifies outside it (2027-01-01).**
   - ADR 0038 D1, stage 1, as the owner chose it ("main always green; re-verify outside the lock, keeping the place at
     the head"). Over 48 h, 40 of the 88 in-lock land gates (codai 38, agentq 2) ran only because `origin/<onto>` moved
