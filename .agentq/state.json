@@ -1,5 +1,5 @@
 {
-  "exportedAt": "2027-01-01T07:02:24.572Z",
+  "exportedAt": "2027-01-01T07:17:39.796Z",
   "plans": [
     {
       "goal": "kodwen-n-xxx: flux complet de acces restrictionat per-user (KYC Stripe Identity -> formular de asumare EN obligatoriu, versionat -> evaluare AI scor+rezumat -> consola admin cu aprobare/respingere/re-evaluare -> grant per utilizator, inclusiv membri de echipa individuali); research -> decizii ADR -> build complet -> teste + proba live -> text legal aprobat de owner inainte de productie",
