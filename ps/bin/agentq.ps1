@@ -655,6 +655,10 @@ function Get-AgentHostPid {
   try {
     $p = (Get-Process -Id $PID).Parent
     if ($p) { $parent = $p.Id }
+    # Test seam (2027-01-01): a suite always runs under an agent host (VS Code, the Copilot app), so the host-less
+    # branch below - a job-start job, a scheduled task - cannot be reached end to end without it. The real parent
+    # pid is kept above: it stays the numeric owner, exactly as on a host-less machine.
+    if ($env:AGENTQ_FAKE_NO_AGENT_HOST -eq '1') { $p = $null }
     for ($i = 0; $p -and $i -lt 8; $i++) {
       if ($script:AgentHostNames -contains $p.ProcessName) { $script:AgentHostPidCache = $p.Id; return $p.Id }
       $p = $p.Parent
@@ -708,6 +712,14 @@ function Get-SessionId {
   "term-$hostPid"
 }
 $Session = Get-SessionId
+# 2027-01-01: a process-scoped key names THIS process only, so every agentq child it spawns minted a key of its
+# own - and the land engine judges ownership by the session. Measured over 48 h: 34 of 88 in-lock land gates
+# (codai 28, brivio 4, agentq 2) came from a land whose pre-gate rented its slot through a child `agentq lease`,
+# recorded under the CHILD's key: the land then read its own slot as "no longer leased by this session", skipped
+# the pre-gate and gated inside the land lock, and the child `unlease` was refused as foreign, so the slot stayed
+# held until the stale reclaim (~15 min). Exported, the children of this process keep its identity; a session
+# that came from the environment or from an agent host is inherited or re-derived the same way already.
+if ($script:SessionUnstable -and -not $script:SessionSource -and -not $env:AGENTQ_SESSION) { $env:AGENTQ_SESSION = $Session }
 
 # Declared here, not first-assigned in the function: Set-StrictMode -Version 3 makes READING an unset
 # variable a terminating error, and Get-RepoInfo can be called before anything else writes it.
@@ -4254,7 +4266,9 @@ if (-not $script:ReadOnly -and $Verb.ToLowerInvariant() -notin 'since', 'help', 
 # One journal line per process when the session key had to fall back to a process-scoped token
 # (identity program, 2026-11-30). It sits HERE, not inside the identity function: that runs before
 # Write-Journal is defined, and a coordination record that cannot be written is not a record.
-if ($script:SessionUnstable -and -not $script:SessionUnstableLogged) {
+# Only the process that MINTED the key says so: a child that inherited it through AGENTQ_SESSION (or any session
+# named by the environment) has a key that did not come from this process.
+if ($script:SessionUnstable -and -not $script:SessionUnstableLogged -and -not $script:SessionSource) {
   $script:SessionUnstableLogged = $true
   Write-Journal @{ event = 'session-unstable'; resource = "session:$Session"; session = $Session; reason = 'no agent host found in the ancestor chain; this session key is process-scoped (nostable-<pid>-<start>) and must not be treated as a stable identity' }
 }

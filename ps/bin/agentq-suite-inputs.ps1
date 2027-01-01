@@ -97,9 +97,10 @@ $script:AqSuiteInputMap = [ordered]@{
     'shared commit'           = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-agentq-shared-commit.ps1')
     'publish'                 = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-agentq-publish.ps1')
     'land precheck'           = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-land-precheck.ps1')
-    'land pregate'            = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/devcloud/**', 'ps/tests/test-land-pregate.ps1')
-    'land pregate slots'      = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/devcloud/**', 'ps/tests/test-land-pregate.ps1')
-    'land pregate quarantine' = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/devcloud/**', 'ps/tests/test-land-pregate.ps1')
+    'land pregate'            = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/devcloud/**', 'ps/tests/test-land-pregate.ps1', 'ps/tests/fake-gate.ps1')
+    'land pregate slots'      = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/devcloud/**', 'ps/tests/test-land-pregate.ps1', 'ps/tests/fake-gate.ps1')
+    'land pregate quarantine' = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/devcloud/**', 'ps/tests/test-land-pregate.ps1', 'ps/tests/fake-gate.ps1')
+    'land pregate reverify'   = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/devcloud/**', 'ps/tests/test-land-pregate.ps1', 'ps/tests/fake-gate.ps1')
     'land pregate stale ref'  = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-land-pregate-stale-ref.ps1')
     # a topic whose merge RESOLUTION reverts origin content with no conflict (the spawn-round2 incident).
     'land stale base'         = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-land-stale-base.ps1')
@@ -136,7 +137,7 @@ $script:AqSuiteInputMap = [ordered]@{
     'post-land hook'          = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-post-land.ps1')
     # ADR 0019 (2026-12-24): the gate cache - the module, the gate that reads it, the runner that records it (its W
     # section runs the REAL run-all.ps1), and the selection it rides on.
-    'gate cache'              = @('ps/bin/agentq-gate-cache.ps1', 'ps/devcloud/gate.ps1', 'ps/tests/run-all.ps1', 'ps/bin/agentq-suite-inputs.ps1', 'ps/tests/test-gate-cache.ps1')
+    'gate cache'              = @('ps/bin/agentq-gate-cache.ps1', 'ps/devcloud/gate.ps1', 'ps/tests/run-all.ps1', 'ps/bin/agentq-suite-inputs.ps1', 'ps/bin/agentq-config.json#gateSuites', 'ps/tests/test-gate-cache.ps1')
     # ADR 0018 (2026-12-24, P0): app-managed worktrees are never pruned/migrated/moved; the prune task's gate. migrate
     # shells out to `agentq backup`, hence the engine.
     'worktree app guard'      = @('ps/bin/worktree.ps1', 'ps/bin/worktree-prune-task.ps1', 'ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-worktree-app-guard.ps1')
@@ -149,13 +150,13 @@ $script:AqSuiteInputMap = [ordered]@{
     # --- the wiring / installer suites: they read the whole tree or the suite table -----------------
     'install'                 = @('ps/**')
     'script scope'            = @('ps/**', 'ps/tests/test-script-scope.ps1')
-    'install wiring'          = @('ps/install.ps1', 'ps/tests/run-all.ps1', 'ps/bin/agentq-config.json', 'ps/tests/test-install-wiring.ps1')
+    'install wiring'          = @('ps/install.ps1', 'ps/tests/run-all.ps1', 'ps/bin/agentq-config.json', 'ps/bin/agentq-config.json#gateSuites', 'ps/tests/test-install-wiring.ps1')
     'land gate pool'          = @('ps/bin/agentq-config.json', 'ps/tests/land-gate-pool.allow.json', 'ps/tests/test-land-gate-pool.ps1', 'ps/devcloud/**', 'ps/bin/agentq-v2.ps1')
 
     # --- the gate's OWN selection + the read-back verbs (2026-11-28) -------------------------------
     # These four were in gateSuites.agentq with NO entry here, so they could never be SKIPPED (an
     # unknown suite always runs). Each maps to the module it drives (measured from its own suite file).
-    'gate input selection'    = @('ps/bin/agentq-suite-inputs.ps1', 'ps/tests/test-gate-input-selection.ps1')
+    'gate input selection'    = @('ps/bin/agentq-suite-inputs.ps1', 'ps/bin/agentq-config.json#gateSuites', 'ps/tests/test-gate-input-selection.ps1')
     'agentq timings'          = @('ps/bin/agentq-timings.ps1', 'ps/bin/agentq.ps1', 'ps/tests/test-agentq-timings.ps1')
     'agentq reclaim'          = @('ps/bin/agentq-reclaim.ps1', 'ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-agentq-reclaim.ps1')
     'agentq approve'          = @('ps/bin/agentq-approve.ps1', 'ps/bin/agentq-approve-gui.ps1', 'ps/tests/test-agentq-approve.ps1')
@@ -196,7 +197,7 @@ $script:AqSuiteInputMap = [ordered]@{
         'perf'                    = @('ps/tests/test-agentq-perf.ps1')
         'recipes'                 = @('ps/tests/test-recipes.ps1')
         'git net timeout'         = @('ps/tests/test-git-net-timeout.ps1')
-        'gate suites exist'       = @('ps/tests/test-gate-suites-exist.ps1', 'ps/tests/run-all.ps1')
+        'gate suites exist'       = @('ps/tests/test-gate-suites-exist.ps1', 'ps/tests/run-all.ps1', 'ps/bin/agentq-config.json#gateSuites')
         'install drift'           = @('ps/tests/test-install-drift.ps1')
         'profiler regression'     = @('ps/tests/test-agentq-profile.ps1')
         'slo second red'          = @('ps/tests/slo-second-red.test.mjs', 'ps/tests/slo-second-red-baseline.json')
@@ -289,13 +290,14 @@ function Get-AqChangedPaths {
 }
 
 # The suite TABLE of a run-all.ps1 text: the 1-based line numbers of its `$suites = [ordered]@{` opener and
-# of the first top-level `}` after it, or $null when that shape is not there.
+# of the first top-level `}` after it, or $null when that shape is not there. -OpenRx names another table's opener
+# (the input map below uses it).
 function Get-AqSuiteTableRange {
-    param([string[]]$Lines)
+    param([string[]]$Lines, [string]$OpenRx = '^\$suites\s*=\s*\[ordered\]@\{\s*$')
     $start = -1
     for ($i = 0; $i -lt @($Lines).Count; $i++) {
         $l = "$($Lines[$i])"
-        if ($start -lt 0) { if ($l -match '^\$suites\s*=\s*\[ordered\]@\{\s*$') { $start = $i + 1 } }
+        if ($start -lt 0) { if ($l -match $OpenRx) { $start = $i + 1 } }
         elseif ($l -match '^\}\s*$') { return [pscustomobject]@{ Start = $start; End = $i + 1 } }
     }
     return $null
@@ -311,7 +313,9 @@ function Get-AqSuiteTableRange {
 # comment on either side (a line-based reading would be unsafe), any git error - is TableOnly=$false, and the
 # caller widens to every suite as before.
 function Get-AqRunAllTableDelta {
-    param([string]$RepoRoot = '.', [string]$Base, [string]$Head = 'HEAD', [string]$Path = 'ps/tests/run-all.ps1')
+    param([string]$RepoRoot = '.', [string]$Base, [string]$Head = 'HEAD', [string]$Path = 'ps/tests/run-all.ps1',
+        [string]$OpenRx = '^\$suites\s*=\s*\[ordered\]@\{\s*$',
+        [string]$EntryRx = "^\s*'([^']+)'\s*=\s*@\(\s*'-(?:File|Command)'.*\)\s*(?:#.*)?$")
     $no = [pscustomobject]@{ TableOnly = $false; Suites = @(); Reason = '' }
     if (-not $Base -or -not "$Base".Trim()) { $no.Reason = 'no base commit'; return $no }
     $mb = Invoke-AqGitCapture -RepoRoot $RepoRoot -GitArgs @('merge-base', $Base, $Head)
@@ -321,14 +325,14 @@ function Get-AqRunAllTableDelta {
     foreach ($side in @(@{ Key = '-'; Rev = $old }, @{ Key = '+'; Rev = $Head })) {
         $f = Invoke-AqGitCapture -RepoRoot $RepoRoot -GitArgs @('show', "$($side.Rev):$Path") -KeepBlank
         if (-not $f.Ok) { $no.Reason = "cannot read $Path at $($side.Rev)"; return $no }
-        if (@($f.Lines | Where-Object { "$_" -match '@["'']\s*$' -or "$_".Contains('<#') }).Count) { $no.Reason = 'a here-string or block comment makes a line-based reading unsafe'; return $no }
-        $r = Get-AqSuiteTableRange -Lines @($f.Lines)
+        if (Test-AqLineReadingUnsafe -Lines @($f.Lines)) { $no.Reason = 'a here-string or block comment makes a line-based reading unsafe'; return $no }
+        $r = Get-AqSuiteTableRange -Lines @($f.Lines) -OpenRx $OpenRx
         if ($null -eq $r) { $no.Reason = 'no suite table found'; return $no }
         $range[$side.Key] = $r
     }
     $d = Invoke-AqGitCapture -RepoRoot $RepoRoot -GitArgs @('diff', '--unified=0', '--no-color', '--no-ext-diff', $old, $Head, '--', $Path) -KeepBlank
     if (-not $d.Ok) { $no.Reason = 'git diff failed'; return $no }
-    $entryRx = "^\s*'([^']+)'\s*=\s*@\(\s*'-(?:File|Command)'.*\)\s*(?:#.*)?$"
+    $entryRx = $EntryRx
     $names = New-Object System.Collections.Generic.List[string]
     $ln = @{ '-' = 0; '+' = 0 }
     $inHunk = $false
@@ -348,6 +352,89 @@ function Get-AqRunAllTableDelta {
         if ($inTable -and $balanced -and $body -match $entryRx) { if (-not $names.Contains($Matches[1])) { $names.Add($Matches[1]) }; continue }
         $no.Reason = "line $at of $Path is not a suite-table entry"
         return $no
+    }
+    [pscustomobject]@{ TableOnly = $true; Suites = @($names); Reason = '' }
+}
+
+# A line-based reading of a script is unsafe when it holds a here-string or a block comment: a line inside one can
+# look like an entry or a comment. Asked of the PowerShell tokenizer, so the markers quoted inside an ordinary string
+# do not count (this module quotes them itself, and a plain text search refused its own input map for that); a text
+# that does not parse cleanly is unsafe too.
+function Test-AqLineReadingUnsafe {
+    param([string[]]$Lines)
+    $tokens = $null; $errors = $null
+    try { [void][Management.Automation.Language.Parser]::ParseInput((@($Lines) -join "`n"), [ref]$tokens, [ref]$errors) } catch { return $true }
+    if (@($errors).Count) { return $true }
+    foreach ($t in @($tokens)) {
+        if ($t.Kind -eq [Management.Automation.Language.TokenKind]::HereStringExpandable -or $t.Kind -eq [Management.Automation.Language.TokenKind]::HereStringLiteral) { return $true }
+        if ($t.Kind -eq [Management.Automation.Language.TokenKind]::Comment -and "$($t.Text)".StartsWith('<#')) { return $true }
+    }
+    $false
+}
+
+# ps/bin/agentq-suite-inputs.ps1 is THIS map, and most of its edits are one ENTRY - the inputs a suite declares (a new
+# suite adds one: 13 of the 68 commits that touched the three harness tables in the 30 days to 2027-01-01 touched all
+# three). An entry changes how THAT suite is selected, never another one. The same reading as the run-all.ps1 table:
+# TableOnly=$true only when every changed line is blank, a whole-line comment or a single-line entry inside the
+# `$script:AqSuiteInputMap` block of its own side; anything else (the global list, a function) widens.
+function Get-AqInputMapDelta {
+    param([string]$RepoRoot = '.', [string]$Base, [string]$Head = 'HEAD', [string]$Path = 'ps/bin/agentq-suite-inputs.ps1')
+    Get-AqRunAllTableDelta -RepoRoot $RepoRoot -Base $Base -Head $Head -Path $Path -OpenRx '^\$script:AqSuiteInputMap\s*=\s*\[ordered\]@\{\s*$' -EntryRx "^\s*'([^']+)'\s*=\s*@\(.*\)\s*(?:#.*)?$"
+}
+
+# A JSON value with every object's keys sorted, as compact text: two configs are equal once this says so.
+function ConvertTo-AqCanonicalJson($Value) {
+    if ($null -eq $Value) { return 'null' }
+    if ($Value -is [Collections.IDictionary]) {
+        $parts = foreach ($k in @($Value.Keys | ForEach-Object { "$_" } | Sort-Object -CaseSensitive)) { (ConvertTo-Json -InputObject $k -Compress) + ':' + (ConvertTo-AqCanonicalJson $Value[$k]) }
+        return '{' + (@($parts) -join ',') + '}'
+    }
+    if ($Value -is [Collections.IEnumerable] -and $Value -isnot [string]) {
+        $parts = foreach ($x in $Value) { ConvertTo-AqCanonicalJson $x }
+        return '[' + (@($parts) -join ',') + ']'
+    }
+    ConvertTo-Json -InputObject $Value -Compress
+}
+
+# ps/bin/agentq-config.json is a harness global because `gateSuites.<repo>` is the list being narrowed, and 22 of the
+# 46 commits that touched it in 30 days touched that key - a new suite adds one line there. Measured 2027-01-01: a land
+# that added ONE suite (decision capture: one `gateSuites` line and one run-all.ps1 entry) ran all ~70 gate suites on
+# this host for 58 min and was reaped. TableOnly=$true ONLY when both sides parse as JSON objects and are equal with
+# `gateSuites` set aside and every `gateSuites` value is a list; Suites names every suite a list GAINED (a removed one
+# no longer runs). Anything else - another key, a parse error, any git error - is TableOnly=$false, and the caller
+# widens as before. The caller then runs the suites that read `gateSuites` (they declare GateSuitesInput below) instead
+# of every suite that declares the config for its other keys.
+$script:AqGateSuitesInput = 'ps/bin/agentq-config.json#gateSuites'
+function Get-AqConfigGateSuitesDelta {
+    param([string]$RepoRoot = '.', [string]$Base, [string]$Head = 'HEAD', [string]$Path = 'ps/bin/agentq-config.json')
+    $no = [pscustomobject]@{ TableOnly = $false; Suites = @(); Reason = '' }
+    if (-not $Base -or -not "$Base".Trim()) { $no.Reason = 'no base commit'; return $no }
+    $mb = Invoke-AqGitCapture -RepoRoot $RepoRoot -GitArgs @('merge-base', $Base, $Head)
+    if (-not $mb.Ok -or -not @($mb.Lines).Count) { $no.Reason = 'no merge base'; return $no }
+    $old = "$(@($mb.Lines)[0])".Trim()
+    $cfg = @{}
+    foreach ($side in @(@{ Key = '-'; Rev = $old }, @{ Key = '+'; Rev = $Head })) {
+        $f = Invoke-AqGitCapture -RepoRoot $RepoRoot -GitArgs @('show', "$($side.Rev):$Path") -KeepBlank
+        if (-not $f.Ok) { $no.Reason = "cannot read $Path at $($side.Rev)"; return $no }
+        $o = $null
+        try { $o = (@($f.Lines) -join "`n") | ConvertFrom-Json -AsHashtable -DateKind String -ErrorAction Stop } catch { $o = $null }
+        if (-not ($o -is [Collections.IDictionary])) { $no.Reason = "$Path is not a JSON object at $($side.Rev)"; return $no }
+        $cfg[$side.Key] = $o
+    }
+    $rest = @{}; $gs = @{}
+    foreach ($k in '-', '+') {
+        $copy = @{}
+        foreach ($n in @($cfg[$k].Keys)) { if ("$n" -cne 'gateSuites') { $copy["$n"] = $cfg[$k][$n] } }
+        $rest[$k] = ConvertTo-AqCanonicalJson $copy
+        $gs[$k] = if ($cfg[$k].Contains('gateSuites')) { $cfg[$k]['gateSuites'] } else { @{} }
+        if (-not ($gs[$k] -is [Collections.IDictionary])) { $no.Reason = "gateSuites is not an object at the $(if ($k -eq '-') { 'base' } else { 'head' })"; return $no }
+        foreach ($rk in @($gs[$k].Keys)) { $v = $gs[$k][$rk]; if ($null -ne $v -and ($v -is [string] -or $v -is [Collections.IDictionary] -or -not ($v -is [Collections.IEnumerable]))) { $no.Reason = "gateSuites.$rk is not a list"; return $no } }
+    }
+    if ($rest['-'] -cne $rest['+']) { $no.Reason = "a key other than gateSuites changed in $Path"; return $no }
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($rk in @($gs['+'].Keys)) {
+        $was = if ($gs['-'].Contains($rk)) { @($gs['-'][$rk] | ForEach-Object { "$_" }) } else { @() }
+        foreach ($s in @($gs['+'][$rk] | ForEach-Object { "$_" })) { if ($was -notcontains $s -and -not $names.Contains($s)) { $names.Add($s) } }
     }
     [pscustomobject]@{ TableOnly = $true; Suites = @($names); Reason = '' }
 }
@@ -490,7 +577,7 @@ function Select-AqSuites {
 
     $globalChanged = $false; $globalReason = ''
     # set here, never inherited: an unset local would read a caller's variable of the same name
-    $tableSuites = @(); $tableNote = ''
+    $tableSuites = @(); $tableNote = ''; $tableWhere = @{}
     # NOTE the name: `$changedPaths` would BE the parameter `$ChangedPaths` (PowerShell variable names are
     # case-INSENSITIVE), so `$changedPaths = @()` silently REPLACED whatever the caller passed and the
     # selection collapsed to "nothing changed" - every suite that declares inputs skipped. Measured
@@ -525,19 +612,34 @@ function Select-AqSuites {
                 if ($hit.Count) { $hitGlobs += $g; $hitPaths += $hit }
             }
             if (-not $globalChanged -and $hitGlobs.Count) {
-                # The one exception (see Get-AqRunAllTableDelta): an edit of run-all.ps1 confined to suite-table
-                # entries and comments runs the entries it touched plus every suite that declares run-all.ps1.
+                # The exceptions (see Get-AqRunAllTableDelta, Get-AqInputMapDelta, Get-AqConfigGateSuitesDelta): an edit of the
+                # run-all.ps1 suite table, of this input map or of `gateSuites` - entries and comments only - runs the entries it
+                # touched plus every suite that declares the file (for the config: the suites that read `gateSuites`). Every
+                # changed harness global must be one of the three and read as entries-only; anything else widens.
                 $hitPaths = @($hitPaths | Select-Object -Unique)
-                $td = $null
-                if ($hitGlobs.Count -eq 1 -and $hitGlobs[0] -eq 'ps/tests/run-all.ps1' -and $hitPaths.Count -eq 1) {
-                    $td = Get-AqRunAllTableDelta -RepoRoot $RepoRoot -Base $Base -Head $Head
+                $entryReaders = [ordered]@{
+                    'ps/tests/run-all.ps1'           = @{ fn = 'Get-AqRunAllTableDelta'; what = 'its suite table' }
+                    'ps/bin/agentq-suite-inputs.ps1' = @{ fn = 'Get-AqInputMapDelta'; what = 'its input map' }
+                    'ps/bin/agentq-config.json'      = @{ fn = 'Get-AqConfigGateSuitesDelta'; what = 'gateSuites' }
                 }
-                if ($td -and $td.TableOnly) {
-                    $tableSuites = @($td.Suites)
-                    $tableNote = 'ps/tests/run-all.ps1 changed only in its suite table (' + $(if ($tableSuites.Count) { "entries: $($tableSuites -join ', ')" } else { 'comments only' }) + ')'
+                $notes = @(); $whyNot = ''; $entriesOnly = $true
+                foreach ($hp in $hitPaths) {
+                    if (-not $entryReaders.Contains("$hp")) { $entriesOnly = $false; break }
+                    $er = $entryReaders["$hp"]
+                    $td = & $er.fn -RepoRoot $RepoRoot -Base $Base -Head $Head
+                    if (-not ($td -and $td.TableOnly)) { $entriesOnly = $false; $whyNot = $(if ($td) { "$($td.Reason)" } else { '' }); break }
+                    foreach ($n in @($td.Suites)) { $tableSuites += "$n"; $tableWhere["$n".ToLowerInvariant()] = "$hp" }
+                    $notes += "$hp changed only in $($er.what) (" + $(if (@($td.Suites).Count) { "entries: $(@($td.Suites) -join ', ')" } else { 'comments only' }) + ')'
+                    # `gateSuites` is not every key of the config: the suites that declare the file for its OTHER keys have
+                    # nothing new to judge, the ones that read the lists declare the pseudo-path instead.
+                    if ("$hp" -eq 'ps/bin/agentq-config.json') { $deltaPaths = @(@($deltaPaths | Where-Object { "$_" -ne "$hp" }) + $script:AqGateSuitesInput) }
+                }
+                if ($entriesOnly) {
+                    $tableNote = $notes -join '; '
                 } else {
+                    $tableSuites = @(); $tableWhere = @{}
                     $globalChanged = $true
-                    $globalReason = "global input changed: $($hitPaths -join ', ')" + $(if ($td -and $td.Reason) { " ($($td.Reason))" } else { '' })
+                    $globalReason = "global input changed: $($hitPaths -join ', ')" + $(if ($whyNot) { " ($whyNot)" } else { '' })
                 }
             }
         }
@@ -549,7 +651,8 @@ function Select-AqSuites {
         if ($globalChanged) {
             $decisions += [pscustomobject]@{ Suite = $s; Decision = 'force-run'; Reason = $globalReason; Globs = @(); Changed = @() }
         } elseif ($tableSet.ContainsKey("$s".ToLowerInvariant())) {
-            $decisions += [pscustomobject]@{ Suite = $s; Decision = 'run'; Reason = 'its entry in the ps/tests/run-all.ps1 suite table changed'; Globs = @(); Changed = @() }
+            $from = if ($tableWhere.ContainsKey("$s".ToLowerInvariant())) { $tableWhere["$s".ToLowerInvariant()] } else { 'ps/tests/run-all.ps1' }
+            $decisions += [pscustomobject]@{ Suite = $s; Decision = 'run'; Reason = "its entry in $from changed"; Globs = @(); Changed = @() }
         } else {
             $decisions += Resolve-AqSuiteInputDecision -Suite $s -Base $Base -Head $Head -RepoRoot $RepoRoot -Map $Map -ChangedPaths $deltaPaths
         }

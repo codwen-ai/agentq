@@ -68,6 +68,14 @@ safely would require every config-READING suite to declare the file; only `insta
 and `land gate pool` do today, while 25 suites read it, so a naive narrowing would let the
 gate skip suites the change can affect. Leave the widening in place.
 
+Since 2027-01-01 one key is the exception: an edit that changes nothing but `gateSuites` (a
+suite added to or removed from a gate list) runs the suites a list gained plus the suites
+whose tests read `gateSuites` - they declare the pseudo-path
+`ps/bin/agentq-config.json#gateSuites`, and the `gate input selection` suite fails when one
+does not. The same holds for an input-map edit confined to entries
+(`ps/bin/agentq-suite-inputs.ps1`) and, since 2026-12-31, for a run-all.ps1 suite-table
+edit. Any other config key still widens to every suite.
+
 ## Diagnostics that matter here
 
 - The land's own log only shows output at the END when the caller captures it

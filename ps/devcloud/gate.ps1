@@ -91,6 +91,12 @@
   passes locally, so on the pool the gate was a false red that blocked the land. It is still NOT a way
   to make a NORMAL land pass: the local run executes the same suite list and the same exit-code rule.
 
+  2027-01-01 (owner: "validate one pool run, then switch"): `landGate.agentq` runs on the Windows lane
+  again (`-Workspace agentq-win`), because on this workstation the local gate had become the queue - 60-90
+  min per land at 100 % CPU, one reaped after 58 min, every other agentq land waiting in verify:agentq
+  behind it. The box-specific failures above were fixed on 2026-12-03 (68/68 on the pool). A lane with no
+  live runner still falls back to this local path.
+
 .PARAMETER DryRun
   Print the exact `agentq run` invocation and exit 0 without queueing anything.
 

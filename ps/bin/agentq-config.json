@@ -140,7 +140,7 @@
     "marcai": "pwsh -NoProfile -File scripts/devcloud/gate.ps1",
     "caelia": "pwsh -NoProfile -File tool/verify_cloud.ps1 -Resource verify",
     "vmui": "pwsh -NoProfile -File infra/devcloud/gate.ps1",
-    "agentq": "pwsh -NoProfile -File ps/devcloud/gate.ps1 -LocalOnly",
+    "agentq": "pwsh -NoProfile -File ps/devcloud/gate.ps1 -Workspace agentq-win",
     "watch-faces": "pwsh -NoProfile -File tools/land-gate.ps1",
     "continuity-center": "pwsh -NoProfile -File scripts/land-gate.ps1"
   },
@@ -197,6 +197,7 @@
       "land pregate",
       "land pregate slots",
       "land pregate quarantine",
+      "land pregate reverify",
       "land batch",
       "land default gate",
       "land finalize",

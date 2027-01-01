@@ -291,6 +291,8 @@ $suites = [ordered]@{
   'land pregate'    = @('-File', (Join-Path $PSScriptRoot 'test-land-pregate.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'), '-Part', 'a')
   'land pregate slots' = @('-File', (Join-Path $PSScriptRoot 'test-land-pregate.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'), '-Part', 'b')
   'land pregate quarantine' = @('-File', (Join-Path $PSScriptRoot 'test-land-pregate.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'), '-Part', 'c')
+  # 2027-01-01: ADR 0038 D1 stage 1 - the land lock never gates (case 10, its own fixture so it runs in minutes).
+  'land pregate reverify' = @('-File', (Join-Path $PSScriptRoot 'test-land-pregate.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'), '-Part', 'd')
   # 2026-11-26: the pre-gate fetched only `origin/$Onto`, so on any path that did NOT rent a slot it
   # resolved the topic from whatever the clone had fetched last. Round 7 landed from a slot the session
   # already held, the gate judged a tree 1737 commits behind origin/main and quarantined a healthy topic.
@@ -912,7 +914,7 @@ function Get-SuiteTimeoutSec([string]$k) {
   # 25, reported as `exit=1 pass=47 fail=0` - killed, never judged, and a killed suite is marked FAILED,
   # which then reads as a red topic. The cost is the BOX (its own cost alone on a quiet machine is ~300 s),
   # so the cap has to be generous enough that only a genuine wedge hits it.
-  if ($k -in 'land pregate', 'land pregate slots', 'land pregate quarantine') { return ([int]$TimeoutMin * 60) * 3 }
+  if ($k -in 'land pregate', 'land pregate slots', 'land pregate quarantine', 'land pregate reverify') { return ([int]$TimeoutMin * 60) * 3 }
   return ([int]$TimeoutMin * 60)
 }
 # finish one pooled suite: wait (or kill on timeout), print, and answer whether it failed
