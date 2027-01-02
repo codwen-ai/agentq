@@ -159,6 +159,9 @@ $script:AqSuiteInputMap = [ordered]@{
     'agentq timings'          = @('ps/bin/agentq-timings.ps1', 'ps/bin/agentq.ps1', 'ps/tests/test-agentq-timings.ps1')
     'agentq reclaim'          = @('ps/bin/agentq-reclaim.ps1', 'ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-agentq-reclaim.ps1')
     'agentq approve'          = @('ps/bin/agentq-approve.ps1', 'ps/bin/agentq-approve-gui.ps1', 'ps/tests/test-agentq-approve.ps1')
+    'agentq approve click'    = @('ps/bin/agentq-approve-gui.ps1', 'ps/tests/test-agentq-approve-click.ps1')
+    'agentq approve act'      = @('ps/bin/agentq-approve-act.ps1', 'ps/bin/agentq-approve-gui.ps1', 'ps/bin/notify.ps1', 'ps/tests/test-agentq-approve-act.ps1')
+    'notify'                  = @('ps/bin/notify.ps1', 'ps/tests/test-notify.ps1')
     # the tracker index verb: `push` lives in the module, the one-line help entry in the engine, and the
     # suite drives both (the module is also the reason the suite exists - a batch that silently dropped
     # repos would still exit 0, so this is the only place the split is proven).

@@ -266,6 +266,8 @@ $MaxTickSec = $null; $ReportDays = $null; $PrewarmReport = $false
 $PrewarmOff = $false; $script:PrewarmCfg = $null
 $Rest = @()
 $RecipeArgs = @()
+# `approve` for a COMMAND ticket: the exact blocked command, or (on explicit request) a regex.
+$ApproveCommand = $null; $ApproveMatch = $null; $ApproveRefused = $null; $HoursGiven = $false
 $argv = @($args)
 $dd = [array]::IndexOf($argv, '--')
 if ($dd -ge 0) { $Rest = @($argv | Select-Object -Skip ($dd + 1)); $argv = @($argv | Select-Object -First $dd) }
@@ -301,6 +303,10 @@ while ($i -lt $argv.Count) {
       $Paths = @($vals | ForEach-Object { if ($_ -match ',') { $_ -split ',' } elseif ($_ -match '\s' -and -not (Test-Path -LiteralPath $_)) { $_ -split '\s+' } else { $_ } } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     }
     'repo' { $Repo = & $next }
+    # approve: ONE token each, taken verbatim even when it starts with a dash (a command usually holds flags).
+    'command' { $ApproveCommand = & $next }
+    'match' { $ApproveMatch = & $next }
+    'refused' { $ApproveRefused = & $next }
     'claims' { $Claims = @((& $next) -split ',' | ForEach-Object { $_.Trim().Replace('\', '/') } | Where-Object { $_ }) }
     'reconciled' {
       $vals = @($argv[$i + 1]); if ($i + 1 -ge $argv.Count) { throw "agentq: $a needs a value" }
@@ -318,7 +324,7 @@ while ($i -lt $argv.Count) {
     'stalemin' { $StaleMin = [int](& $next) }
     'last' { $Last = [int](& $next) }
     'limit' { $Last = [int](& $next) }
-    'hours' { $Hours = [double](& $next) }
+    'hours' { $Hours = [double](& $next); $HoursGiven = $true }
     'minfreegb' { $MinFreeGB = [double](& $next); $MinFreeGBGiven = $true }
     'all' { $All = $true }
     'nopush' { $NoPush = $true }
@@ -1466,6 +1472,11 @@ function Sort-BySession($waiting, [string[]]$sessions) {
 # when the holder's session already held a slot. Measured 2026-12-25: an in-lock gate at wait#7 behind six pre-gates
 # while land:codai sat held, lifted only by hand (`bump`). Stable: the order WITHIN each group is kept.
 function Sort-InLockFirst($waiting) {
+  # Nothing in must be nothing out. Sort-BySession emits NOTHING for an empty list, so the caller hands
+  # over $null; `@($null)` is an array holding ONE null, and Test-Admissible then died on
+  # `$waiting | ForEach-Object id` ("Cannot operate on a 'null' input object") instead of waiting -
+  # seen 2026-12-31 and 2027-01-01 whenever fair share filtered out every waiter of a resource.
+  $waiting = @($waiting | Where-Object { $null -ne $_ })
   $first = @($waiting | Where-Object { "$(P $_ 'gateFor' '')" })
   if (-not $first.Count) { return @($waiting) }
   @($first) + @($waiting | Where-Object { -not "$(P $_ 'gateFor' '')" })
@@ -4279,7 +4290,7 @@ $script:AqHelp = [ordered]@{
   'lesson' = @{ g = 'Queue & run'; u = 'lesson -Message "..." [-Repo <r>] [-Kind <class>]'; d = 'record a durable, reusable lesson (symptom -> what you believed -> what proved it -> the fix) so future agents in this repo do not relearn it'; e = 'agentq lesson -Message "vertex 400s on lone surrogates after JSON.stringify: strip them post-stringify"' }
   'lessons' = @{ g = 'Queue & run'; u = 'lessons [-Repo <r>] [-Limit 30] [-Json]'; d = 'list recorded lessons, newest first (read-only)'; e = 'agentq lessons -Repo codai -Limit 10' }
   'timings' = @{ g = 'Queue & run'; u = 'timings [-Limit 5] [-Json] [-Top n] [-NoSlots] [-MaxLogsPerDir n] [-LogDir <dir>] [-WorktreeRoot <dir>]'; d = 'per-suite gate wall times, slowest LAST run first (read-only). By default it reads the CURRENT repo''s .copilot-tmp\build-logs AND every leased slot of it (<parent>\.wt\<repo>\<slot>\.copilot-tmp\{build-logs,<name>-gate}\*.log, newest-first, -MaxLogsPerDir per dir) - a land/release writes its gate log into its SLOT, so a repo with no shared-clone gate log still has newest timings in a slot; -NoSlots reads only the shared clone'; e = 'agentq timings -Limit 10 -Top 10' }
-  'approve' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'approve -Paths a,b -Purpose "why" [-Hours 2] [-MaxMin 10] [-Json]'; d = 'ask the OWNER to approve an edit ticket: a window states exactly which paths it unlocks, and Approve mints it here (exit 0 approved, 3 denied, 4 recorded for the hub/phone with -MaxMin 0, 5 the mint failed, 7 no answer)'; e = 'agentq approve -Paths "packages/x/**" -Purpose "fix the guard"' }
+  'approve' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'approve -Paths a,b | -Refused <id> | -Command "<the blocked command>" | -Match "<regex>" -Purpose "why" [-Hours n] [-MaxMin 10] [-Json]'; d = 'ask the OWNER to approve a ticket in a window, and Approve mints it here with Windows Hello (a typed YES without Hello). -Paths = an edit ticket for exactly those paths (2 h at most). -Refused = a command ticket for the command the guard just refused, read character for character from the record whose id the refusal printed (the form an agent uses; 1 h). -Command = the same for a command typed by hand; -Match = a command ticket for a pattern, shown to the owner as WIDER than one command (-Hours up to 24). Exit 0 approved, 3 denied, 4 recorded for the hub/phone with -MaxMin 0, 5 the mint failed, 7 no answer'; e = 'agentq approve -Refused 3fa9c1d2e4b7 -Purpose "dead branch"' }
   'ask' = @{ g = 'Queue & run'; u = 'ask -To <repo:<name>|session:<term-id>|slot:<repo>:<slot>|any|owner> -Message "..." [-Resource <r>] [-Repo <r>]'; d = 'ask another LIVE agent a question; prints how many agents the address reaches, and a negative answer is not silent'; e = 'agentq ask -To repo:agentq -Message "is ps/bin/agentq.ps1 free to edit for 20 min?"' }
   'reply' = @{ g = 'Queue & run'; u = 'reply -Id <msg id> -Message "..."'; d = 'answer an ask (the asker replying again reopens the thread)'; e = 'agentq reply -Id 01JCK2KB7XM0Q0YA3V6M9RPSKH -Message "yes, free to edit ps/bin/agentq.ps1 for 20 min"' }
   'inbox' = @{ g = 'Queue & run'; u = 'inbox [-All] [-Id <msg id>] [-Json]'; d = 'the open messages addressed to me (repo/session/slot/any); -Id prints the whole thread'; e = 'agentq inbox -Json' }
@@ -4549,13 +4560,21 @@ switch ($Verb.ToLowerInvariant()) {
   'approve' {
     $a = Join-Path $PSScriptRoot 'agentq-approve.ps1'
     if (-not (Test-Path -LiteralPath $a)) { throw "agentq approve: missing module $a" }
-    if (-not @($Paths).Count) { [Console]::Error.WriteLine('agentq approve: -Paths a,b is required (the exact paths the ticket must authorise)'); exit 2 }
-    $argv = @('-NoProfile', '-File', $a, '-Paths', ($Paths -join ','))
+    $isCmdTicket = [bool]($ApproveCommand -or $ApproveMatch -or $ApproveRefused)
+    if (-not $isCmdTicket -and -not @($Paths).Count) { [Console]::Error.WriteLine('agentq approve: -Paths a,b (an edit ticket: the exact paths) or -Refused <id the guard printed> / -Command "<the blocked command>" / -Match "<regex>" (a command ticket) is required'); exit 2 }
+    $argv = @('-NoProfile', '-File', $a)
+    # Both kinds at once are forwarded as given: the module refuses the mix (exit 2) and says why.
+    if (@($Paths).Count) { $argv += @('-Paths', ($Paths -join ',')) }
+    if ($ApproveCommand) { $argv += @('-Command', "$ApproveCommand") }
+    if ($ApproveMatch) { $argv += @('-Match', "$ApproveMatch") }
+    if ($ApproveRefused) { $argv += @('-Refused', "$ApproveRefused") }
     if ($Purpose) { $argv += @('-Purpose', "$Purpose") }
     if ($MaxMinGiven) { $argv += @('-MaxMin', "$MaxMin") }
     # $Hours defaults to 12 in THIS file (the `since -Hours 12` default) while a ticket lives at most
     # 2 h, so only an explicitly LOWER value is forwarded - otherwise the clamp would warn on every call.
-    if ($Hours -lt 12) { $argv += @('-Hours', "$Hours") }
+    # A command ticket may live up to 24 h, so there the value is forwarded whenever it was GIVEN.
+    if ($isCmdTicket) { if ($HoursGiven) { $argv += @('-Hours', "$Hours") } }
+    elseif ($Hours -lt 12) { $argv += @('-Hours', "$Hours") }
     if ($Json) { $argv += '-Json' }
     & pwsh @argv
     if ($LASTEXITCODE) { exit $LASTEXITCODE }

@@ -25,6 +25,14 @@ param(
     [Parameter(Mandatory = $true)][string]$Request,
     [switch]$AutoApprove,
     [switch]$AutoDeny,
+    # Print, as one JSON line, exactly what the window WOULD show and what Approve WOULD mint, then exit 0
+    # with no verdict: the text the owner reads is testable without a desktop.
+    [switch]$Describe,
+    # TEST ONLY: show the real window and raise the real Click of that button ('ok' = Approve, 'no' =
+    # Deny) once it is drawn. -AutoApprove never touches a button, which is how a dead Approve button
+    # shipped (2027-01-01). A click that does not close the window within 8 s exits 9, no verdict.
+    # The mint then runs without a console window, like -AutoApprove. No more power than -AutoApprove.
+    [ValidateSet('', 'ok', 'no')][string]$TestClick = '',
     # Overrides for tests / a non-standard install root.
     [string]$TicketScript,
     [switch]$Help
@@ -41,6 +49,24 @@ function Write-AqGuiAtomic([string]$Path, [string]$Text) {
     $tmp = "$Path.tmp"
     [IO.File]::WriteAllText($tmp, $Text, [Text.UTF8Encoding]::new($false))
     Move-Item -Force -LiteralPath $tmp -Destination $Path
+}
+
+# Waits for the interactive mint and keeps its console on screen. The catcher hides a new console in
+# 5-20 ms, before pwsh has set the exempting title, so the owner never saw Windows Hello / the YES
+# prompt (live test 2027-01-01 07:50Z: HIDE logged, mint waited unseen). Found by its title, re-shown.
+function Wait-AqGuiMintConsole($p) {
+    $null = $p.Handle
+    if (-not ('AqGui.Win' -as [type])) {
+        Add-Type -Namespace 'AqGui' -Name 'Win' -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(IntPtr cls, string title); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);'
+    }
+    $front = $false
+    while (-not $p.WaitForExit(150)) {
+        $h = [AqGui.Win]::FindWindow([IntPtr]::Zero, 'Codwen approval')
+        if ($h -eq [IntPtr]::Zero) { continue }
+        if (-not [AqGui.Win]::IsWindowVisible($h)) { [void][AqGui.Win]::ShowWindow($h, 5); $front = $false }
+        if (-not $front) { [void][AqGui.Win]::SetForegroundWindow($h); $front = $true }
+    }
+    return [int]$p.ExitCode
 }
 
 # Runs the ONE command that can mint the ticket, in its own console (a real one: Start-Process with
@@ -65,13 +91,44 @@ function Invoke-AqGuiMint([string[]]$globs, [double]$hours, [string]$ticket, [sw
         if ($scopeJoined -notmatch "'" -and $ticket -notmatch "'") {
             $cmd = "`$Host.UI.RawUI.WindowTitle='Codwen approval'; & '$ticket' -Issue -Hours $hours -Scope '$scopeJoined'"
             # console-visible-ok: the owner's typed-YES mint; the title 'Codwen approval' is the catcher's exemption key.
-            $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', $cmd) -Wait -PassThru
+            $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru
+            return (Wait-AqGuiMintConsole $p)
         } else {
             # console-visible-ok: the owner's typed-YES mint; fallback form when a value cannot be single-quoted.
             $p = Start-Process -FilePath 'pwsh' -ArgumentList $argv -Wait -PassThru
         }
     }
     return [int]$p.ExitCode
+}
+
+# The COMMAND-ticket mint. The values (a regex, a free-text reason) can hold spaces and quotes, which
+# an argv joined by Start-Process would break, so the whole call travels as ONE -EncodedCommand. The
+# exit code starts at 97 and a throw exits 98: a mint that did not say 0 itself is never a success.
+function Invoke-AqGuiMintCommand([string[]]$patterns, [double]$hours, [string]$reason, [string]$ticket, [switch]$NoWindow) {
+    if (-not (Test-Path -LiteralPath $ticket)) {
+        Write-AqGuiErr "the ticket script is missing: $ticket"
+        return 127
+    }
+    $q = { param($s) "'" + (([string]$s) -replace "'", "''") + "'" }
+    $matchList = (@($patterns) | ForEach-Object { & $q $_ }) -join ','
+    $h = $hours.ToString([Globalization.CultureInfo]::InvariantCulture)
+    $call = "& $(& $q $ticket) -Issue -Hours $h -Reason $(& $q $reason) -Match $matchList"
+    $body = "`$global:LASTEXITCODE = 97; try { $call } catch { [Console]::Error.WriteLine(`"`$_`"); exit 98 }; exit `$LASTEXITCODE"
+    if (-not $NoWindow) { $body = "`$Host.UI.RawUI.WindowTitle='Codwen approval'; " + $body }
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))
+    if ($NoWindow) { $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-EncodedCommand', $enc) -Wait -PassThru -NoNewWindow }
+    else {
+        # console-visible-ok: the owner's Windows Hello / typed-YES mint; the title 'Codwen approval' is the catcher's exemption key.
+        $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-EncodedCommand', $enc) -PassThru
+        return (Wait-AqGuiMintConsole $p)
+    }
+    return [int]$p.ExitCode
+}
+
+# The same rule agentq-approve.ps1 uses to turn one command into its pattern. The window recomputes it:
+# a request whose `command` text does not produce its `match` is NOT shown as that command.
+function ConvertTo-AqGuiExactPattern([string]$c) {
+    return '(?-i)\A' + ([regex]::Escape($c) -replace ',', '\x2c') + '\z'
 }
 
 function Write-AqGuiVerdict([string]$verdictPath, [string]$verdict, [int]$mintExit, [long]$mintMs, [string]$why) {
@@ -94,12 +151,34 @@ $dir = Split-Path -Parent $Request
 $id = if ($r.PSObject.Properties['id'] -and $r.id) { "$($r.id)" } else { [IO.Path]::GetFileNameWithoutExtension($Request) }
 $verdictPath = Join-Path $dir "$id.verdict.json"
 $globs = @($r.scope | ForEach-Object { ([string]$_ -split ',') } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-$hours = if ($r.PSObject.Properties['hours'] -and $r.hours) { [double]$r.hours } else { 2 }
+# kind 'command' = a command ticket (match[] is what gets minted; `command` is the plain text of an
+# exact request; wider = the owner is asked for a pattern). Anything else is an edit ticket.
+$isCommand = ($r.PSObject.Properties['kind'] -and "$($r.kind)" -ceq 'command')
+$patterns = @()
+if ($isCommand -and $r.PSObject.Properties['match']) { $patterns = @($r.match | ForEach-Object { "$_" } | Where-Object { $_ }) }
+$wider = [bool]($isCommand -and $r.PSObject.Properties['wider'] -and $r.wider)
+$commandText = if ($isCommand -and $r.PSObject.Properties['command']) { "$($r.command)" } else { '' }
+# An exact request whose plain text is missing is shown as what it really mints: a pattern.
+if ($isCommand -and -not $commandText) { $wider = $true }
+# What the owner reads must be what gets minted. The request is a plain JSON file any process of this
+# user can write, so a `command` line is only trusted when it is EXACTLY what the pattern covers;
+# otherwise the pattern itself is shown, marked as wider.
+if ($isCommand -and $commandText) {
+    if ($patterns.Count -ne 1 -or $patterns[0] -cne (ConvertTo-AqGuiExactPattern $commandText)) { $wider = $true; $commandText = '' }
+}
+$hours = if ($r.PSObject.Properties['hours'] -and $r.hours) { [double]$r.hours } elseif ($isCommand) { 1 } else { 2 }
 $purpose = if ($r.PSObject.Properties['purpose']) { "$($r.purpose)" } else { '' }
 $session = if ($r.PSObject.Properties['session']) { "$($r.session)" } else { '?' }
 $repo = if ($r.PSObject.Properties['repo']) { "$($r.repo)" } else { '?' }
 $hostName = if ($r.PSObject.Properties['host']) { "$($r.host)" } else { $env:COMPUTERNAME }
-if (-not $TicketScript) { $TicketScript = Join-Path $env:USERPROFILE '.copilot\hooks\rules-ticket.ps1' }
+if (-not $TicketScript) { $TicketScript = Join-Path $env:USERPROFILE $(if ($isCommand) { '.copilot\hooks\command-ticket.ps1' } else { '.copilot\hooks\rules-ticket.ps1' }) }
+if ($isCommand -and $patterns.Count -eq 0) { Write-AqGuiErr "a command request without a pattern: $Request"; exit 2 }
+# The ONE text the window puts in its box, and the one -Describe prints.
+$shown = if ($isCommand) { if ($wider) { $patterns -join "`r`n" } else { $commandText } } else { $globs -join "`r`n" }
+if ($Describe) {
+    [ordered]@{ kind = $(if ($isCommand) { 'command' } else { 'edit' }); wider = $wider; shown = $shown; mints = @(if ($isCommand) { $patterns } else { $globs }); hours = $hours } | ConvertTo-Json -Compress
+    exit 0
+}
 
 if ($AutoDeny) {
     Write-AqGuiVerdict $verdictPath 'denied' -1 0 'answered by -AutoDeny'
@@ -108,7 +187,7 @@ if ($AutoDeny) {
 
 if ($AutoApprove) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $code = Invoke-AqGuiMint $globs $hours $TicketScript -NoWindow
+    $code = if ($isCommand) { Invoke-AqGuiMintCommand $patterns $hours $purpose $TicketScript -NoWindow } else { Invoke-AqGuiMint $globs $hours $TicketScript -NoWindow }
     $sw.Stop()
     Write-AqGuiVerdict $verdictPath 'approved' $code $sw.ElapsedMilliseconds ''
     Write-Output "approved (mint exit $code)"
@@ -125,18 +204,19 @@ $xaml = @'
         Title="Codwen - approve an edit ticket" Width="580" SizeToContent="Height"
         WindowStartupLocation="CenterScreen" ResizeMode="NoResize">
   <StackPanel Margin="16">
-    <TextBlock FontSize="15" FontWeight="SemiBold" Text="An agent asks for an edit ticket"/>
-    <TextBlock Margin="0,10,0,4" TextWrapping="Wrap"
+    <TextBlock Name="head" FontSize="15" FontWeight="SemiBold" Text="An agent asks for an edit ticket"/>
+    <TextBlock Name="warn" Margin="0,10,0,0" TextWrapping="Wrap" FontWeight="Bold" Foreground="Firebrick" Visibility="Collapsed"/>
+    <TextBlock Name="intro" Margin="0,10,0,4" TextWrapping="Wrap"
                Text="Approving makes exactly these paths editable, on this machine, until the ticket expires:"/>
     <TextBox Name="scope" IsReadOnly="True" AcceptsReturn="True" Height="96" TextWrapping="Wrap"
              VerticalScrollBarVisibility="Auto" FontFamily="Consolas" Background="WhiteSmoke"/>
     <TextBlock Name="why" Margin="0,10,0,0" TextWrapping="Wrap"/>
     <TextBlock Name="who" Margin="0,10,0,0" Foreground="DimGray" TextWrapping="Wrap"/>
-    <TextBlock Margin="0,12,0,0" Foreground="DimGray" TextWrapping="Wrap"
-               Text="Approve asks Windows Hello (a typed YES if Hello is unavailable) and mints the ticket here. Nothing is editable before that. Cancel, or closing this window, denies the request."/>
+    <TextBlock Name="note" Margin="0,12,0,0" Foreground="DimGray" TextWrapping="Wrap"
+               Text="Approve asks Windows Hello (a typed YES if Hello is unavailable) and mints the ticket here. Nothing is editable before that. Deny, Esc, or closing this window, denies the request."/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
       <Button Name="ok" Content="Approve" Width="112" Height="32" IsDefault="True"/>
-      <Button Name="no" Content="Cancel" Width="112" Height="32" Margin="8,0,0,0" IsCancel="True"/>
+      <Button Name="no" Content="Deny" Width="112" Height="32" Margin="8,0,0,0" IsCancel="True"/>
     </StackPanel>
   </StackPanel>
 </Window>
@@ -151,20 +231,77 @@ try {
     exit 3
 }
 
-$w.FindName('scope').Text = ($globs -join "`r`n")
+$w.FindName('scope').Text = $shown
 $w.FindName('why').Text = 'Why: ' + $(if ($purpose) { $purpose } else { '(not stated)' })
 $w.FindName('who').Text = "Requested by $session on $hostName in $repo; valid up to $hours h once approved. Ticket id $id."
+if ($isCommand) {
+    $w.Title = 'Codwen - approve a command ticket'
+    $w.FindName('head').Text = 'An agent asks to run a command the guard blocks'
+    $w.FindName('note').Text = 'Approve asks Windows Hello (a typed YES if Hello is unavailable) and mints the ticket here. The command stays blocked before that. Deny, Esc, or closing this window, denies the request.'
+    if ($wider) {
+        # A pattern is never shown as if it were one command: the owner must see it is wider.
+        $w.FindName('warn').Text = 'WIDER THAN ONE COMMAND: this is a pattern. EVERY command it matches passes the hard block until the ticket expires.'
+        $w.FindName('warn').Visibility = 'Visible'
+        $w.FindName('intro').Text = 'Approving lets agents run every command that matches, on this machine, until the ticket expires:'
+    }
+    else {
+        $w.FindName('intro').Text = 'Approving lets agents run exactly this command, on this machine, until the ticket expires:'
+    }
+}
 
 $script:aqAnswer = $null
-$w.FindName('ok').Add_Click({ $script:aqAnswer = 'approved' })
-$w.FindName('no').Add_Click({ $script:aqAnswer = 'denied' })
+# Approve must CLOSE the window: the mint (Windows Hello) only starts after ShowDialog returns. Only
+# the IsCancel button closes a dialog by itself, so without this Close the click looked dead
+# (owner's live test, 2027-01-01: Approve did nothing, Cancel denied).
+$w.FindName('ok').Add_Click({ $script:aqAnswer = 'approved'; $w.Close() })
+$w.FindName('no').Add_Click({ $script:aqAnswer = 'denied'; $w.Close() })
 $w.Add_Closed({ if (-not $script:aqAnswer) { $script:aqAnswer = 'denied' } })
+
+# The alarm's buttons (notify.ps1 -ApprovalId -> agentq-approve-act.ps1) leave <id>.act here. It can
+# do nothing the buttons above cannot: approve still mints behind Windows Hello, after this window.
+$actPath = Join-Path $dir "$id.act"
+Remove-Item -LiteralPath $actPath -Force -ErrorAction SilentlyContinue
+$actTimer = [Windows.Threading.DispatcherTimer]::new()
+$actTimer.Interval = [TimeSpan]::FromMilliseconds(300)
+$actTimer.Add_Tick({
+    if (-not (Test-Path -LiteralPath $actPath)) { return }
+    $act = ''
+    try { $act = ([IO.File]::ReadAllText($actPath)).Trim() } catch { return }
+    Remove-Item -LiteralPath $actPath -Force -ErrorAction SilentlyContinue
+    $click = [Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent)
+    if ($act -ceq 'approve') { $w.FindName('ok').RaiseEvent($click) }
+    elseif ($act -ceq 'deny') { $w.FindName('no').RaiseEvent($click) }
+    elseif ($act -ceq 'show') {
+        if ($w.WindowState -eq 'Minimized') { $w.WindowState = 'Normal' }
+        $w.Topmost = $true; [void]$w.Activate(); $w.Topmost = $false
+    }
+})
+$w.Add_ContentRendered({ $actTimer.Start() })
+$w.Add_Closed({ $actTimer.Stop() })
+
+$script:aqStuck = $false
+if ($TestClick) {
+    $w.Add_ContentRendered({
+        $timer = [Windows.Threading.DispatcherTimer]::new()
+        $timer.Interval = [TimeSpan]::FromSeconds(8)
+        $timer.Add_Tick({ $script:aqStuck = $true; $this.Stop(); $w.Close() })
+        $timer.Start()
+        $btn = $w.FindName($TestClick)
+        $btn.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+    })
+}
 
 [void]$w.ShowDialog()
 
+if ($script:aqStuck) {
+    Write-AqGuiErr "-TestClick ${TestClick}: the click did not close the window (answer so far: $($script:aqAnswer))"
+    exit 9
+}
+
 if ($script:aqAnswer -ceq 'approved') {
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $code = Invoke-AqGuiMint $globs $hours $TicketScript
+    $quiet = [bool]$TestClick
+    $code = if ($isCommand) { Invoke-AqGuiMintCommand $patterns $hours $purpose $TicketScript -NoWindow:$quiet } else { Invoke-AqGuiMint $globs $hours $TicketScript -NoWindow:$quiet }
     $sw.Stop()
     Write-AqGuiVerdict $verdictPath 'approved' $code $sw.ElapsedMilliseconds ''
     if ($code -eq 0) { exit 0 }

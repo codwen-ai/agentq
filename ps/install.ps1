@@ -350,6 +350,10 @@ $map = [ordered]@{
   # ticket (it owns a real console, which is exactly what `rules-ticket.ps1 -Issue` requires).
   'bin\agentq-approve.ps1' = 'bin\agentq-approve.ps1'
   'bin\agentq-approve-gui.ps1' = 'bin\agentq-approve-gui.ps1'
+  # 2027-01-01: the alarm of an approval request (notify.ps1 -ApprovalId) and the link behind its
+  # Approve / Deny buttons. notify.ps1 is also the helper git-autosync.ps1 looks for beside itself.
+  'bin\notify.ps1' = 'bin\notify.ps1'
+  'bin\agentq-approve-act.ps1' = 'bin\agentq-approve-act.ps1'
   # 2026-11-28 (tracking/resume slice): the module agentq.ps1 dot-sources for `trackers|plan|task`, the
   # hook that injects the plan record on a new user prompt, and their two suites. The module resolves its
   # CLI as <install root>\tools\track.mjs, and track.mjs imports tracker-lint.mjs beside it, so a missing
@@ -423,6 +427,9 @@ $map = [ordered]@{
   'tests\test-user-prompt-resume.ps1' = 'hooks\test-user-prompt-resume.ps1'
   'tests\test-user-prompt-recover.ps1' = 'hooks\test-user-prompt-recover.ps1'
   'tests\test-agentq-approve.ps1' = 'bin\test-agentq-approve.ps1'
+  'tests\test-agentq-approve-click.ps1' = 'bin\test-agentq-approve-click.ps1'
+  'tests\test-agentq-approve-act.ps1' = 'bin\test-agentq-approve-act.ps1'
+  'tests\test-notify.ps1' = 'bin\test-notify.ps1'
   # 2026-11-28 (per-run lane timing): the perf module records EVERY lane run and answers `agentq perf`.
   # agentq.ps1 dot-sources it unconditionally, so an installed agentq without it would fail at the first
   # ticket removal - and its own suite drives a REAL `agentq run`, so it needs the installed copy. Paired

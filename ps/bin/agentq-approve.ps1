@@ -44,6 +44,16 @@
     pwsh -NoProfile -File ps/bin/agentq-approve.ps1 -Paths 'packages/x/**' -Purpose "fix the guard"
     pwsh -NoProfile -File ps/bin/agentq-approve.ps1 -Paths 'a,b' -Purpose "batch" -Hours 1 -MaxMin 5
     pwsh -NoProfile -File ps/bin/agentq-approve.ps1 -Paths 'a' -Purpose "answer on the phone" -MaxMin 0
+
+    COMMAND TICKETS (owner, 2027-01-01)
+        The same window also approves a COMMAND ticket - the one override of a HARD block of the command
+        guard (ps/hooks/command-ticket.ps1). One request is one ticket: -Paths OR -Command OR -Match.
+            -Command '<the blocked command>'   the DEFAULT: the ticket covers exactly that command text
+                                                                                 (an anchored, case-sensitive, escaped pattern), 1 h
+            -Match '<regex>' [-Hours n]        ON EXPLICIT REQUEST: a pattern, up to 24 h; the window marks
+                                                                                 it as WIDER than one command
+        pwsh -NoProfile -File ps/bin/agentq-approve.ps1 -Command 'git push origin --delete old-branch' -Purpose "dead branch"
+        pwsh -NoProfile -File ps/bin/agentq-approve.ps1 -Match 'gsutil -m rm gs://bucket/tmp/.+' -Hours 3 -Purpose "cleanup"
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -53,6 +63,14 @@ param(
     # is refused by PowerShell's own binder before this script runs, so commas are NOT optional on the
     # CLI: `ValueFromRemainingArguments` is inert under CmdletBinding and would not have collected it.
     [string[]]$Paths,
+    # A COMMAND ticket instead of an edit ticket (never both). -Command is the exact blocked command
+    # (the default form); -Match is a regex the owner is asked to approve as WIDER than one command.
+    [string]$Command,
+    [string[]]$Match,
+    # The id the command guard printed when it refused a HARD command (`approve -Refused <id>`): the
+    # command is read from the guard's own record, VERBATIM, so the ticket covers exactly the text the
+    # guard will see again. This is the form an agent uses; -Command is for a hand-typed request.
+    [string]$Refused,
     [string]$Purpose = '',
     # Ticket lifetime in hours (the mint caps at 2; a larger value is clamped and reported).
     [double]$Hours = 2,
@@ -99,6 +117,14 @@ function Normalize-AqGlob([string[]]$raw) {
     return , $out.ToArray()
 }
 
+# The pattern that covers EXACTLY one command text: anchored at both ends (\A ... \z, so not even a
+# trailing newline is extra), case-sensitive ((?-i) - the guard matches with -match, which ignores
+# case), escaped, and NOT trimmed: the text is matched as the guard sees it. A literal comma is
+# written \x2c because the ticket script splits its -Match value on commas.
+function ConvertTo-AqExactPattern([string]$c) {
+    return '(?-i)\A' + ([regex]::Escape($c) -replace ',', '\x2c') + '\z'
+}
+
 function Write-AqAtomic([string]$Path, [string]$Text) {
     $tmp = "$Path.tmp"
     [IO.File]::WriteAllText($tmp, $Text, [Text.UTF8Encoding]::new($false))
@@ -129,16 +155,90 @@ foreach ($g in @($globs)) {
         exit 2
     }
 }
-if (-not $globs -or $globs.Count -eq 0) {
-    Write-AqApproveErr '-Paths is required: the exact paths the ticket must authorise (a,b or an array)'
-    exit 2
+$refusedWhy = ''
+if ($Refused) {
+    if ($Refused -cnotmatch '^[0-9a-f]{12}$') {
+        Write-AqApproveErr "-Refused wants the id the guard printed (12 hex digits), got '$Refused'"
+        exit 2
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Command) -or @($Match | Where-Object { $_ }).Count -gt 0 -or ($globs -and $globs.Count -gt 0)) {
+        Write-AqApproveErr '-Refused names the command by itself: do not add -Command / -Match / -Paths'
+        exit 2
+    }
+    # The guard writes under its own coordination dir (AGENTQ_HOME, else ~\.codai\coord); look there too
+    # when CODAI_COORD points this tool somewhere else.
+    $refDirs = @((Join-Path (Get-AqApprovalDir) 'refused'))
+    if (-not $env:AGENTQ_HOME) { $refDirs += (Join-Path (Join-Path $env:USERPROFILE '.codai\coord\approvals') 'refused') }
+    $refFile = $refDirs | ForEach-Object { Join-Path $_ "$Refused.json" } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $refFile) {
+        Write-AqApproveErr "no refused command recorded under id $Refused (records are kept 2 days) - run the command again and use the id the guard prints"
+        exit 2
+    }
+    try { $refRec = Get-Content -LiteralPath $refFile -Raw | ConvertFrom-Json -DateKind String }
+    catch { Write-AqApproveErr "the refused-command record is not readable: $refFile"; exit 2 }
+    $Command = "$($refRec.cmd)"
+    $refusedWhy = "$($refRec.why)"
+    if ([string]::IsNullOrWhiteSpace($Command)) { Write-AqApproveErr "the refused-command record holds no command: $refFile"; exit 2 }
 }
-if ($Hours -le 0) { $Hours = 2 }
-if ($Hours -gt 2) {
-    Write-AqApproveErr "a ticket lives at most 2 h on this machine; -Hours $Hours clamped to 2"
-    $Hours = 2
+$kind = 'edit'
+$patterns = @()
+$wider = $false
+$hasCommand = -not [string]::IsNullOrWhiteSpace($Command)
+# A hand-typed command is trimmed; one read from the guard's record is kept character for character.
+if ($hasCommand -and -not $Refused) { $Command = $Command.Trim() }
+$rawMatch = @($Match | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+if ($hasCommand -or $rawMatch.Count -gt 0) {
+    $kind = 'command'
+    if ($globs -and $globs.Count -gt 0) {
+        Write-AqApproveErr 'one request is one ticket: -Paths (an edit ticket) cannot be combined with -Command / -Match (a command ticket)'
+        exit 2
+    }
+    if ($hasCommand -and $rawMatch.Count -gt 0) {
+        Write-AqApproveErr 'give -Command (exactly that command) OR -Match (a pattern, wider), not both'
+        exit 2
+    }
+    if ($hasCommand) { $patterns = @(ConvertTo-AqExactPattern $Command) }
+    else { $wider = $true; $patterns = @($rawMatch | ForEach-Object { "$_".Trim() }) }
+    # The mint's own rules, checked BEFORE the owner is asked: a request the mint would refuse must
+    # never reach the window.
+    foreach ($p in $patterns) {
+        if ($p -match ',') {
+            Write-AqApproveErr "a pattern cannot hold a literal comma (the ticket script splits on it) - write \x2c instead: '$p'"
+            exit 2
+        }
+        if ($p.Length -lt 6) {
+            Write-AqApproveErr "pattern too short to be a specific authorisation: '$p'"
+            exit 2
+        }
+        $emptyHit = $false
+        try { $emptyHit = ('' -match $p) }
+        catch { Write-AqApproveErr "pattern is not a valid regex: '$p'"; exit 2 }
+        if ($emptyHit) {
+            Write-AqApproveErr "pattern matches the EMPTY string, so it would authorise every command: '$p'"
+            exit 2
+        }
+    }
+    if (-not $PSBoundParameters.ContainsKey('Hours') -or $Hours -le 0) { $Hours = 1 }
+    if ($Hours -gt 24) {
+        Write-AqApproveErr "a command ticket lives at most 24 h; -Hours $Hours clamped to 24"
+        $Hours = 24
+    }
+    if (-not $TicketScript) { $TicketScript = Join-Path $env:USERPROFILE '.copilot\hooks\command-ticket.ps1' }
 }
-if (-not $TicketScript) { $TicketScript = Join-Path $env:USERPROFILE '.copilot\hooks\rules-ticket.ps1' }
+else {
+    if (-not $globs -or $globs.Count -eq 0) {
+        Write-AqApproveErr '-Paths is required: the exact paths the ticket must authorise (a,b or an array) - or -Command / -Match for a command ticket'
+        exit 2
+    }
+    if ($Hours -le 0) { $Hours = 2 }
+    if ($Hours -gt 2) {
+        Write-AqApproveErr "a ticket lives at most 2 h on this machine; -Hours $Hours clamped to 2"
+        $Hours = 2
+    }
+    if (-not $TicketScript) { $TicketScript = Join-Path $env:USERPROFILE '.copilot\hooks\rules-ticket.ps1' }
+}
+$scopeLabel = if ($kind -ceq 'command') { if ($wider) { 'pattern (WIDER than one command)' } else { 'command' } } else { 'scope' }
+$scopeText = if ($kind -ceq 'command') { if ($wider) { $patterns -join ' | ' } else { $Command } } else { $globs -join ', ' }
 if (-not $GuiScript) { $GuiScript = Join-Path $PSScriptRoot 'agentq-approve-gui.ps1' }
 
 $dir = Get-AqApprovalDir
@@ -161,6 +261,15 @@ $rec = [ordered]@{
     repo       = $repoLeaf
     expires_at = (Get-Date).ToUniversalTime().AddMinutes($RequestTtlMin).ToString('o')
 }
+if ($kind -ceq 'command') {
+    # An edit request keeps its old shape; a command request says what it is. `match` is what the
+    # ticket will hold; `command` is the plain text the owner reads (absent for a pattern request).
+    $rec.kind = 'command'
+    $rec.match = @($patterns)
+    $rec.wider = $wider
+    if (-not $wider) { $rec.command = $Command }
+    if ($Refused) { $rec.refused = $Refused; $rec.guard_why = $refusedWhy }
+}
 Write-AqAtomic $reqPath ($rec | ConvertTo-Json -Depth 4)
 if (Get-Command Write-Journal -ErrorAction SilentlyContinue) {
     Write-Journal @{ event = 'approval-request'; resource = "approval:$id"; id = $id; scope = @($globs); purpose = $Purpose; hours = $Hours; ttlMin = $RequestTtlMin; session = $session }
@@ -170,7 +279,7 @@ if ($MaxMin -le 0) {
     if ($Json) { [ordered]@{ id = $id; status = 'pending'; request = $reqPath } | ConvertTo-Json -Compress }
     else {
         Write-Output "approval requested: $id"
-        Write-Output "  scope   : $($globs -join ', ')"
+        Write-Output "  $scopeLabel : $scopeText"
         Write-Output "  purpose : $(if ($Purpose) { $Purpose } else { '(not stated)' })"
         Write-Output "  valid   : up to $Hours h once approved"
         Write-Output "  decidable: $(if ($RequestTtlMin -ge 60) { "$([math]::Round($RequestTtlMin / 60, 1)) h" } else { "$RequestTtlMin min" }) from now (answer before then; after that the hub row is stale)"
@@ -192,7 +301,18 @@ if (-not (Test-Path -LiteralPath $GuiScript)) {
 # pre-gate this way. The WPF approval window shows on its own; hiding the console changes nothing for
 # the owner (and the GUI's inner ticket-mint step still spawns its deliberate interactive console).
 $gui = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-STA', '-File', $GuiScript, '-Request', $reqPath, '-TicketScript', $TicketScript) -NoNewWindow -PassThru
+# The alarm: shown even under Do Not Disturb, with Approve / Deny that signal the window above (the
+# owner missed plain toasts and a hidden window, 2027-01-01). Best effort: a request never fails
+# because an alarm did. AGENTQ_NOTIFY=off (the suites) shows nothing.
+$notify = Join-Path $PSScriptRoot 'notify.ps1'
+$alarm = ("$env:AGENTQ_NOTIFY" -ine 'off') -and (Test-Path -LiteralPath $notify)
+if ($alarm) {
+    $alarmTitle = if ($kind -ceq 'command') { 'Codwen agentq: approve a command?' } else { 'Codwen agentq: approve an edit ticket?' }
+    try { $null = & pwsh -NoProfile -File $notify -Title $alarmTitle -Message "${scopeLabel}: $scopeText" -ApprovalId $id 2>&1 } catch { }
+}
 $v = Wait-AqVerdict $verPath $MaxMin
+# Answered: take the alarm down. Unanswered, it stays with the window, whose buttons it still drives.
+if ($alarm -and $v) { try { $null = & pwsh -NoProfile -File $notify -ApprovalId $id -Remove 2>&1 } catch { } }
 
 if (-not $v) {
     Write-Output "approval pending: $id (no answer within $MaxMin min; pid $($gui.Id) may still be showing the window)"
@@ -209,7 +329,7 @@ if ($verdict -ceq 'approved' -and $mintExit -eq 0) {
     if ($Json) { [ordered]@{ id = $id; status = 'approved'; hours = $Hours; scope = @($globs); verdict = $verPath } | ConvertTo-Json -Compress }
     else {
         Write-Output "approved: the ticket is valid for $Hours h (id $id)"
-        Write-Output "  scope: $($globs -join ', ')"
+        Write-Output "  ${scopeLabel}: $scopeText"
     }
     exit 0
 }
