@@ -467,6 +467,7 @@ $suites = [ordered]@{
   #  - agentq approve act (2027-01-01): the link behind the alarm's Approve / Deny buttons. It may only
   #    SIGNAL the open window of a pending request; every other form of the link must be refused.
   'agentq approve act' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-approve-act.ps1'), '-Bin', $bin)
+  'agentq approvals' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-approvals.ps1'), '-Script', (Join-Path $bin 'agentq-approvals.ps1'))
   #  - notify (2027-01-01): the toast / alarm helper. Never shows anything (-DryRun, AGENTQ_NOTIFY=off).
   'notify' = @('-File', (Join-Path $PSScriptRoot 'test-notify.ps1'), '-Script', (Join-Path $bin 'notify.ps1'))
   # 2026-11-21: Invoke-Run runs the child at the resolved repo root when the caller is OUTSIDE it (the
