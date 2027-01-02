@@ -95,7 +95,8 @@ Check 'the runner publishes and clears ws/<ws>/busy' ((Test-Path (Join-Path (Spl
 $runnerSrc = [IO.File]::ReadAllText((Join-Path (Split-Path (Split-Path $PSScriptRoot) -Parent) 'cloud\runner-agent.mjs'))
 Check '(busy) the TTL is bounded, not the job timeout' ($runnerSrc.Contains('const BUSY_TTL_SEC = 300;') -and $runnerSrc.Contains('const ttlSec = Math.min(timeoutSec, BUSY_TTL_SEC);')) 'unbounded until'
 Check '(busy) the old unbounded until (at + timeoutSec) is GONE' (-not $runnerSrc.Contains('until: new Date(Date.now() + timeoutSec * 1000).toISOString()')) 'still unbounded'
-Check '(busy) the marker is refreshed while the job runs' ($runnerSrc.Contains('const busyTimer = setInterval(() => void markBusy(spec), 60_000);') -and $runnerSrc.Contains('clearInterval(busyTimer);')) 'no refresh'
+# The refresh callback has a body since 260abb9d (it refreshes the heartbeat too): pinned line by line.
+Check '(busy) the marker is refreshed while the job runs' ($runnerSrc.Contains('const busyTimer = setInterval(() => {') -and $runnerSrc.Contains('void markBusy(spec);') -and $runnerSrc.Contains('}, 60_000);') -and $runnerSrc.Contains('clearInterval(busyTimer);')) 'no refresh'
 Check '(busy) a previous agent''s marker is cleared at startup' ($runnerSrc.Contains('async function clearStaleBusyOnStart()') -and $runnerSrc.Contains('await clearStaleBusyOnStart();')) 'no startup clear'
 Check '(busy) a long wake exits so the supervisor starts a fresh agent' ($runnerSrc.Contains('if (gapSec > 300 && !inJob)') -and $runnerSrc.Contains('long wake, exiting so the supervisor starts a fresh agent')) 'no long-wake exit'
 # ---- the wake-shortened FIRST wait (2026-11-27): 180 s of dead wait per landing after a resume -----
