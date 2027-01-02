@@ -241,7 +241,8 @@ $out = Run -File $Deploy -Root "$fx\repo" -NoEnvCopy -NoInstall -Target web -Com
   Run -File $Aq unlease -Repo $topicLease.path -LeaseId $topicLease.leaseId | Out-Null
   git -C "$fx\repo" remote set-url origin "$fx\unreachable.git"
   $o = Run -File $Deploy -Root "$fx\repo" -NoEnvCopy -NoInstall -Target web -Command 'Write-Host DEPLOY-PAYLOAD-RAN'
-  Check 'release stops before payload when origin fetch fails' ($code -ne 0 -and $o -match 'freshness cannot be verified' -and $o -notmatch 'DEPLOY-PAYLOAD-RAN') $o
+  # PowerShell wraps and colours the error record, so the sentence is matched with the layout removed.
+  Check 'release stops before payload when origin fetch fails' ($code -ne 0 -and (($o -replace '\x1b\[[0-9;]*m', '') -replace '[\s|]+', ' ') -match 'freshness cannot be verified' -and $o -notmatch 'DEPLOY-PAYLOAD-RAN') $o
   # The LEASE side of the same outage is deliberately not fatal. 93f4f507 (2026-12-20, landing the 16-18 Dec lease
   # fixes) replaced Update-LeaseOrigin's `throw "... Cached refs cannot be used for a fresh checkout."` (a3436582,
   # 2026-12-05) with a warning and a `lease-fetch-failed` row marked nonFatal, giving its reason in the code: "the
