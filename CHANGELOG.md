@@ -10,6 +10,21 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - The interactive mint (edit and command tickets) now starts ELEVATED (`-Verb RunAs`): Windows raises its UAC consent prompt before anything is minted, and a declined prompt is an ANSWER - the verdict says `denied` (`uac-declined`), never a failed approval. `-NoUac` (CLI + window) skips only the elevation, for an account that cannot elevate; the window, its buttons and the mint's own Windows Hello / typed-YES prompt are unchanged.
   - `-TestClick` / `-OffScreen` draw the window OFF any monitor (-32000,-32000, unactivated, no taskbar button): the click suite had been showing real approval windows on the owner's desktop inside gate passes (he saw them flash and vanish). The suite still presses the real buttons, and its exit codes (0/3/9) are unchanged. The act suite's one real window is off-screen too.
   - The approve help line lists `[-NoUac]`, its description names the UAC step, and `-Describe` reports `uac` (on by default) so the live behaviour is verifiable without a click.
+- **The sync sends the pending approval requests; the texts say the phone only notifies (2027-01-02, remote-approval
+  ADR draft, slice 1).**
+  - Why: `agentq approve` printed "answer: hub /ops/agentq, or the Codwen phone app", but `agentq-sync.ps1` never sent a
+    request and nothing reads a decision back - the local window was, and is, the only path that mints.
+  - `bin/agentq-sync.ps1` adds an `approvals` array to the `/v1/agentq/sync` payload: the requests under
+    `<coord>\approvals` with no verdict file, not past `expires_at`, of the kind the gateway's `approvalSchema` holds
+    today (edit tickets), as `requestId, session, host, repo, purpose, scope, hours, requestedAt, expiresAt`. A
+    command-ticket request is not sent yet (the gateway cannot represent it until slice 2); a request the schema cannot
+    hold is skipped, because one invalid row rejects the whole push. The dry-run summary ends with `approvals=<n>`.
+  - Texts: `agentq approve` (its help, the `-MaxMin 0` and the no-answer output), the window's no-desktop error,
+    `agentq approvals` (header, the pending row) and the `approve` help row now say the hub and the phone are only
+    NOTIFIED for now and the answer is given at this PC.
+  - Suite `agentq-sync approvals` (`tests/test-agentq-sync-approvals.ps1`): the dumped payload (`AGENTQ_SYNC_DUMP`) of
+    a fixture holding one request of every kind, a loopback listener that must see no connection, and a mutation
+    control (each of the three filters removed in a copy must turn its checks red).
 
 - **`forgejo.ps1` + `forgejo.md` are tracked and installed (2027-01-02, owner).** The Forgejo client for the homepi
   server (`-Version`, `-Whoami`, `-List`, and `-DeleteRepo`, which refuses without an owner command ticket) was

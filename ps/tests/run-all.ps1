@@ -358,6 +358,9 @@ $suites = [ordered]@{
   'prune'           = @('-File', (Join-Path $PSScriptRoot 'test-agentq-prune.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'doctor'          = @('-File', (Join-Path $PSScriptRoot 'test-agentq-doctor.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'agentq-sync'    = @('-File', (Join-Path $PSScriptRoot 'test-agentq-sync.ps1'), '-Bin', $bin)
+  #  - agentq-sync approvals (2027-01-02): the `approvals` array of the sync payload - pending edit requests
+  #    only, under the gateway's field names; hermetic (dumped payload, no POST) with a mutation control.
+  'agentq-sync approvals' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-sync-approvals.ps1'), '-Bin', $bin)
   'hook pre'        = @('-File', (Join-Path $PSScriptRoot 'test-hook-pre.ps1'), '-Hooks', $hooks)
   'app guard install' = @('-File', (Join-Path $PSScriptRoot 'test-install-app-guard.ps1'), '-Script', (Join-Path $bin 'install-app-guard.ps1'))
     # 2026-11-28: every ps/hooks/*.ps1 (top level) must be REACHED - named in the dispatcher

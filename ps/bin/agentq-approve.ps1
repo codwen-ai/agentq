@@ -22,14 +22,14 @@
       4. approved + mint ok  -> exit 0   (the ticket exists and is valid for <Hours>)
          denied              -> exit 3   (nothing was minted)
          approved, mint failed -> exit 5 (the ticket script's own exit code is in the verdict)
-         no answer in -MaxMin  -> exit 7 (the request STAYS OPEN for the remote surface)
+         no answer in -MaxMin  -> exit 7 (the request STAYS OPEN: its window can still answer)
          -MaxMin 0             -> exit 4 (record only: never start a window, never wait)
 
-  THE SECOND SURFACE (remote)
-    -MaxMin 0 records the request and returns at once. The hub `/ops/agentq` page and the Codwen
-    phone app can answer it with a biometric proof. The ticket itself can only be minted on THIS
-    machine - its HMAC key is a DPAPI blob in ~/.copilot/rules/ticket.key - so a remote approval is
-    CONSENT, never the mint.
+  THE SECOND SURFACE (remote) - NOTIFIED ONLY, FOR NOW
+    -MaxMin 0 records the request and returns at once. agentq-sync sends a pending EDIT request to
+    the gateway, so the hub `/ops/agentq` page and the Codwen phone app are NOTIFIED of it. Neither
+    can answer yet: nothing on this machine reads a remote decision, and the ticket can only be minted
+    on THIS machine (its HMAC key is a DPAPI blob in ~/.copilot/rules/ticket.key). Answer at this PC.
 
   SAFETY
     The request record carries NO secret. Nothing is minted before a verdict exists. A window the
@@ -50,7 +50,7 @@
   Examples:
     pwsh -NoProfile -File ps/bin/agentq-approve.ps1 -Paths 'packages/x/**' -Purpose "fix the guard"
     pwsh -NoProfile -File ps/bin/agentq-approve.ps1 -Paths 'a,b' -Purpose "batch" -Hours 1 -MaxMin 5
-    pwsh -NoProfile -File ps/bin/agentq-approve.ps1 -Paths 'a' -Purpose "answer on the phone" -MaxMin 0
+    pwsh -NoProfile -File ps/bin/agentq-approve.ps1 -Paths 'a' -Purpose "record only" -MaxMin 0
 
     COMMAND TICKETS (owner, 2027-01-01)
         The same window also approves a COMMAND ticket - the one override of a HARD block of the command
@@ -81,7 +81,7 @@ param(
     [string]$Purpose = '',
     # Ticket lifetime in hours (the mint caps at 2; a larger value is clamped and reported).
     [double]$Hours = 2,
-    # How long the REQUEST stays decidable on the remote surfaces (hub `/ops/agentq`, phone) - the window
+    # How long the REQUEST stays decidable (the hub `/ops/agentq` and the phone only show it) - the window
     # in which the owner can still answer. This is the SECOND clock and it is not -Hours: -Hours is how long
     # the minted TICKET lives AFTER approval, this is how long the question itself is worth answering. A
     # magic 15 min here made a request silently stale sooner than most owners would see it.
@@ -287,6 +287,9 @@ if (Get-Command Write-Journal -ErrorAction SilentlyContinue) {
     Write-Journal @{ event = 'approval-request'; resource = "approval:$id"; id = $id; scope = @($globs); purpose = $Purpose; hours = $Hours; ttlMin = $RequestTtlMin; session = $session }
 }
 
+# What the remote surfaces do with this request today (remote-approval ADR, slice 1): notify, never answer.
+$remoteNote = if ($kind -ceq 'command') { 'a command request is not sent to the hub or the phone yet' } else { 'the hub /ops/agentq and the Codwen phone app are only NOTIFIED for now' }
+
 if ($MaxMin -le 0) {
     if ($Json) { [ordered]@{ id = $id; status = 'pending'; request = $reqPath } | ConvertTo-Json -Compress }
     else {
@@ -295,7 +298,7 @@ if ($MaxMin -le 0) {
         Write-Output "  purpose : $(if ($Purpose) { $Purpose } else { '(not stated)' })"
         Write-Output "  valid   : up to $Hours h once approved"
         Write-Output "  decidable: $(if ($RequestTtlMin -ge 60) { "$([math]::Round($RequestTtlMin / 60, 1)) h" } else { "$RequestTtlMin min" }) from now (answer before then; after that the hub row is stale)"
-        Write-Output "  answer  : hub /ops/agentq, or the Codwen phone app (no window was started)"
+        Write-Output "  answer  : at this PC - no window was started, so ask again without -MaxMin 0 ($remoteNote)"
         Write-Output "  request : $reqPath"
     }
     exit 4
@@ -330,7 +333,7 @@ if ($alarm -and $v) { try { $null = & pwsh -NoProfile -File $notify -ApprovalId 
 
 if (-not $v) {
     Write-Output "approval pending: $id (no answer within $MaxMin min; pid $($gui.Id) may still be showing the window)"
-    Write-Output "  the request is still open - hub /ops/agentq, or the Codwen phone app"
+    Write-Output "  the request is still open - answer in its window at this PC ($remoteNote)"
     Write-Output "  request: $reqPath"
     exit 7
 }
