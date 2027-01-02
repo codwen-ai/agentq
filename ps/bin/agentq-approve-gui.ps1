@@ -10,6 +10,16 @@
   the only place a ticket can be minted, because the mint needs a real interactive console and the
   caller's is redirected.
 
+  UAC (owner, 2027-01-02): that console starts ELEVATED, so Windows raises its UAC consent prompt
+  before anything is minted - the approval cannot execute without it. -NoUac skips only the
+  elevation, for an account that cannot elevate; the window, its buttons and the mint's own Windows
+  Hello / typed-YES prompt are unchanged. A declined UAC answers `denied` (the verdict says
+  `uac-declined`).
+
+  TEST windows: -TestClick / -OffScreen draw the window OFF any monitor (-32000,-32000, not
+  activated, no taskbar button). Until 2027-01-02 it was on screen and the click suite runs inside
+  gate passes, so the owner saw real approval windows flash and vanish on his desktop.
+
   Reads the request   :  <home>\approvals\<id>.json      (written by agentq-approve.ps1)
   Writes the verdict  :  <home>\approvals\<id>.verdict.json
                          { verdict: approved|denied, at, by, ticket_exit, mint_ms, why? }
@@ -33,6 +43,14 @@ param(
     # shipped (2027-01-01). A click that does not close the window within 8 s exits 9, no verdict.
     # The mint then runs without a console window, like -AutoApprove. No more power than -AutoApprove.
     [ValidateSet('', 'ok', 'no')][string]$TestClick = '',
+    # TEST ONLY: draw the window OFF any monitor (with -TestClick, or alone). A suite must never put
+    # an approval window on the owner's screen: the click suite runs inside gate passes and the owner
+    # saw real windows flash and vanish on his desktop (reported 2027-01-02).
+    [switch]$OffScreen,
+    # Skip the elevation of the interactive mint (its UAC prompt). Only for an account that cannot
+    # elevate; the window, its buttons and the mint's own Windows Hello / typed-YES prompt are
+    # unchanged (owner asked for the UAC prompt, 2027-01-02).
+    [switch]$NoUac,
     # Overrides for tests / a non-standard install root.
     [string]$TicketScript,
     [switch]$Help
@@ -40,6 +58,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 if (Test-Path variable:PSNativeCommandUseErrorActionPreference) { $PSNativeCommandUseErrorActionPreference = $false }
+$script:AqNoUac = [bool]$NoUac
 
 if ($Help) { Get-Help $PSCommandPath -Detailed; exit 0 }
 
@@ -55,7 +74,9 @@ function Write-AqGuiAtomic([string]$Path, [string]$Text) {
 # 5-20 ms, before pwsh has set the exempting title, so the owner never saw Windows Hello / the YES
 # prompt (live test 2027-01-01 07:50Z: HIDE logged, mint waited unseen). Found by its title, re-shown.
 function Wait-AqGuiMintConsole($p) {
-    $null = $p.Handle
+    # .Handle can be denied for an ELEVATED child (UIPI); it was only a nudge and the wait loop below
+    # is what matters - a throw here would strand the mint.
+    try { $null = $p.Handle } catch { }
     if (-not ('AqGui.Win' -as [type])) {
         Add-Type -Namespace 'AqGui' -Name 'Win' -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(IntPtr cls, string title); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);'
     }
@@ -88,14 +109,33 @@ function Invoke-AqGuiMint([string[]]$globs, [double]$hours, [string]$ticket, [sw
         # 'Codwen approval' - so a deliberate window is never hidden under the owner's hands
         # (console-flash-catcher.ps1, 2026-12-17).
         $scopeJoined = ($globs -join ',')
-        if ($scopeJoined -notmatch "'" -and $ticket -notmatch "'") {
-            $cmd = "`$Host.UI.RawUI.WindowTitle='Codwen approval'; & '$ticket' -Issue -Hours $hours -Scope '$scopeJoined'"
-            # console-visible-ok: the owner's typed-YES mint; the title 'Codwen approval' is the catcher's exemption key.
-            $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru
-            return (Wait-AqGuiMintConsole $p)
-        } else {
-            # console-visible-ok: the owner's typed-YES mint; fallback form when a value cannot be single-quoted.
-            $p = Start-Process -FilePath 'pwsh' -ArgumentList $argv -Wait -PassThru
+        # UAC (owner, 2027-01-02): the interactive mint starts ELEVATED, so Windows raises its UAC
+        # consent prompt before anything is minted. -NoUac skips only that elevation; a declined UAC
+        # comes back as -2 and the caller answers "denied".
+        $elevate = -not $script:AqNoUac
+        try {
+            if ($scopeJoined -notmatch "'" -and $ticket -notmatch "'") {
+                $cmd = "`$Host.UI.RawUI.WindowTitle='Codwen approval'; & '$ticket' -Issue -Hours $hours -Scope '$scopeJoined'"
+                if ($elevate) {
+                    # console-visible-ok: the owner's UAC + typed-YES mint; the title 'Codwen approval' is the catcher's exemption key.
+                    $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -Verb RunAs -ErrorAction Stop
+                } else {
+                    # console-visible-ok: the owner's typed-YES mint without elevation (-NoUac); same exemption key.
+                    $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -ErrorAction Stop
+                }
+                return (Wait-AqGuiMintConsole $p)
+            } else {
+                if ($elevate) {
+                    # console-visible-ok: the owner's UAC + typed-YES mint; argv form when a value cannot be single-quoted.
+                    $p = Start-Process -FilePath 'pwsh' -ArgumentList $argv -Wait -PassThru -Verb RunAs -ErrorAction Stop
+                } else {
+                    # console-visible-ok: the owner's typed-YES mint without elevation (-NoUac); argv form.
+                    $p = Start-Process -FilePath 'pwsh' -ArgumentList $argv -Wait -PassThru -ErrorAction Stop
+                }
+            }
+        } catch {
+            Write-AqGuiErr "could not start the mint (UAC declined, or elevation unavailable on this account): $($_.Exception.Message)"
+            return -2
         }
     }
     return [int]$p.ExitCode
@@ -118,8 +158,21 @@ function Invoke-AqGuiMintCommand([string[]]$patterns, [double]$hours, [string]$r
     $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))
     if ($NoWindow) { $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-EncodedCommand', $enc) -Wait -PassThru -NoNewWindow }
     else {
-        # console-visible-ok: the owner's Windows Hello / typed-YES mint; the title 'Codwen approval' is the catcher's exemption key.
-        $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-EncodedCommand', $enc) -PassThru
+        # UAC (owner, 2027-01-02): the command mint starts ELEVATED too; -NoUac skips only the
+        # elevation, and a declined UAC is -2 ("denied"), never a failed approval.
+        $elevate = -not $script:AqNoUac
+        try {
+            if ($elevate) {
+                # console-visible-ok: the owner's UAC + Windows Hello / typed-YES mint; the title 'Codwen approval' is the catcher's exemption key.
+                $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-EncodedCommand', $enc) -PassThru -Verb RunAs -ErrorAction Stop
+            } else {
+                # console-visible-ok: the owner's Windows Hello / typed-YES mint without elevation (-NoUac); same exemption key.
+                $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-EncodedCommand', $enc) -PassThru -ErrorAction Stop
+            }
+        } catch {
+            Write-AqGuiErr "could not start the command mint (UAC declined, or elevation unavailable on this account): $($_.Exception.Message)"
+            return -2
+        }
         return (Wait-AqGuiMintConsole $p)
     }
     return [int]$p.ExitCode
@@ -176,7 +229,7 @@ if ($isCommand -and $patterns.Count -eq 0) { Write-AqGuiErr "a command request w
 # The ONE text the window puts in its box, and the one -Describe prints.
 $shown = if ($isCommand) { if ($wider) { $patterns -join "`r`n" } else { $commandText } } else { $globs -join "`r`n" }
 if ($Describe) {
-    [ordered]@{ kind = $(if ($isCommand) { 'command' } else { 'edit' }); wider = $wider; shown = $shown; mints = @(if ($isCommand) { $patterns } else { $globs }); hours = $hours } | ConvertTo-Json -Compress
+    [ordered]@{ kind = $(if ($isCommand) { 'command' } else { 'edit' }); wider = $wider; shown = $shown; mints = @(if ($isCommand) { $patterns } else { $globs }); hours = $hours; uac = [bool](-not $script:AqNoUac) } | ConvertTo-Json -Compress
     exit 0
 }
 
@@ -213,7 +266,7 @@ $xaml = @'
     <TextBlock Name="why" Margin="0,10,0,0" TextWrapping="Wrap"/>
     <TextBlock Name="who" Margin="0,10,0,0" Foreground="DimGray" TextWrapping="Wrap"/>
     <TextBlock Name="note" Margin="0,12,0,0" Foreground="DimGray" TextWrapping="Wrap"
-               Text="Approve asks Windows Hello (a typed YES if Hello is unavailable) and mints the ticket here. Nothing is editable before that. Deny, Esc, or closing this window, denies the request."/>
+               Text="Approve raises a UAC prompt, then asks Windows Hello (a typed YES if Hello is unavailable), and only then mints the ticket here. Nothing is editable before that. Deny, Esc, or closing this window, denies the request."/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
       <Button Name="ok" Content="Approve" Width="112" Height="32" IsDefault="True"/>
       <Button Name="no" Content="Deny" Width="112" Height="32" Margin="8,0,0,0" IsCancel="True"/>
@@ -231,13 +284,26 @@ try {
     exit 3
 }
 
+# A suite must never put this window on the owner's screen: -TestClick / -OffScreen draw it OFF any
+# monitor (-32000,-32000 is off the virtual desktop), unactivated, with no taskbar button. The click
+# suite runs inside gate passes and until 2027-01-02 it was ON screen: the owner saw real approval
+# windows flash and vanish on his desktop. Everything the suites assert - the real window, the real
+# button Click, the close-or-not verdict - is unchanged off screen.
+if ($TestClick -or $OffScreen) {
+    $w.WindowStartupLocation = 'Manual'
+    $w.Left = -32000
+    $w.Top = -32000
+    $w.ShowActivated = $false
+    $w.ShowInTaskbar = $false
+}
+
 $w.FindName('scope').Text = $shown
 $w.FindName('why').Text = 'Why: ' + $(if ($purpose) { $purpose } else { '(not stated)' })
 $w.FindName('who').Text = "Requested by $session on $hostName in $repo; valid up to $hours h once approved. Ticket id $id."
 if ($isCommand) {
     $w.Title = 'Codwen - approve a command ticket'
     $w.FindName('head').Text = 'An agent asks to run a command the guard blocks'
-    $w.FindName('note').Text = 'Approve asks Windows Hello (a typed YES if Hello is unavailable) and mints the ticket here. The command stays blocked before that. Deny, Esc, or closing this window, denies the request.'
+    $w.FindName('note').Text = 'Approve raises a UAC prompt, then asks Windows Hello (a typed YES if Hello is unavailable), and only then mints the ticket here. The command stays blocked before that. Deny, Esc, or closing this window, denies the request.'
     if ($wider) {
         # A pattern is never shown as if it were one command: the owner must see it is wider.
         $w.FindName('warn').Text = 'WIDER THAN ONE COMMAND: this is a pattern. EVERY command it matches passes the hard block until the ticket expires.'
@@ -303,6 +369,12 @@ if ($script:aqAnswer -ceq 'approved') {
     $quiet = [bool]$TestClick
     $code = if ($isCommand) { Invoke-AqGuiMintCommand $patterns $hours $purpose $TicketScript -NoWindow:$quiet } else { Invoke-AqGuiMint $globs $hours $TicketScript -NoWindow:$quiet }
     $sw.Stop()
+    if ($code -eq -2) {
+        # Approved in the window, but the UAC prompt was declined (or elevation is unavailable):
+        # NOTHING was minted, and that is a DENIAL - it must never read as an approval.
+        Write-AqGuiVerdict $verdictPath 'denied' -1 $sw.ElapsedMilliseconds 'uac-declined'
+        exit 3
+    }
     Write-AqGuiVerdict $verdictPath 'approved' $code $sw.ElapsedMilliseconds ''
     if ($code -eq 0) { exit 0 }
     exit 5

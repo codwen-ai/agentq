@@ -58,8 +58,9 @@ exit 0
 # keyed off the request's purpose ("DENY"/"MINTFAIL"), which keeps the stub version-proof.
 function New-FakeGui([string]$path, [string]$verdict, [int]$ticketExit) {
     @"
-param([string]`$Request, [string]`$TicketScript)
+param([string]`$Request, [string]`$TicketScript, [switch]`$NoUac)
 `$v = Join-Path (Split-Path -Parent `$Request) ((Split-Path -Leaf `$Request) -replace '\.json$','.verdict.json')
+"`$([bool]`$NoUac)" | Set-Content -LiteralPath (Join-Path (Split-Path -Parent `$Request) 'gui-nouac.txt')
 '{"verdict":"$verdict","ticket_exit":$ticketExit}' | Set-Content -LiteralPath `$v
 "@ | Set-Content -LiteralPath $path -Encoding UTF8
 }
@@ -267,6 +268,14 @@ exit 0
     if ($honest -and $caught -and $noVerdict) { Ok 'the window shows the exact command it mints, and a forged command line is shown as its wider pattern' }
     else { Bad 'the window shows what it mints' "honest=$honest caught=$caught noVerdict=$noVerdict ok=$($dOk.out) bad=$($dBad.out)" }
 
+    # --- 9h. -Describe reports the UAC gate: on by default, off only with -NoUac -------------------
+    $dUac = Run @('-File', $gui, '-Request', $reqCmd.FullName, '-Describe')
+    $jUac = $null; try { $jUac = (@($dUac.out -split "`n") | Where-Object { $_ -match '^\{' } | Select-Object -Last 1) | ConvertFrom-Json } catch { }
+    $dUacOff = Run @('-File', $gui, '-Request', $reqCmd.FullName, '-Describe', '-NoUac')
+    $jUacOff = $null; try { $jUacOff = (@($dUacOff.out -split "`n") | Where-Object { $_ -match '^\{' } | Select-Object -Last 1) | ConvertFrom-Json } catch { }
+    if ($dUac.code -eq 0 -and $jUac -and $jUac.uac -eq $true -and $dUacOff.code -eq 0 -and $jUacOff -and $jUacOff.uac -eq $false) { Ok '-Describe reports the UAC gate (on by default, off with -NoUac)' }
+    else { Bad '-Describe reports the UAC gate' "default=$($jUac.uac) nouac=$($jUacOff.uac) out=$($dUac.out)/$($dUacOff.out)" }
+
     # --- 9g. COMMAND ticket: -Refused reads the command from the guard's record, character for character
     # The recorded text has a double space, a comma and a TRAILING space on purpose: the ticket must cover
     # the text the guard saw, not a tidied copy of it.
@@ -305,6 +314,16 @@ exit 0
         else { Bad 'mutation detected' 'the mutant also exited 0 - the assertion is vacuous' }
     }
     else { Bad 'mutation applied' 'the verdict comparison anchor was not found in the CLI (rename it?)' }
+
+    # --- 11. UAC: the CLI does NOT tell the window to elevate by default; -NoUac reaches it ---------
+    $nouacFile = Join-Path $approvals 'gui-nouac.txt'
+    Remove-Item -Force -LiteralPath $nouacFile -ErrorAction SilentlyContinue
+    $rDefault = Run @('-File', $cli, '-Paths', 'a', '-Purpose', 'uac default', '-MaxMin', '1', '-GuiScript', $guiOk)
+    $plain = if (Test-Path -LiteralPath $nouacFile) { "$(Get-Content -LiteralPath $nouacFile -Raw)".Trim() } else { '' }
+    $rNoUac = Run @('-File', $cli, '-Paths', 'a', '-Purpose', 'uac off', '-MaxMin', '1', '-GuiScript', $guiOk, '-NoUac')
+    $off = if (Test-Path -LiteralPath $nouacFile) { "$(Get-Content -LiteralPath $nouacFile -Raw)".Trim() } else { '' }
+    if ($rDefault.code -eq 0 -and $plain -ceq 'False' -and $rNoUac.code -eq 0 -and $off -ceq 'True') { Ok 'the window elevates by default and -NoUac reaches it' }
+    else { Bad 'the window elevates by default and -NoUac reaches it' "exit=$($rDefault.code)/$($rNoUac.code) plain='$plain' off='$off'" }
 }
 finally {
     Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue

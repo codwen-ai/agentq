@@ -6,6 +6,11 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Added
 
+- **`agentq approve` runs its mint behind a UAC prompt, and no suite draws the approval window on the owner's screen (2027-01-02, owner report).**
+  - The interactive mint (edit and command tickets) now starts ELEVATED (`-Verb RunAs`): Windows raises its UAC consent prompt before anything is minted, and a declined prompt is an ANSWER - the verdict says `denied` (`uac-declined`), never a failed approval. `-NoUac` (CLI + window) skips only the elevation, for an account that cannot elevate; the window, its buttons and the mint's own Windows Hello / typed-YES prompt are unchanged.
+  - `-TestClick` / `-OffScreen` draw the window OFF any monitor (-32000,-32000, unactivated, no taskbar button): the click suite had been showing real approval windows on the owner's desktop inside gate passes (he saw them flash and vanish). The suite still presses the real buttons, and its exit codes (0/3/9) are unchanged. The act suite's one real window is off-screen too.
+  - The approve help line lists `[-NoUac]`, its description names the UAC step, and `-Describe` reports `uac` (on by default) so the live behaviour is verifiable without a click.
+
 - **`forgejo.ps1` + `forgejo.md` are tracked and installed (2027-01-02, owner).** The Forgejo client for the homepi
   server (`-Version`, `-Whoami`, `-List`, and `-DeleteRepo`, which refuses without an owner command ticket) was
   delivered live on 2027-01-01 without a commit. Its untracked copies in the shared clone kept `ps\` dirty, so
