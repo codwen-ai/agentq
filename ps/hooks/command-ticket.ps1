@@ -17,7 +17,9 @@
 
   Issuing is interactive on purpose: it must run in a real console and the script
   refuses when stdin is redirected, which is how every agent terminal runs, so an
-  agent cannot mint its own authorisation.
+  agent cannot mint its own authorisation. The consent itself is Windows Hello
+  (UserConsentVerifier) when it is reachable, otherwise a typed YES - the same
+  model as the edit ticket (rules-ticket.ps1). -NoHello goes straight to the typed YES.
 
   Anchor -Match on the SPECIFIC target (e.g. the exact bucket prefix), never a
   broad pattern. A pattern that matches the empty string is refused.
@@ -28,6 +30,7 @@ param(
   [Parameter(ParameterSetName = 'Issue')] [string[]]$Match,
   [Parameter(ParameterSetName = 'Issue')] [ValidateRange(0.01, 24)] [double]$Hours = 1,
   [Parameter(ParameterSetName = 'Issue')] [string]$Reason = '',
+  [Parameter(ParameterSetName = 'Issue')] [switch]$NoHello,
   [Parameter(ParameterSetName = 'Show')] [switch]$Show,
   [Parameter(ParameterSetName = 'Verify', Mandatory)] [switch]$Verify,
   [Parameter(ParameterSetName = 'Revoke', Mandatory)] [switch]$Revoke
@@ -77,8 +80,25 @@ switch ($PSCmdlet.ParameterSetName) {
     }
     $preview = @($Match | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ', '
     $why = if ($Reason) { $Reason } else { '(no reason given)' }
-    $ans = Read-Host "Type YES to authorise agents to run commands matching [$preview] for $Hours h - $why"
-    if ($ans -cne 'YES') { [Console]::Error.WriteLine('not confirmed'); exit 4 }
+    $consented = $false
+    if (-not $NoHello) {
+      # Windows Hello via WinRT, exactly as rules-ticket.ps1 does it: pwsh 7 may not be able to load
+      # the WinRT type at all, and then the typed YES below is the consent. A Hello that was SHOWN
+      # and not verified is a refusal, never a fall-through to the weaker gesture.
+      try {
+        $t = [Windows.Security.Credentials.UI.UserConsentVerifier, Windows.Security.Credentials.UI, ContentType = WindowsRuntime]
+        $avail = $t::CheckAvailabilityAsync().GetAwaiter().GetResult()
+        if ("$avail" -eq 'Available') {
+          $res = $t::RequestVerificationAsync("codai: authorise agents to run commands matching $preview for $Hours h - $why").GetAwaiter().GetResult()
+          if ("$res" -eq 'Verified') { $consented = $true; Write-Host 'Windows Hello: verified' }
+          else { [Console]::Error.WriteLine("Windows Hello: $res"); exit 4 }
+        }
+      } catch { Write-Verbose "Windows Hello unavailable: $($_.Exception.Message)" }
+    }
+    if (-not $consented) {
+      $ans = Read-Host "Type YES to authorise agents to run commands matching [$preview] for $Hours h - $why"
+      if ($ans -cne 'YES') { [Console]::Error.WriteLine('not confirmed'); exit 4 }
+    }
     Initialize-CommandTicketKey -Dir $dir | Out-Null
     $f = New-CommandTicket -Match $Match -Hours $Hours -Reason $Reason -Dir $dir
     Write-Host "issued $f"
