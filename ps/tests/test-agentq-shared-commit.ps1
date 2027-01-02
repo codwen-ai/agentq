@@ -135,5 +135,5 @@ Check '6 nested clone refused via the MANAGED slot dir (exit 3)' ($r.code -eq 3)
 Check '6 refusal names the shared clone' ($r.out -match 'is the SHARED clone') $r.out
 
 foreach ($w in @($slot, $away)) { git -C $repo worktree remove --force $w 2>$null }
-cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

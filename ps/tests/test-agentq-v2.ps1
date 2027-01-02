@@ -4,6 +4,8 @@
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'))
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
+# $IsWindows is a PS7 automatic variable and is $null under 5.1 (Windows-only), so resolve it explicitly.
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqv2-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
 $env:AGENTQ_HOME = Join-Path $tmp 'coord'
 $env:CODAI_WT_ROOT = Join-Path $tmp 'wt'
@@ -196,7 +198,8 @@ try {
   $e = Json (AQ release-end -State failed)
   Check 'failed run never auto-starts the next' ($e.next -eq '') ($e | ConvertTo-Json -Compress)
   # dead release process -> failed on next read
-  $holder = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 30' -PassThru -WindowStyle Hidden
+  $holder = if ($isWinHost) { Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 30' -PassThru -WindowStyle Hidden }
+  else { Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 30' -PassThru -NoNewWindow }
   $rf = AQ release-begin -Target api -Sha $sha2 -Follow dev -OwnerPid $holder.Id
   Stop-Process -Id $holder.Id -Force; Start-Sleep -Milliseconds 300
   $st = Json (AQ status -Json)
@@ -248,7 +251,7 @@ try {
 } finally {
   Pop-Location
   foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_RELEASE_FILE') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
-  cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+  Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
 }
 
 # --- journal rows must not read a variable no scope defines (2026-12-17) --------------------------------

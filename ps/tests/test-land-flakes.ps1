@@ -115,6 +115,6 @@ try {
   Remove-Item Env:AGENTQ_NO_FLAKES
 } finally {
   Pop-Location
-  cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+  Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL PASS land flakes'; exit 0 }

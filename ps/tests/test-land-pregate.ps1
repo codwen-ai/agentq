@@ -13,6 +13,8 @@
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'), [ValidateSet('all', 'a', 'b', 'c', 'd')][string]$Part = 'all')
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
+# $IsWindows is a PS7 automatic variable and is $null under 5.1 (Windows-only), so resolve it explicitly.
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqpg-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
 $env:AGENTQ_HOME = Join-Path $tmp 'coord'
 $env:CODAI_WT_ROOT = Join-Path $tmp 'wt'
@@ -141,7 +143,8 @@ function Start-Land([string]$branch, [string]$session) {
     "exit `$LASTEXITCODE"
   ) -join "`n"
   [IO.File]::WriteAllText($sf, $body)
-  $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $sf) -PassThru -WindowStyle Hidden
+  $p = if ($isWinHost) { Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $sf) -PassThru -WindowStyle Hidden }
+  else { Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $sf) -PassThru -NoNewWindow }
   $script:bgProcs += $p
   [pscustomobject]@{ p = $p; branch = $branch; out = $of }
 }
@@ -422,7 +425,7 @@ try {
   $env:FAKE_GATE_HOLD = Join-Path $tmp 'hold5h'; [IO.File]::WriteAllText($env:FAKE_GATE_HOLD, '')
   $sf5h = Join-Path $tmp 'land-5h.ps1'; $of5h = Join-Path $tmp 'land-5h.out'
   [IO.File]::WriteAllText($sf5h, (@("Set-Location -LiteralPath '$($l5h.path)'", "& pwsh -NoProfile -File '$Aq' land -Branch blocker5h -Onto dev -TimeoutMin 5 -Purpose 'land blocker5h, lease lost mid-gate' *>&1 | Out-File -Encoding utf8 '$of5h'", "exit `$LASTEXITCODE") -join "`n"))
-  $p5h = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $sf5h) -PassThru -WindowStyle Hidden; $script:bgProcs += $p5h
+  $p5h = if ($isWinHost) { Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $sf5h) -PassThru -WindowStyle Hidden } else { Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $sf5h) -PassThru -NoNewWindow }; $script:bgProcs += $p5h
   $parked5h = WaitGates 'land pregate blocker5h' 90
   $moved5h = "$(git -C $l5h.path rev-parse HEAD)"
   Check '5h the pre-gate parks inside its gate, with the caller''s own slot detached onto the rebased result' ($parked5h -and $moved5h -ne $head5h -and -not $p5h.HasExited) ("moved=$moved5h head=$head5h || " + ((Gates '.') -join ' | '))
@@ -477,7 +480,7 @@ try {
     $env:FAKE_GATE_HOLD = Join-Path $tmp "hold-$branch"; [IO.File]::WriteAllText($env:FAKE_GATE_HOLD, '')
     $sf = Join-Path $tmp "land-$branch.ps1"; $of = Join-Path $tmp "land-$branch.out"
     [IO.File]::WriteAllText($sf, (@("Set-Location -LiteralPath '$($l11.path)'", "& pwsh -NoProfile -File '$Aq' land -Branch $branch -Onto dev -TimeoutMin 5 -Purpose 'land $branch' *>&1 | Out-File -Encoding utf8 '$of'", "exit `$LASTEXITCODE") -join "`n"))
-    $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $sf) -PassThru -WindowStyle Hidden; $script:bgProcs += $p
+    $p = if ($isWinHost) { Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $sf) -PassThru -WindowStyle Hidden } else { Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $sf) -PassThru -NoNewWindow }; $script:bgProcs += $p
     $parked = WaitGates "land pregate $branch" 90
     if ($parked) { & $move }
     Remove-Item -LiteralPath $env:FAKE_GATE_HOLD -ErrorAction SilentlyContinue; Remove-Item Env:FAKE_GATE_HOLD -ErrorAction SilentlyContinue
@@ -719,6 +722,6 @@ exit 0
   }
 } finally {
   foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_RUN_BUILD', 'FAKE_GATE_LOG', 'FAKE_GATE_TREE_LOG', 'FAKE_GATE_WHERE_LOG', 'AGENTQ_NO_SIGNAL', 'AGENTQ_NO_REGISTRY', 'AGENTQ_NO_ENV_COPY', 'AGENTQ_NO_PREP', 'AGENTQ_NO_ADMISSION', 'AGENTQ_NO_FLAKES', 'AGENTQ_NO_POSTLAND', 'AGENTQ_LAND_BATCH', 'AGENTQ_LAND_NO_PREGATE') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
-  cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+  Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

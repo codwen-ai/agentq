@@ -338,6 +338,6 @@ try {
   Check 'S1 the exit-64 retry sits before the slot restore (it judges the land''s tree, not the lander''s branch)' ($iRetry -gt 0 -and $iRestore -gt 0 -and $iRetry -lt $iRestore) "retry@$iRetry restore@$iRestore"
 } finally {
   foreach ($v in @($fakeVars) + @('AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_RUN_BUILD', 'FAKE_GATE_LOG', 'FAKE_GATE_TREE_LOG', 'FAKE_GATE_GATE_TREE_LOG', 'FAKE_GATE_ATTEST', 'AGENTQ_NO_SIGNAL', 'AGENTQ_NO_REGISTRY', 'AGENTQ_NO_ENV_COPY', 'AGENTQ_NO_PREP', 'AGENTQ_NO_ADMISSION', 'AGENTQ_NO_FLAKES', 'AGENTQ_NO_POSTLAND', 'AGENTQ_LAND_BATCH', 'AGENTQ_LAND_NO_PREGATE')) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
-  cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+  Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

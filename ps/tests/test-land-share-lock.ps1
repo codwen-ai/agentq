@@ -17,6 +17,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
+# $IsWindows is a PS7 automatic variable and is $null under 5.1 (Windows-only), so resolve it explicitly.
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqlsl-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
 $env:AGENTQ_HOME = Join-Path $tmp 'coord'
 $env:CODAI_WT_ROOT = Join-Path $tmp 'wt'
@@ -49,7 +51,8 @@ function Topic([string]$name, [string]$file) {
 # a land process does for its `land` lease.
 function Start-Helper([string]$hbFile = '') {
   $body = if ($hbFile) { "while (`$true) { try { [IO.File]::SetLastWriteTimeUtc('$hbFile', [DateTime]::UtcNow) } catch {}; Start-Sleep -Seconds 2 }" } else { 'Start-Sleep -Seconds 1800' }
-  $p = Start-Process pwsh -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $body) -PassThru -WindowStyle Hidden
+  $p = if ($isWinHost) { Start-Process pwsh -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $body) -PassThru -WindowStyle Hidden }
+  else { Start-Process pwsh -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $body) -PassThru -NoNewWindow }
   $script:procs.Add($p)
   Start-Sleep -Milliseconds 500
   $p
@@ -75,7 +78,10 @@ function Start-Land([string]$session, [string[]]$landArgs) {
   $prev = $env:AGENTQ_SESSION; $env:AGENTQ_SESSION = $session
   # Start-Process joins -ArgumentList with spaces and does NOT quote: an argument with a space must carry its own quotes.
   $q = @($landArgs | ForEach-Object { if ("$_" -match '\s') { '"' + $_ + '"' } else { "$_" } })
-  try { $p = Start-Process pwsh -ArgumentList (@('-NoProfile', '-NonInteractive', '-File', "`"$Aq`"", 'land') + $q) -WorkingDirectory $repo -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru -WindowStyle Hidden } finally { $env:AGENTQ_SESSION = $prev }
+  try {
+    $p = if ($isWinHost) { Start-Process pwsh -ArgumentList (@('-NoProfile', '-NonInteractive', '-File', "`"$Aq`"", 'land') + $q) -WorkingDirectory $repo -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru -WindowStyle Hidden }
+    else { Start-Process pwsh -ArgumentList (@('-NoProfile', '-NonInteractive', '-File', "`"$Aq`"", 'land') + $q) -WorkingDirectory $repo -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru -NoNewWindow }
+  } finally { $env:AGENTQ_SESSION = $prev }
   $script:procs.Add($p)
   [pscustomobject]@{ p = $p; log = $log }
 }
@@ -238,6 +244,6 @@ try {
   foreach ($p in $procs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
   foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_RUN_BUILD', 'FAKE_GATE_LOG', 'FAKE_GATE_ENV_LOG', 'FAKE_GATE_HOLD', 'AGENTQ_LAND_NO_PREGATE') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
   Start-Sleep -Milliseconds 500
-  cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+  Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

@@ -5,6 +5,8 @@
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'))
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
+# $IsWindows is a PS7 automatic variable and is $null under 5.1 (Windows-only), so resolve it explicitly.
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqbat-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
 $env:AGENTQ_HOME = Join-Path $tmp 'coord'
 $env:CODAI_WT_ROOT = Join-Path $tmp 'wt'
@@ -46,7 +48,8 @@ function Topic([string]$name, [string]$file) {
 function Start-Land([string]$branch, [string]$session) {
   $outF = Join-Path $tmp "$branch.out"
   $cmd = "`$env:AGENTQ_SESSION='$session'; Set-Location '$repo'; & pwsh -NoProfile -File '$Aq' land -Branch $branch -Onto dev -Gate 'gate' -Purpose 'land $branch' *> '$outF'; exit `$LASTEXITCODE"
-  $p = Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -WindowStyle Hidden
+  $p = if ($isWinHost) { Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -WindowStyle Hidden }
+  else { Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -NoNewWindow }
   $script:procs += $p
   @{ p = $p; out = $outF; branch = $branch }
 }
@@ -145,6 +148,6 @@ try {
 } finally {
   Pop-Location
   foreach ($p in $script:procs) { try { if (-not $p.HasExited) { $p.Kill($true) } } catch {} }
-  cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+  Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL PASS land batch'; exit 0 }

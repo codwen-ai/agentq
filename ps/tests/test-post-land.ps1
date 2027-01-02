@@ -5,6 +5,8 @@
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'))
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
+# $IsWindows is a PS7 automatic variable and is $null under 5.1 (Windows-only), so resolve it explicitly.
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqpl-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
 $env:AGENTQ_HOME = Join-Path $tmp 'coord'
 $env:CODAI_WT_ROOT = Join-Path $tmp 'wt'
@@ -101,7 +103,8 @@ function Topic([string]$name, [string]$file, [string]$content = $name) {
 function Start-Land([string]$branch, [string]$session) {
   $outF = Join-Path $tmp "$branch.out"
   $cmd = "`$env:AGENTQ_SESSION='$session'; Set-Location '$repo'; & pwsh -NoProfile -File '$Aq' land -Branch $branch -Onto dev -Gate 'gate' -Purpose 'land $branch' *> '$outF'; exit `$LASTEXITCODE"
-  $p = Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -WindowStyle Hidden
+  $p = if ($isWinHost) { Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -WindowStyle Hidden }
+  else { Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -NoNewWindow }
   $script:procs += $p
   @{ p = $p; out = $outF; branch = $branch }
 }
@@ -288,6 +291,6 @@ try {
   # A hook of this run that is still alive (sleep mode) holds nothing; stop it, identified by its command line.
   foreach ($f in @(Runs)) { $h = Read-Run $f; if ($h['PID']) { Stop-Hook ([int]$h['PID']) } }
   foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_RUN_BUILD', 'FAKE_GATE_LOG', 'FAKE_GATE_HOLD', 'AGENTQ_NO_SIGNAL', 'AGENTQ_NO_REGISTRY', 'AGENTQ_NO_FLAKES', 'AGENTQ_NO_POSTLAND', 'AGENTQ_LAND_NO_PREGATE') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
-  cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+  Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS post-land'; exit 0 }

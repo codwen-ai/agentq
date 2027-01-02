@@ -148,6 +148,27 @@ Re-measure with: `agentq-profile.ps1` (workspace sharing + land p50/p90), `sat-r
 - **Visual QA**: the post-deploy run 53156994188 failed on its 15-min cap; re-dispatched as
   53182186899 for hub (546b73c30 -> e2dc4c49d).
 
+- **ws-agentq-lx portability slice 2 — cleanup + spawn (2027-01-02)**: the `cmd /c rmdir` cleanup tail
+  of the 17 gate suites became `Remove-Item -Recurse -Force -LiteralPath` (the run-all.ps1:1061 idiom),
+  and every `Start-Process -WindowStyle Hidden` in the touched suites is now conditional at runtime
+  (Windows keeps the flag; POSIX gets `-NoNewWindow` - the form the `start process hidden` lint accepts,
+  which caught the first POSIX branch without a marker in the same evening). Evidence: live Windows run
+  of the FULL suite (170 suites; only the two known non-gate liveness reds, cloud heal / cloud evidence)
+  plus a narrowed re-run of every touched suite + the lint: 24/24 ALL PASS; lx via pool-suites on
+  ws-agentq-lx (job `20270102-025641-42a58c`, full 112 suites, gitleaks provisioned by the wrapper):
+  **14 of the 23 touched suites green** - agentq v2, shared commit, land precheck, land batch, land
+  finalize, land stale base, land reclaim, land default gate, land release slot, land pregate, land
+  pregate quarantine, land pregate reverify, land pregate stale ref, land topic ref (the pre-gate parts
+  were exit=1 in the morning run; land batch crashed at 0 s). The 9 that remain red carry the
+  documented next families, each with its suite: fixture hook scripts as `.cmd` (land batch faults),
+  literal backslash fixture paths (release slot exclusive), fake-gate config resolution `NO GATE`
+  (land flakes, land holder reap H3, post-land 9), Windows job-object semantics (post-land 3, land gate
+  attest W1d/H1), Get-MemInfo TTL sampling on Linux (land share lock), pre-gate timing/text assertions
+  (land pregate slots), backup-hook fixture (land changelog). lx gate overall: 55 of 112 red (74 before
+  slice 1, 69 after it). Also red OUTSIDE this slice: `worktree v2` (asserts deploy-clean's old fetch
+  failure message; the hook gained its bounded-fetch path today - not a gate member) and `land capacity`
+  (the same Windows-only spawn form at test-land-capacity.ps1:71).
+
 ---
 
 State of record for the 2027-01-01 placement round. Companion audits: `E:\gh\.scratch\clip-audit\{A,B,C,D,E}`.

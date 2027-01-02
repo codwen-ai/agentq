@@ -127,6 +127,6 @@ try {
   Check 'R8 scratch: no land-slot-released for it' (@(Journal | Where-Object { $_.event -eq 'land-slot-released' -and "$($_.slot)" -eq $h.slot }).Count -eq 0)
 } finally {
   Remove-Item Env:AGENTQ_HOME, Env:CODAI_WT_ROOT, Env:AGENTQ_CONFIG, Env:AGENTQ_SESSION, Env:AGENTQ_NO_SIGNAL -ErrorAction SilentlyContinue
-  cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+  Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

@@ -156,6 +156,6 @@ Check 'E: nothing pushed' ((Bare-Tip $fe) -eq $t0e)
 # %TEMP% (the reaper sweeps it, but a suite must not rely on that).
 foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_LAND_NO_STALEBASE', 'AGENTQ_LAND_NO_PRECHECK') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
 if (Test-Path (Join-Path $tmp 'wt')) { Get-ChildItem -LiteralPath (Join-Path $tmp 'wt') -File -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.IsReadOnly = $false } }
-cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
 Check 'cleanup: the fixture root is gone' (-not (Test-Path -LiteralPath $tmp)) $tmp
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

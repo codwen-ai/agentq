@@ -25,6 +25,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
+# $IsWindows is a PS7 automatic variable and is $null under 5.1 (Windows-only), so resolve it explicitly.
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqlbf-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
 $env:AGENTQ_HOME = Join-Path $tmp 'coord'
 $env:CODAI_WT_ROOT = Join-Path $tmp 'wt'
@@ -99,7 +101,8 @@ function Topic([string]$name, [string]$file) {
 function Start-Land([string]$branch, [string]$session, [string]$envSet = '') {
   $outF = Join-Path $tmp "$branch.out"
   $cmd = "`$env:AGENTQ_SESSION='$session'; $envSet Set-Location '$repo'; & pwsh -NoProfile -File '$Aq' land -Branch $branch -Onto dev -Gate 'gate' -Purpose 'land $branch' *> '$outF'; exit `$LASTEXITCODE"
-  $p = Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -WindowStyle Hidden
+  $p = if ($isWinHost) { Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -WindowStyle Hidden }
+  else { Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -NoNewWindow }
   $script:procs.Add($p)
   [pscustomobject]@{ p = $p; out = $outF; branch = $branch }
 }
@@ -143,7 +146,14 @@ try {
       $real = @('pre-push failed: eslint found 3 errors in apps/web/src/x.ts', 'husky - pre-push script failed (code 1)')
       $dirOk = Join-Path $tmp 'probe-ok'; New-Item -ItemType Directory -Force (Join-Path $dirOk 'node_modules\typescript') | Out-Null; [IO.File]::WriteAllText((Join-Path $dirOk 'node_modules\typescript\package.json'), '{}')
       $dirBad = Join-Path $tmp 'probe-bad'; New-Item -ItemType Directory -Force (Join-Path $dirBad 'node_modules') | Out-Null
-      cmd /c mklink /J "$(Join-Path $dirBad 'node_modules\typescript')" "$(Join-Path $tmp 'no-such-target')" 2>&1 | Out-Null
+      if ($isWinHost) { cmd /c mklink /J "$(Join-Path $dirBad 'node_modules\typescript')" "$(Join-Path $tmp 'no-such-target')" 2>&1 | Out-Null }
+      else {
+        # A dangling symlink is the POSIX shape of the same probe input, at both spellings (the fixture above
+        # is literal, while the probe may look up node_modules/typescript with POSIX separators).
+        New-Item -ItemType Directory -Force "$dirBad/node_modules" | Out-Null
+        New-Item -ItemType SymbolicLink -Path "$dirBad/node_modules/typescript" -Target "$tmp/no-such-target" -ErrorAction SilentlyContinue | Out-Null
+        New-Item -ItemType SymbolicLink -Path "$(Join-Path $dirBad 'node_modules\typescript')" -Target "$(Join-Path $tmp 'no-such-target')" -ErrorAction SilentlyContinue | Out-Null
+      }
       $dirNone = Join-Path $tmp 'probe-none'; New-Item -ItemType Directory -Force $dirNone | Out-Null
       [pscustomobject]@{ measured = (Get-PushFailureEnvHit $measured); rust = (Get-PushFailureEnvHit $rust); real = (Get-PushFailureEnvHit $real); ok = (Test-LandToolchainRestricted @($dirOk)); bad = (Test-LandToolchainRestricted @($dirBad)); none = (Test-LandToolchainRestricted @($dirNone)) }
     }
@@ -260,6 +270,6 @@ try {
   foreach ($p in $procs) { try { if (-not $p.HasExited) { $p.Kill($true) } } catch {} }
   foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_RUN_BUILD', 'FAKE_GATE_LOG', 'FAKE_GATE_HOLD', 'AGENTQ_LAND_NO_PREGATE', 'AGENTQ_TEST_TOOLCHAIN_RESTRICTED', 'FAKE_GATE_VERDICT_DIR', 'FAKE_VERDICT_DIR') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
   Start-Sleep -Milliseconds 500
-  cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+  Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

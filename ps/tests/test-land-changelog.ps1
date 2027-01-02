@@ -23,11 +23,14 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 $script:Line = '- intrare 11999: factură, ș ț ă î â — „ghilimele” și emoji 🚀 pentru contabilitate'
 function Check([string]$name, [bool]$ok, [string]$detail = '') { if ($ok) { Write-Host "PASS $name" } else { Write-Host "FAIL $name $detail" -ForegroundColor Red; $script:fail++ } }
 function AQ { $o = @(& pwsh -NoProfile -File $Aq @args 2>&1 | ForEach-Object { "$_" }); $script:code = $LASTEXITCODE; $o -join "`n" }
+# $IsWindows is a PS7 automatic variable and is $null under 5.1 (Windows-only), so resolve it explicitly.
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
 function BlobSize([string]$rev) { [long]"$(git -C $repo cat-file -s $rev)".Trim() }
 function BlobText([string]$rev) {
-  # cmd redirection keeps the raw bytes (no PowerShell decoding of native output)
+  # A shell redirection keeps the raw bytes (no PowerShell decoding of native output): cmd on Windows, sh on POSIX.
   $f = Join-Path $tmp ('blob-' + [guid]::NewGuid().ToString('N'))
-  cmd /c "git -C `"$repo`" cat-file -p $rev > `"$f`""
+  if ($isWinHost) { cmd /c "git -C `"$repo`" cat-file -p $rev > `"$f`"" }
+  else { & sh -c "git -C '$repo' cat-file -p $rev > '$f'" }
   $t = $utf8.GetString([IO.File]::ReadAllBytes($f)); Remove-Item $f; $t
 }
 function Prepend([string]$dir, [string]$entry) {
@@ -212,11 +215,12 @@ exit 0
   $bundles = @(Get-ChildItem (Join-Path $env:CODAI_WT_ROOT '_bundles') -Filter 'repo-task-*.bundle' -ErrorAction SilentlyContinue)
   Check 'fallback bundle written' ($bundles.Count -ge 1)
   if ($bundles) {
-    $null = cmd /c "git -C `"$repo`" bundle verify -q `"$($bundles[0].FullName)`" 2>nul"
+    & git -C $repo bundle verify -q "$($bundles[0].FullName)" 2>$null
     Check 'fallback bundle verifies' ($LASTEXITCODE -eq 0)
-    $heads = cmd /c "git bundle list-heads `"$($bundles[0].FullName)`""
+    $heads = (& git bundle list-heads "$($bundles[0].FullName)") -join "`n"
     $sha = ("$heads" -split '\s+')[0]
-    Check 'bundle holds the dirty edit' ((cmd /c "git -C `"$repo`" fetch -q `"$($bundles[0].FullName)`" $sha 2>nul && git -C `"$repo`" show ${sha}:a.txt") -eq 'dirty')
+    & git -C $repo fetch -q "$($bundles[0].FullName)" $sha 2>$null
+    Check 'bundle holds the dirty edit' ((& git -C $repo show "${sha}:a.txt") -eq 'dirty')
   }
   $j = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'backup' } | Select-Object -Last 1)
   Check 'journal records the refused push + bundle' ("$($j.pushError)" -match 'GH001' -and "$($j.bundle)" -match '\.bundle$') ($j | ConvertTo-Json -Compress)
@@ -236,6 +240,6 @@ exit 0
 } finally {
   Pop-Location
   foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
-  cmd /c rmdir /s /q "`"$tmp`"" 2>$null
+  Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

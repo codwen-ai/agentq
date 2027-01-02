@@ -31,7 +31,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $Bin = (Resolve-Path $Bin).Path; $Hooks = (Resolve-Path $Hooks).Path
 $Aq = Join-Path $Bin 'agentq.ps1'; $Deploy = Join-Path $Hooks 'deploy-clean.ps1'
-$fx = Join-Path $env:TEMP ('relslot-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+# $IsWindows is a PS7 automatic variable and is $null under 5.1 (Windows-only); [IO.Path]::GetTempPath() is the
+# temp root on both platforms ($env:TEMP is null on POSIX, where Join-Path would fail).
+$isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
+$fx = Join-Path ([IO.Path]::GetTempPath()) ('relslot-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
 $env:CODAI_WT_ROOT = "$fx\.wt"; $env:AGENTQ_HOME = "$fx\coord"
 $env:AGENTQ_NO_SIGNAL = '1'; $env:AGENTQ_SESSION = 'relslot-test'; $env:AGENTQ_BIN = $Bin
 $fails = 0
@@ -106,7 +109,8 @@ try {
   # FOREIGN: Renew-ForSession touches the heartbeat of every lease of the CALLER's session, which would
   # keep resetting the idle clock this fixture needs to age.
   $c = "$fx\c"; NewFixture $c '{"minFreeCommitGB":0,"taskSlotsPerRepo":8,"leaseOwnerIdleMin":1,"leaseIdleMin":1,"leaseMaxIdleMin":360,"leaseOwnerGoneIdleMin":120}'
-  $holder = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 600' -PassThru -WindowStyle Hidden
+  $holder = if ($isWinHost) { Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 600' -PassThru -WindowStyle Hidden }
+  else { Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 600' -PassThru -NoNewWindow }
   Use $c
   $env:AGENTQ_SESSION = 'relslot-holder'
   $c0 = Lease "$c\repo" 'deploy auth' @('-OwnerPid', "$($holder.Id)")
@@ -139,6 +143,6 @@ try {
 } finally {
   if ($holder) { Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue }
   foreach ($v in 'CODAI_WT_ROOT', 'AGENTQ_HOME', 'AGENTQ_SESSION', 'AGENTQ_BIN', 'AGENTQ_CONFIG') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
-  cmd /c rmdir /s /q "`"$fx`"" 2>$null
+  Remove-Item -Recurse -Force -LiteralPath $fx -ErrorAction SilentlyContinue
 }
 if ($fails) { Write-Host "$fails FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }
