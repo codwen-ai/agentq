@@ -66,8 +66,27 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - Checked by `test-agentq-approve.ps1` (19 cases) with a stub window and a stub mint, and by
     `test-command-ticket.ps1` 7a-7f end to end without a human: the guard refuses, the record holds the command,
     `approve -Refused` records the request, and a ticket minted by the real lib from that request's pattern lets
-    the same command through and refuses a longer one and another path. The real window, a real Hello prompt and
-    a ticket minted through the window were not exercised by any suite.
+    the same command through and refuses a longer one and another path. A real Hello prompt and a ticket minted
+    through the window are not exercised by any suite.
+- **An approval request raises an ALARM with Approve and Deny, and the window's buttons are tested for real
+  (2027-01-01, owner: no notification and no window had appeared).**
+  - `bin/notify.ps1` (`-Title -Message [-DryRun]`) shows a toast under the app name `Codwen agentq`; `-Alarm` uses
+    the toast `scenario="alarm"` (it passes Do Not Disturb and stays until answered) with an explicit, non-looping
+    sound. `AGENTQ_NOTIFY=off` shows nothing; `run-all.ps1` sets it for every suite and restores it at the end.
+  - `-ApprovalId <id>` is the alarm of one request: two buttons, Approve and Deny, and a click on the body shows
+    the window. `-Remove` takes that alarm out of the notification history. `agentq approve` raises it right after
+    the window starts and removes it once a verdict exists.
+  - The buttons are `codwen-agentq:` links (a per-user URL scheme under `HKCU\Software\Classes`, written on the
+    first real alarm). Their handler, `bin/agentq-approve-act.ps1`, has no power of its own: it accepts only
+    `codwen-agentq:(approve|deny|show)?id=<id>` for a request that exists and has no verdict, and only writes
+    `<approvals>\<id>.act`. The open window reads that file and raises its own Approve or Deny click, so a mint
+    still goes through Windows Hello in the window's console.
+  - The window: both buttons close it (the Approve click used to leave it open), Cancel is named Deny, and the
+    mint console is brought back when the console-flash-catcher hides it. `-TestClick ok|no` presses a real button
+    of a real window without a human.
+  - Suites `notify` (15), `agentq approve click` (12: 4 short real windows per run) and `agentq approve act` (20).
+    Seen live once (2027-01-01): the owner pressed Approve on the alarm and the ticket was minted. Not covered by
+    a suite: `-Remove`, the `-Alarm` form, the body click, the registry write and the console re-show.
 
 ### Changed
 
@@ -385,16 +404,6 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - `stop hook` failed this change's first land on its own 10 s budget (the one the Stop registration carries), on
     both attempts, for 2 cases: "machine load, not a verdict". The hook process starts at its production class,
     Normal, like the harness starts it; the rest of the suite stays BelowNormal.
-- **`agentq run` no longer dies with "Cannot operate on a 'null' input object" when fair share leaves no waiter
-  to rank (2027-01-01).**
-  - Seen: a run that had waited 19 min crashed on 2026-12-31, and on 2027-01-01 two runs of a session that already
-    held its two `build:machine` slots exited 1 in seconds without starting their command.
-  - Cause, read in the code: the fair-share filter in `Test-Admissible` can remove every waiter. `Sort-BySession`
-    emits nothing for an empty list, `Sort-InLockFirst` received `$null` and returned an array holding one null,
-    and the rank line piped that null into `ForEach-Object id`.
-  - `Sort-InLockFirst` now drops nulls first, so an empty list stays empty, the ticket ranks -1 and waits.
-  - `test-verify-inlock-first.ps1` A3a-A3c pin it with the engine's own rank expression, run under
-    `Set-StrictMode` like the engine (the null input only throws there), and a mutation control.
 
 - **AXIOM gate timeouts: the daemon and the hook servers run AboveNormal, a dead daemon costs nothing, the fallback
   asks the daemon once, and the keeper no longer restarts a slow daemon (2027-01-01, second round).**
