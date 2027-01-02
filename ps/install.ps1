@@ -358,6 +358,7 @@ $map = [ordered]@{
   # Approve / Deny buttons. notify.ps1 is also the helper git-autosync.ps1 looks for beside itself.
   'bin\notify.ps1' = 'bin\notify.ps1'
   'bin\agentq-approve-act.ps1' = 'bin\agentq-approve-act.ps1'
+  'bin\agentq-approvals.ps1' = 'bin\agentq-approvals.ps1'
   # 2026-11-28 (tracking/resume slice): the module agentq.ps1 dot-sources for `trackers|plan|task`, the
   # hook that injects the plan record on a new user prompt, and their two suites. The module resolves its
   # CLI as <install root>\tools\track.mjs, and track.mjs imports tracker-lint.mjs beside it, so a missing
@@ -446,6 +447,7 @@ $map = [ordered]@{
   'tests\test-agentq-approve.ps1' = 'bin\test-agentq-approve.ps1'
   'tests\test-agentq-approve-click.ps1' = 'bin\test-agentq-approve-click.ps1'
   'tests\test-agentq-approve-act.ps1' = 'bin\test-agentq-approve-act.ps1'
+  'tests\test-agentq-approvals.ps1' = 'bin\test-agentq-approvals.ps1'
   'tests\test-notify.ps1' = 'bin\test-notify.ps1'
   # 2026-11-28 (per-run lane timing): the perf module records EVERY lane run and answers `agentq perf`.
   # agentq.ps1 dot-sources it unconditionally, so an installed agentq without it would fail at the first

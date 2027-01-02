@@ -266,6 +266,7 @@ $MaxTickSec = $null; $ReportDays = $null; $PrewarmReport = $false
 $PrewarmOff = $false; $script:PrewarmCfg = $null
 $Rest = @()
 $RecipeArgs = @()
+$ApprovalsArgs = @()
 # `approve` for a COMMAND ticket: the exact blocked command, or (on explicit request) a regex.
 $ApproveCommand = $null; $ApproveMatch = $null; $ApproveRefused = $null; $HoursGiven = $false
 $argv = @($args)
@@ -286,6 +287,8 @@ if ($Verb -eq 'workspace' -and $argv.Count -gt 1 -and "$($argv[1])" -notlike '-*
 # `recipe` owns its OWN grammar (sub-verb, a positional name, repeatable -Param k=v, --detach), so it is
 # captured WHOLE here and parsed by agentq-recipes.ps1 - the generic flag parser below never sees it.
 if ($Verb -eq 'recipe') { $RecipeArgs = @($argv | Select-Object -Skip 1); $argv = @() }
+# `approvals` has switches of its own (-Prune, -RecentHours): forwarded whole unless help is asked.
+if ($Verb -eq 'approvals' -and -not @($argv | Where-Object { "$_".ToLowerInvariant() -in @('-h', '-help', '--help', '-?') }).Count) { $ApprovalsArgs = @($argv | Select-Object -Skip 1); $argv = @() }
 while ($i -lt $argv.Count) {
   $a = "$($argv[$i])"
   $name = $a.TrimStart('-').ToLowerInvariant()
@@ -4307,6 +4310,7 @@ $script:AqHelp = [ordered]@{
   'lessons' = @{ g = 'Queue & run'; u = 'lessons [-Repo <r>] [-Limit 30] [-Json]'; d = 'list recorded lessons, newest first (read-only)'; e = 'agentq lessons -Repo codai -Limit 10' }
   'timings' = @{ g = 'Queue & run'; u = 'timings [-Limit 5] [-Json] [-Top n] [-NoSlots] [-MaxLogsPerDir n] [-LogDir <dir>] [-WorktreeRoot <dir>]'; d = 'per-suite gate wall times, slowest LAST run first (read-only). By default it reads the CURRENT repo''s .copilot-tmp\build-logs AND every leased slot of it (<parent>\.wt\<repo>\<slot>\.copilot-tmp\{build-logs,<name>-gate}\*.log, newest-first, -MaxLogsPerDir per dir) - a land/release writes its gate log into its SLOT, so a repo with no shared-clone gate log still has newest timings in a slot; -NoSlots reads only the shared clone'; e = 'agentq timings -Limit 10 -Top 10' }
   'approve' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'approve -Paths a,b | -Refused <id> | -Command "<the blocked command>" | -Match "<regex>" -Purpose "why" [-Hours n] [-MaxMin 10] [-Json]'; d = 'ask the OWNER to approve a ticket in a window, and Approve mints it here with Windows Hello (a typed YES without Hello). -Paths = an edit ticket for exactly those paths (2 h at most). -Refused = a command ticket for the command the guard just refused, read character for character from the record whose id the refusal printed (the form an agent uses; 1 h). -Command = the same for a command typed by hand; -Match = a command ticket for a pattern, shown to the owner as WIDER than one command (-Hours up to 24). Exit 0 approved, 3 denied, 4 recorded for the hub/phone with -MaxMin 0, 5 the mint failed, 7 no answer'; e = 'agentq approve -Refused 3fa9c1d2e4b7 -Purpose "dead branch"' }
+  'approvals' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'approvals [-All] [-Json] [-RecentHours 24] | -Prune [-Days 7]'; d = 'the owner-approval requests of this machine: pending first, then what was asked or answered in the last 24 h (-All = every request on record); each row says who asked, what, when, and how many guarded commands an approved command ticket let through. Listing is read-only. -Prune deletes requests that stopped mattering more than -Days ago (never a pending one); it authorises and revokes nothing'; e = 'agentq approvals' }
   'ask' = @{ g = 'Queue & run'; u = 'ask -To <repo:<name>|session:<term-id>|slot:<repo>:<slot>|any|owner> -Message "..." [-Resource <r>] [-Repo <r>]'; d = 'ask another LIVE agent a question; prints how many agents the address reaches, and a negative answer is not silent'; e = 'agentq ask -To repo:agentq -Message "is ps/bin/agentq.ps1 free to edit for 20 min?"' }
   'reply' = @{ g = 'Queue & run'; u = 'reply -Id <msg id> -Message "..."'; d = 'answer an ask (the asker replying again reopens the thread)'; e = 'agentq reply -Id 01JCK2KB7XM0Q0YA3V6M9RPSKH -Message "yes, free to edit ps/bin/agentq.ps1 for 20 min"' }
   'inbox' = @{ g = 'Queue & run'; u = 'inbox [-All] [-Id <msg id>] [-Json]'; d = 'the open messages addressed to me (repo/session/slot/any); -Id prints the whole thread'; e = 'agentq inbox -Json' }
@@ -4593,6 +4597,12 @@ switch ($Verb.ToLowerInvariant()) {
     elseif ($Hours -lt 12) { $argv += @('-Hours', "$Hours") }
     if ($Json) { $argv += '-Json' }
     & pwsh @argv
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+  }
+  'approvals' {
+    $a = Join-Path $PSScriptRoot 'agentq-approvals.ps1'
+    if (-not (Test-Path -LiteralPath $a)) { throw "agentq approvals: missing module $a" }
+    & pwsh -NoProfile -File $a @ApprovalsArgs
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
   }
   # A directed channel between agents (agentq-msgs.ps1). Next to `note`, which has no addressee, no answer

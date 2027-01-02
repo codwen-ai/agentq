@@ -87,6 +87,15 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - Suites `notify` (15), `agentq approve click` (12: 4 short real windows per run) and `agentq approve act` (20).
     Seen live once (2027-01-01): the owner pressed Approve on the alarm and the ticket was minted. Not covered by
     a suite: `-Remove`, the `-Alarm` form, the body click, the registry write and the console re-show.
+- **`agentq approvals`: the approval requests of this machine, without opening the directory (2027-01-01, a ticked
+  idea).**
+  - `agentq approvals [-All] [-Json]` lists pending requests first, then what was asked or answered in the last
+    24 h (`-RecentHours`); `-All` lists every request on record. A row says who asked, what (the paths, the
+    command, or the pattern when it is wider than one command), when, and for an approved command ticket how many
+    guarded commands it let through. Listing never writes.
+  - `-Prune [-Days 7]` deletes a request and its verdict once the moment it stopped mattering is older than
+    `-Days`; a pending request is never removed. It authorises nothing and revokes nothing.
+  - Suite `agentq approvals` (19 checks on a private `AGENTQ_HOME`, with a mutation control).
 
 ### Changed
 
