@@ -1,6 +1,7 @@
 # Suite: the REAL buttons of the approval window, pressed by -TestClick, with a stub ticket script.
-# It SHOWS the real window four times, under a second each (owner's choice, 2027-01-01): -AutoApprove
-# never touches a button, which is how a dead Approve button reached him.
+# It SHOWS the real window four times, under a second each - drawn OFF any monitor since 2027-01-02
+# (the owner saw these windows flash on his desktop inside gate passes): -AutoApprove never touches a
+# button, which is how a dead Approve button reached him.
 # Includes a mutation control: a copy of the window whose Approve click does not close must exit 9.
 param([string]$Gui = (Join-Path (Split-Path -Parent $PSScriptRoot) 'bin\agentq-approve-gui.ps1'))
 $ErrorActionPreference = 'Continue'
@@ -73,6 +74,20 @@ Remove-Item -LiteralPath $mark -EA SilentlyContinue
 $r = Run-Gui $mut (New-Req 'm1' @{}) 'ok'; $v = Verdict 'm1'
 Check '5 mutant (dead Approve) exits 9' ($r.code -eq 9) "exit=$($r.code) err=$($r.err)"
 Check '5 mutant wrote no verdict and minted nothing' (-not $v -and -not (Test-Path -LiteralPath $mark)) ($v | ConvertTo-Json -Compress)
+
+# 6. UAC: the interactive mint elevates (Windows must ask before anything is minted). The behavioral
+#    half of this pin is the suite itself: the quiet test mints above would hang on a UAC prompt if
+#    they elevated, so a UAC on the test path breaks the suite, not just the pin.
+Check '6 the interactive mint runs elevated (-Verb RunAs)' ($src -match [regex]::Escape('-Verb RunAs')) 'no -Verb RunAs in the gui'
+Check '6b -NoUac exists as the escape hatch' ($src -match 'AqNoUac' -and $src -match [regex]::Escape('[switch]$NoUac')) 'no -NoUac in the gui'
+$mutA = $src -replace [regex]::Escape('-Verb RunAs'), ''
+Check '6c mutation: the elevation pin discriminates' (-not ($mutA -match [regex]::Escape('-Verb RunAs'))) 'the pin matches anything'
+
+# 7. The window must be drawn OFF the owner's screen: it was ON screen until 2027-01-02 and the owner
+#    saw it flash on his desktop inside gate passes.
+Check '7 -TestClick draws the window off any monitor' ($src -match [regex]::Escape('$w.Left = -32000') -and $src -match [regex]::Escape('$w.Top = -32000') -and $src -match [regex]::Escape('$TestClick -or $OffScreen')) 'no off-screen positioning'
+$mutB = $src -replace [regex]::Escape('$w.Left = -32000'), ''
+Check '7b mutation: the off-screen pin discriminates' (-not ($mutB -match [regex]::Escape('$w.Left = -32000'))) 'the pin matches anything'
 
 Remove-Item -LiteralPath $root -Recurse -Force -EA SilentlyContinue
 "pass=$pass fail=$fail"

@@ -1,7 +1,8 @@
 # Suite: the alarm's link handler (agentq-approve-act.ps1) and the window's reaction to its signal.
 # Hermetic: AGENTQ_HOME points at a temp dir; the ticket script is a stub. One real window is shown
-# (the Deny signal closes it). Approve-by-signal is NOT driven here: it would open the interactive
-# mint console; it raises the same Click that test-agentq-approve-click.ps1 covers.
+# OFF any monitor (-OffScreen; the Deny signal closes it) - a suite must not put it on the owner's
+# screen. Approve-by-signal is NOT driven here: it would open the interactive mint console; it raises
+# the same Click that test-agentq-approve-click.ps1 covers.
 param([string]$Bin = (Join-Path (Split-Path -Parent $PSScriptRoot) 'bin'))
 $ErrorActionPreference = 'Continue'
 $act = Join-Path $Bin 'agentq-approve-act.ps1'
@@ -77,7 +78,7 @@ try {
     $stub = Join-Path $root 'stub-ticket.ps1'; $mark = Join-Path $root 'minted.txt'
     "'minted' | Set-Content -LiteralPath '$mark'; exit 0" | Set-Content -LiteralPath $stub
     $wid = '20270101-000004-dddddd'; $req = New-Req $wid
-    $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-STA', '-File', $gui, '-Request', $req, '-TicketScript', $stub) -NoNewWindow -PassThru
+    $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-STA', '-File', $gui, '-Request', $req, '-TicketScript', $stub, '-OffScreen') -NoNewWindow -PassThru
     $null = $p.Handle
     $end = (Get-Date).AddSeconds(90)
     while (-not $p.HasExited -and (Get-Date) -lt $end) { [void](Act @("codwen-agentq:deny?id=$wid")); [void]$p.WaitForExit(1500) }

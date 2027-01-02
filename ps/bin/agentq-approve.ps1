@@ -38,6 +38,13 @@
     itself (a real array handed to Start-Process is joined with spaces and would bind only the first
     element).
 
+  UAC (owner, 2027-01-02)
+    The mint runs ELEVATED on the interactive path, so Windows raises its UAC consent prompt before
+    anything is minted; a declined prompt answers `denied` (the verdict says `uac-declined`).
+    -NoUac skips only the elevation, for an account that cannot elevate. Suite windows never appear
+    on the owner's screen: agentq-approve-gui.ps1 draws -TestClick / -OffScreen windows off any
+    monitor.
+
   Exit: 0 approved, 3 denied, 4 recorded (not answered), 5 mint failed, 7 timed out, 2 bad arguments.
 
   Examples:
@@ -82,6 +89,11 @@ param(
     # How long to wait for the owner's answer. 0 = record only, never start a window (exit 4).
     [double]$MaxMin = 10,
     [switch]$Json,
+    # Skip the UAC prompt of the interactive mint: the mint runs ELEVATED by default, so Windows asks
+    # for consent before anything is minted (owner, 2027-01-02). -NoUac is only for an account that
+    # cannot elevate and changes nothing else - the window, its buttons and the mint's own Windows
+    # Hello / typed-YES prompt stay.
+    [switch]$NoUac,
     # Overrides for tests / a non-standard install root. Defaults: the hooks dir, and the GUI beside
     # this script - so an override is only ever needed to replace the HUMAN with a stub.
     [string]$TicketScript,
@@ -300,7 +312,9 @@ if (-not (Test-Path -LiteralPath $GuiScript)) {
 # 2026-12-16: the gate suite's fake GUI flashed 12 real WindowsTerminal windows in 18 s from the land
 # pre-gate this way. The WPF approval window shows on its own; hiding the console changes nothing for
 # the owner (and the GUI's inner ticket-mint step still spawns its deliberate interactive console).
-$gui = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-STA', '-File', $GuiScript, '-Request', $reqPath, '-TicketScript', $TicketScript) -NoNewWindow -PassThru
+$guiArgs = @('-NoProfile', '-STA', '-File', $GuiScript, '-Request', $reqPath, '-TicketScript', $TicketScript)
+if ($NoUac) { $guiArgs += '-NoUac' }
+$gui = Start-Process -FilePath 'pwsh' -ArgumentList $guiArgs -NoNewWindow -PassThru
 # The alarm: shown even under Do Not Disturb, with Approve / Deny that signal the window above (the
 # owner missed plain toasts and a hidden window, 2027-01-01). Best effort: a request never fails
 # because an alarm did. AGENTQ_NOTIFY=off (the suites) shows nothing.
