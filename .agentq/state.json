@@ -1,5 +1,5 @@
 {
-  "exportedAt": "2027-01-02T02:17:01.944Z",
+  "exportedAt": "2027-01-02T02:32:02.114Z",
   "plans": [
     {
       "goal": "kodwen-n-xxx: flux complet de acces restrictionat per-user (KYC Stripe Identity -> formular de asumare EN obligatoriu, versionat -> evaluare AI scor+rezumat -> consola admin cu aprobare/respingere/re-evaluare -> grant per utilizator, inclusiv membri de echipa individuali); research -> decizii ADR -> build complet -> teste + proba live -> text legal aprobat de owner inainte de productie",
@@ -34,6 +34,13 @@
       "next": [],
       "sessionId": "9d78ad86-e823-4e54-b3b3-131bda1bd287",
       "updatedAt": "2026-12-30T16:48:44.111Z",
+      "version": 1
+    },
+    {
+      "goal": "Codwen launch-ready: pay kill-switch GLOBAL OFF + deblocare per-utilizator din consola; inregistrare/acces deschise (beta gate off, prelaunch self-serve open); audit securitate/secrete/scala/open-source inchis; texte publice cenzurate; totul landat si publicat",
+      "next": [],
+      "sessionId": "aq-launchread-c4f7e912",
+      "updatedAt": "2027-01-02T02:29:54.567Z",
       "version": 1
     },
     {
