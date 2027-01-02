@@ -448,6 +448,7 @@ $map = [ordered]@{
   'tests\test-agentq-approve-click.ps1' = 'bin\test-agentq-approve-click.ps1'
   'tests\test-agentq-approve-act.ps1' = 'bin\test-agentq-approve-act.ps1'
   'tests\test-agentq-approvals.ps1' = 'bin\test-agentq-approvals.ps1'
+  'tests\test-agentq-sync-approvals.ps1' = 'bin\test-agentq-sync-approvals.ps1'
   'tests\test-notify.ps1' = 'bin\test-notify.ps1'
   # 2026-11-28 (per-run lane timing): the perf module records EVERY lane run and answers `agentq perf`.
   # agentq.ps1 dot-sources it unconditionally, so an installed agentq without it would fail at the first

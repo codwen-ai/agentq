@@ -4,9 +4,9 @@
     agentq approvals - the owner-approval requests of this machine: what waits, what was answered.
 
 .DESCRIPTION
-    `agentq approve` leaves one <id>.json per request under <coord>\approvals and the window (or the hub
-    / phone) leaves <id>.verdict.json next to it. Until now the only way to see them was to open the
-    directory. This verb reads them:
+    `agentq approve` leaves one <id>.json per request under <coord>\approvals and the window leaves
+    <id>.verdict.json next to it (the hub and the phone are only NOTIFIED for now; the answer is given
+    at this PC). Until now the only way to see them was to open the directory. This verb reads them:
 
       agentq approvals [-All] [-Json]      list: pending first, then what was asked or answered in the
                                            last 24 h (-RecentHours); -All lists every request on record
@@ -247,7 +247,7 @@ foreach ($row in $shown) {
     switch ($row.status) {
         'pending' {
             $left = if ($row.expires) { "decidable for another $(Format-AqSpan ($row.expires - $now))" } else { 'no expiry recorded' }
-            Write-Output "              $left; a ticket would be valid $($row.hours) h. Answer: the window of agentq approve, hub /ops/agentq, or the Codwen phone app"
+            Write-Output "              $left; a ticket would be valid $($row.hours) h. Answer: at this PC, in the window of agentq approve (the hub /ops/agentq and the Codwen phone app are only notified for now)"
         }
         'expired' { Write-Output "              nobody answered; it stopped being decidable $(Format-AqWhen $row.expires) ($(Format-AqSpan ($now - $row.expires)) ago)" }
         'approved' {

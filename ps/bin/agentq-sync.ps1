@@ -10,6 +10,9 @@ Each pass also collects daemon health (default git-autosync; agentq-config.json
 `autosync.daemons`) into <root>/daemons/<name>.json and a top-level `daemons` array.
 Each pass also reaps the background-job registry (`jobs.ps1 reap`: a job still running/starting whose
 pid is dead or recycled becomes `dead`), so agentq doctor's dead-keeper row cannot accumulate again.
+Each pass also sends the PENDING edit-ticket approval requests of this machine (<root>/approvals, written
+by `agentq approve`) as a top-level `approvals` array: the hub and the phone are NOTIFIED of them, and
+nothing reads a decision back - the answer is given at this PC.
 
 Auth: a codai API key whose owner is super_admin, stored DPAPI-encrypted (CurrentUser)
 in ~/.codai/agentq-sync.key. Never printed.
@@ -310,6 +313,43 @@ function Get-Releases {
   $out
 }
 
+# Approval requests (<root>/approvals/<id>.json, written by `agentq approve`) the owner has not answered:
+# no <id>.verdict.json beside them and not past expires_at. Field names are the gateway's approvalSchema
+# (codai migration 0225). A request the schema cannot hold is skipped, never clipped: one invalid row
+# 400s the whole push, and a clipped scope would show the owner paths nobody asked for.
+function Get-Approvals {
+  $out = [Collections.Generic.List[object]]::new()
+  $dir = Join-Path $Root 'approvals'
+  $now = [DateTime]::UtcNow
+  $files = @(Get-ChildItem $dir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*.verdict.json' } | Sort-Object Name)
+  foreach ($f in $files) {
+    $id = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+    if ($id -notmatch '^[A-Za-z0-9._-]{1,64}$') { continue }
+    if (Test-Path -LiteralPath (Join-Path $dir "$id.verdict.json")) { continue }
+    try { $r = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json -DateKind String } catch { continue }
+    if (-not $r) { continue }
+    $get = { param($n) if ($r.PSObject.Properties[$n] -and $null -ne $r.$n) { $r.$n } else { $null } }
+    # Command-ticket requests are NOT sent yet: the gateway cannot represent them until slice 2 of the ADR.
+    if ("$(& $get 'kind')" -ceq 'command') { continue }
+    try { $asked = ParseUtc (& $get 'at'); $expires = ParseUtc (& $get 'expires_at') } catch { continue }
+    if ($now -ge $expires) { continue }
+    $scope = @(@(& $get 'scope') | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    $hours = -1
+    try { $hours = [int][Math]::Ceiling([double](& $get 'hours')) } catch { }
+    if ($scope.Count -gt 50 -or @($scope | Where-Object { $_.Length -gt 400 }).Count -gt 0 -or $hours -lt 0 -or $hours -gt 168) {
+      [Console]::Error.WriteLine("agentq-sync: approval $id skipped (the gateway schema cannot hold it)")
+      continue
+    }
+    $out.Add([ordered]@{
+        requestId = $id; session = (Clip "$(& $get 'session')" 120); host = (Clip "$(& $get 'host')" 64); repo = (Clip "$(& $get 'repo')" 200)
+        purpose = (Clip "$(& $get 'purpose')" 2000); scope = $scope; hours = $hours
+        requestedAt = (Iso $asked); expiresAt = (Iso $expires)
+      })
+    if ($out.Count -ge 200) { break }
+  }
+  $out
+}
+
 # A journal that shrank (rotated/recreated) restarts from 0; the server dedupes by line hash.
 function Get-NewLines([long]$offset) {
   if (-not (Test-Path $Journal)) { return @{ lines = @(); offset = [long]0 } }
@@ -433,12 +473,13 @@ function Invoke-Push {
   $jobs = @(Get-Jobs);        Clamp-Payload -Rows $jobs     -Fields 'label','command','cwd','repo','log'; Coerce-Ints -Rows $jobs -Fields 'pid','exitCode','expectedMin'
   $daemons = @(Get-Daemons);  Clamp-Payload -Rows $daemons  -Lines 400; Coerce-Ints -Rows $daemons -Fields 'okCount','warnCount','failCount'
   Coerce-Ints -Rows $tickets -Fields 'seq','capacity','pid'
+  $approvals = @(Get-Approvals)
   $body = [ordered]@{
     host = $env:COMPUTERNAME; root = $Root; agentVersion = $Version
-    tickets = $tickets; marks = $marks; leases = $leases; releases = $releases; jobs = $jobs; daemons = $daemons; journal = @($j.lines); ackOps = @($state.ack)
+    tickets = $tickets; marks = $marks; leases = $leases; releases = $releases; jobs = $jobs; daemons = $daemons; approvals = $approvals; journal = @($j.lines); ackOps = @($state.ack)
   }
   if ($DryRun) {
-    "tickets=$($body.tickets.Count) marks=$($body.marks.Count) leases=$($body.leases.Count) releases=$($body.releases.Count) jobs=$($body.jobs.Count) daemons=$($body.daemons.Count) journal=$($body.journal.Count) offset $($state.offset)->$($j.offset) ack=$($body.ackOps.Count)"
+    "tickets=$($body.tickets.Count) marks=$($body.marks.Count) leases=$($body.leases.Count) releases=$($body.releases.Count) jobs=$($body.jobs.Count) daemons=$($body.daemons.Count) journal=$($body.journal.Count) offset $($state.offset)->$($j.offset) ack=$($body.ackOps.Count) approvals=$($body.approvals.Count)"
     if ($env:AGENTQ_SYNC_DUMP) { [IO.File]::WriteAllText($env:AGENTQ_SYNC_DUMP, ($body | ConvertTo-Json -Depth 6), $Utf8) }
     return
   }

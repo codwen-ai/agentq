@@ -278,8 +278,8 @@ $xaml = @'
 try {
     $w = [Windows.Markup.XamlReader]::Parse($xaml)
 } catch {
-    # No desktop / no WPF: fail CLOSED, and say why so the remote surface can answer instead.
-    Write-AqGuiErr "cannot show the window ($($_.Exception.Message)) - denying; answer on the hub or the phone"
+    # No desktop / no WPF: fail CLOSED, and say why (no remote surface can answer yet).
+    Write-AqGuiErr "cannot show the window ($($_.Exception.Message)) - denying; the hub and the phone are only notified for now, so ask again from a desktop session of this PC"
     Write-AqGuiVerdict $verdictPath 'denied' -1 0 'window-unavailable'
     exit 3
 }
